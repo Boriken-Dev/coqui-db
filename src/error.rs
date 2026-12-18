@@ -1,0 +1,183 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The one error type of the crate, and what it says about a failure.
+
+use core::error::Error as StdError;
+use std::io;
+
+/// What a caller can act on when a call fails.
+///
+/// A caller matches on the kind; the message is for a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// A unique or primary key constraint refused a row.
+    Conflict,
+    /// The database was busy or locked, a statement or lock wait ran out, or no pooled
+    /// connection was free in time.
+    TimedOut,
+    /// The role may not do what was asked.
+    PermissionDenied,
+    /// A server that cannot be reached for now: an unresolvable or unroutable name, a refused
+    /// or dropped connection, a server still starting or full. Trying again may work.
+    Unreachable,
+    /// A connection closed under a statement or a transaction.
+    ConnectionLost,
+    /// The location is not one this crate reads, or retrying cannot make it work: a malformed
+    /// port, an unknown `sslmode`, a certificate file that does not exist.
+    InvalidLocation,
+    /// This build or this database does not do what was asked: a database whose cargo feature
+    /// is off, or `LISTEN` on SQLite.
+    Unsupported,
+    /// The database holds a schema newer than this build knows.
+    SchemaNewer,
+    /// The database lacks a column the schema makes its tables with.
+    SchemaLacking,
+    /// A value or an answer is not what was expected: a column of another type, a NULL where
+    /// there must be none, text that is not UTF-8.
+    InvalidData,
+    /// The caller used the API wrongly: a second statement in a lone read, a write in a read
+    /// transaction, a name that is not an identifier.
+    Usage,
+    /// Anything else a database or driver reports.
+    Other,
+}
+
+/// A failure of this crate.
+///
+/// `Display` gives the failure and its cause chain in one sentence, and never a parameter's
+/// value, a password, or the `DETAIL` and `HINT` a server may attach to an error, which can
+/// quote row values.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct Error {
+    kind: ErrorKind,
+    message: String,
+    #[source]
+    source: Option<Box<dyn StdError + Send + Sync>>,
+}
+
+/// The result of a call of this crate.
+pub type Result<T, E = Error> = core::result::Result<T, E>;
+
+impl Error {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    /// An error caused by `source`, whose own causes follow `message`: a driver's `Display`
+    /// names its failure and leaves the reason, such as which certificate check failed, to its
+    /// sources.
+    pub(crate) fn with_source(
+        kind: ErrorKind,
+        message: impl Into<String>,
+        source: impl StdError + Send + Sync + 'static,
+    ) -> Self {
+        let mut message = message.into();
+        let mut cause = source.source();
+        while let Some(current) = cause {
+            message.push_str(": ");
+            message.push_str(&current.to_string());
+            cause = current.source();
+        }
+        Self {
+            kind,
+            message,
+            source: Some(Box::new(source)),
+        }
+    }
+
+    pub(crate) fn invalid_data(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidData, message)
+    }
+
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Usage, message)
+    }
+
+    pub(crate) fn invalid_location(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::InvalidLocation, message)
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unsupported, message)
+    }
+
+    /// What a caller can act on.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+}
+
+impl From<Error> for io::Error {
+    /// The `std::io::ErrorKind` each kind has always been reported as: `Conflict` is
+    /// `AlreadyExists`, `Unreachable` is `ConnectionRefused`, `ConnectionLost` is
+    /// `ConnectionAborted`, `InvalidLocation` is `InvalidInput`, `Unsupported` and
+    /// `SchemaNewer` are `Unsupported`, `SchemaLacking` and `InvalidData` are `InvalidData`, and
+    /// `Usage` and `Other` are `Other`.
+    fn from(error: Error) -> Self {
+        let kind = match error.kind {
+            ErrorKind::Conflict => io::ErrorKind::AlreadyExists,
+            ErrorKind::TimedOut => io::ErrorKind::TimedOut,
+            ErrorKind::PermissionDenied => io::ErrorKind::PermissionDenied,
+            ErrorKind::Unreachable => io::ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionLost => io::ErrorKind::ConnectionAborted,
+            ErrorKind::InvalidLocation => io::ErrorKind::InvalidInput,
+            ErrorKind::Unsupported | ErrorKind::SchemaNewer => io::ErrorKind::Unsupported,
+            ErrorKind::SchemaLacking | ErrorKind::InvalidData => io::ErrorKind::InvalidData,
+            ErrorKind::Usage | ErrorKind::Other => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_is_the_io_kind_it_has_always_been_reported_as() {
+        use io::ErrorKind as Io;
+        for (kind, io_kind) in [
+            (ErrorKind::Conflict, Io::AlreadyExists),
+            (ErrorKind::TimedOut, Io::TimedOut),
+            (ErrorKind::PermissionDenied, Io::PermissionDenied),
+            (ErrorKind::Unreachable, Io::ConnectionRefused),
+            (ErrorKind::ConnectionLost, Io::ConnectionAborted),
+            (ErrorKind::InvalidLocation, Io::InvalidInput),
+            (ErrorKind::Unsupported, Io::Unsupported),
+            (ErrorKind::SchemaNewer, Io::Unsupported),
+            (ErrorKind::SchemaLacking, Io::InvalidData),
+            (ErrorKind::InvalidData, Io::InvalidData),
+            (ErrorKind::Usage, Io::Other),
+            (ErrorKind::Other, Io::Other),
+        ] {
+            let converted = io::Error::from(Error::new(kind, "x"));
+            assert_eq!(converted.kind(), io_kind, "{kind:?}");
+            assert_eq!(converted.to_string(), "x");
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_source_chain_follows_the_message_once() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer")]
+        struct Outer(#[source] Inner);
+        #[derive(Debug, thiserror::Error)]
+        #[error("inner")]
+        struct Inner;
+        let error = Error::with_source(ErrorKind::Other, "failed", Outer(Inner));
+        assert_eq!(error.to_string(), "failed: inner");
+        assert!(core::error::Error::source(&error).is_some());
+    }
+}

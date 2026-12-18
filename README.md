@@ -7,17 +7,25 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/Boriken-Dev/coqui-sql/test.yml)](https://github.com/Boriken-Dev/coqui-sql/actions/workflows/test.yml)
 
 **One synchronous API over SQLite and PostgreSQL: the same statements, transactions and schema
-on both.** Statements are written once with `$1` parameters, values cross as plain `Value`s,
-and a schema brings its own database up to date. See the
+on both.** Statements are written once with `$1` parameters, values cross as plain `Value`s, and
+a schema brings its own database up to date. See the
 [documentation site](https://boriken-dev.github.io/coqui-sql/).
 
 ## Features
 
-- **One statement text** — `$n` parameters on both databases.
-- **Fixed isolation** — a write reads what the last writer committed, and a read sees one snapshot,
+- **One statement text** — `$n` parameters on both databases; on SQLite a `$` inside a string, a
+  quoted name or a comment stays text.
+- **Fixed isolation** — a write reads what the last writer committed and a read sees one snapshot,
   whatever the server's default.
-- **A schema that migrates itself** — it makes what is missing, refuses what it cannot make, and two
-  openers at once make it once.
+- **A schema that migrates itself** — it makes what is missing, refuses what it cannot make, and
+  two openers at once make it once. Each dialect may have its own DDL (full-text and spatial
+  indexes differ).
+- **Reconnects** — a connection the server closed is replaced at its next use; a server that cannot
+  be reached for now is told apart from a location that never could work.
+- **Settings as data** — every setting has a default, is described field by field, and
+  `non_defaults()` lists what departs from the defaults, never as a warning.
+- **TLS through rustls** — `verify-full` by default, with roots from a file, the platform or the
+  caller, and a hook for the caller's own verifier.
 
 ## Installation
 
@@ -27,11 +35,77 @@ cargo add coqui-sql --features sqlite,postgres
 
 | Feature | Adds | Needed for |
 | --- | --- | --- |
-| (none) | `Location`, `Value`, `Row`, `Dialect`, `Error`, `Settings` and the schema-text parser | parsing a location, no driver |
-| `sqlite` | `rusqlite` (bundled SQLite; needs a C compiler) | SQLite databases |
-| `postgres` | `tokio-postgres`, `tokio-rustls`, `rustls`, `rustls-native-certs`, `tokio` | PostgreSQL databases |
-| `testing` | `uuid`; implies `postgres` | `testing::TestSchema` |
-| `guatiao` | `guatiao` | guatiao's derives on `Settings` |
+| (none) | `Location`, `redact`, `Value`, `Row`, `Dialect`, `Error`, `Settings`, `Schema` and its text parser | reading a location or a schema with no driver |
+| `sqlite` | `Database` and its transactions on SQLite, through `rusqlite` (bundled; needs a C compiler) | SQLite databases |
+| `postgres` | `Database` on PostgreSQL, through `tokio-postgres`, `tokio-rustls`, `rustls` (ring), `rustls-native-certs` and `tokio` | PostgreSQL databases |
+| `testing` | `testing::TestSchema` and `testing::admin`; implies `postgres` | tests on a PostgreSQL server |
+| `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` | settings read from a document |
+
+## Quick start
+
+A database is opened from a location, with a schema; the same code runs on either dialect.
+
+```rust
+# #[cfg(feature = "sqlite")]
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use coqui_sql::{Database, Location, Schema, Text};
+
+# let directory = std::env::temp_dir().join(format!("coqui-sql-readme-{}", std::process::id()));
+# std::fs::create_dir_all(&directory)?;
+# let path = directory.join("app.db");
+let schema = Schema::builder("app_schema", 1)
+    .objects(Text::new().shared(
+        "CREATE TABLE IF NOT EXISTS app_schema (version INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+    ))
+    .build()?;
+let database = Database::builder(Location::parse(&format!("sqlite:{}", path.display()))?)
+    .schema(schema)
+    .open()?;
+
+database.write(|tx| {
+    tx.execute("INSERT INTO notes (id, body) VALUES ($1, $2)", &[1.into(), "hello".into()])
+})?;
+let notes = database.read(|tx| tx.query("SELECT body FROM notes WHERE id = $1", &[1.into()]))?;
+assert_eq!(notes[0].text(0)?, "hello");
+# drop(database);
+# std::fs::remove_dir_all(&directory)?;
+# Ok(())
+# }
+# #[cfg(not(feature = "sqlite"))]
+# fn main() {}
+```
+
+Settings differ from their defaults as data:
+
+```rust
+use coqui_sql::{Location, Settings};
+
+# fn main() -> Result<(), coqui_sql::Error> {
+let location = Location::parse("postgres://app@db.example/app?sslmode=require")?;
+assert_eq!(location.tls_mode(), coqui_sql::TlsMode::Require);
+
+let mut settings = Settings::default();
+settings.statement_timeout = std::time::Duration::from_millis(500);
+let found = settings.non_defaults();
+assert_eq!(found[0].setting, "statement_timeout");
+# Ok(())
+# }
+```
+
+## API overview
+
+| Item | Purpose |
+| --- | --- |
+| `Location`, `location::redact` | where a database is; a location with its password hidden |
+| `Database`, `DatabaseBuilder` | open a database, run `read`, `read_lone`, `write` and `transaction`; `stats` |
+| `Transaction`, `Access`, `Isolation` | the statements of a transaction; what a transaction may do and how it is isolated |
+| `Schema`, `SchemaBuilder`, `Text` | tables, indexes, views, seeds and steps, with a text for each dialect |
+| `Settings` | timeouts, pool and password, as described data with `non_defaults()` |
+| `Value`, `Row` | what crosses the API |
+| `Error`, `ErrorKind` | one error type; what a caller can act on |
+| `tls::Roots` | the certificates `verify-full` trusts (`postgres`) |
+| `testing::TestSchema`, `testing::admin` | a schema of its own on a test server (`testing`) |
 
 ## Development
 
@@ -44,6 +118,9 @@ COQUI_SQL_TEST_POSTGRES_TLS_URL="$(bash tools/test-postgres.sh tls-url)" \
   cargo test --all-features -- --include-ignored
 bash tools/test-postgres.sh stop
 ```
+
+A PostgreSQL test is ignored unless its server is named, and fails when it is run without the
+variable. The `sqlite` feature compiles SQLite and needs a C compiler.
 
 ### Releasing
 

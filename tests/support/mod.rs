@@ -1,0 +1,115 @@
+//! What the integration tests share: a database on each dialect, made fresh for a test.
+#![allow(dead_code, reason = "each test binary uses some of these")]
+
+use coqui_sql::Location;
+
+/// The variable naming a plaintext PostgreSQL server the tests may create schemas on.
+pub const POSTGRES_URL: &str = "COQUI_SQL_TEST_POSTGRES_URL";
+/// The variable naming a PostgreSQL server that takes TLS only.
+pub const POSTGRES_TLS_URL: &str = "COQUI_SQL_TEST_POSTGRES_TLS_URL";
+
+/// A location, and what keeps it alive: a directory for SQLite, a schema for PostgreSQL.
+#[derive(Debug)]
+pub struct Fixture {
+    pub location: Location,
+    _guard: Guard,
+}
+
+#[derive(Debug)]
+enum Guard {
+    Directory(tempfile::TempDir),
+    #[cfg(feature = "testing")]
+    Schema(coqui_sql::testing::TestSchema),
+}
+
+/// The value of `name`, or a failure that says what to set: a PostgreSQL test run without its
+/// server is a failure, never a pass.
+pub fn required(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => panic!("{name} is not set: start the servers with tools/test-postgres.sh"),
+    }
+}
+
+/// A SQLite file in a directory of its own.
+pub fn sqlite() -> Fixture {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let path = directory.path().join("test.db");
+    let location = Location::parse(&format!("sqlite:{}", path.display())).expect("a location");
+    Fixture {
+        location,
+        _guard: Guard::Directory(directory),
+    }
+}
+
+/// A schema of its own on the PostgreSQL server `COQUI_SQL_TEST_POSTGRES_URL` names.
+#[cfg(feature = "testing")]
+pub fn postgres() -> Fixture {
+    let schema = coqui_sql::testing::TestSchema::create(&required(POSTGRES_URL))
+        .expect("a schema on the test server");
+    let location = schema.location();
+    Fixture {
+        location,
+        _guard: Guard::Schema(schema),
+    }
+}
+
+/// Runs `$body` with `$fixture` bound to a fresh database, once for each dialect: a test of the
+/// name on SQLite, and an ignored one on PostgreSQL that fails when its server is not set.
+#[macro_export]
+macro_rules! on_each_dialect {
+    ($name:ident, |$fixture:ident| $body:block) => {
+        mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+
+            #[cfg(feature = "sqlite")]
+            #[test]
+            fn on_sqlite() {
+                let $fixture = $crate::support::sqlite();
+                $body
+            }
+
+            #[cfg(feature = "testing")]
+            #[test]
+            #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+            fn on_postgres() {
+                let $fixture = $crate::support::postgres();
+                $body
+            }
+        }
+    };
+}
+
+/// A schema of one version table and one table of items, the same text on both dialects.
+pub fn items_schema() -> coqui_sql::Schema {
+    coqui_sql::Schema::builder("test_schema", 1)
+        .label("the tests' items schema")
+        .objects(coqui_sql::Text::new().shared(
+            "CREATE TABLE IF NOT EXISTS test_schema (version INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS items (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE,
+                 n INTEGER,
+                 score DOUBLE PRECISION
+             );
+             CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);",
+        ))
+        .build()
+        .expect("the items schema parses")
+}
+
+/// A database on `fixture` with the items schema in place.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub fn open(fixture: &Fixture) -> coqui_sql::Database {
+    coqui_sql::Database::builder(fixture.location.clone())
+        .schema(items_schema())
+        .open()
+        .expect("the database opens")
+}
+
+/// `fixture`'s location with `option` (percent-encoded, as `name%3Dvalue`) added to the
+/// `options` parameter of a PostgreSQL location.
+pub fn with_server_option(fixture: &Fixture, option: &str) -> Location {
+    Location::parse(&format!("{}%20-c%20{option}", fixture.location.as_str())).expect("a location")
+}

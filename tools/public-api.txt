@@ -1,1 +1,231 @@
 pub mod coqui_sql
+pub mod coqui_sql::location
+#[non_exhaustive] pub enum coqui_sql::location::TlsMode
+pub coqui_sql::location::TlsMode::Disable
+pub coqui_sql::location::TlsMode::Require
+pub coqui_sql::location::TlsMode::VerifyFull
+pub struct coqui_sql::location::Location
+impl coqui_sql::location::Location
+pub fn coqui_sql::location::Location::as_str(&self) -> &str
+pub fn coqui_sql::location::Location::dialect(&self) -> coqui_sql::Dialect
+pub fn coqui_sql::location::Location::parse(&str) -> coqui_sql::Result<Self>
+pub fn coqui_sql::location::Location::redacted(&self) -> alloc::string::String
+pub fn coqui_sql::location::Location::sqlite_path(&self) -> core::option::Option<&str>
+pub fn coqui_sql::location::Location::tls_mode(&self) -> coqui_sql::location::TlsMode
+impl core::fmt::Debug for coqui_sql::location::Location
+pub fn coqui_sql::location::Location::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for coqui_sql::location::Location
+pub fn coqui_sql::location::Location::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::str::traits::FromStr for coqui_sql::location::Location
+pub type coqui_sql::location::Location::Err = coqui_sql::Error
+pub fn coqui_sql::location::Location::from_str(&str) -> coqui_sql::Result<Self>
+pub fn coqui_sql::location::redact(&str) -> alloc::string::String
+pub mod coqui_sql::testing
+pub struct coqui_sql::testing::TestSchema
+impl coqui_sql::testing::TestSchema
+pub fn coqui_sql::testing::TestSchema::create(&str) -> coqui_sql::Result<Self>
+pub fn coqui_sql::testing::TestSchema::location(&self) -> coqui_sql::location::Location
+pub fn coqui_sql::testing::TestSchema::name(&self) -> &str
+impl core::ops::drop::Drop for coqui_sql::testing::TestSchema
+pub fn coqui_sql::testing::TestSchema::drop(&mut self)
+pub fn coqui_sql::testing::admin(&coqui_sql::location::Location, &str) -> coqui_sql::Result<()>
+pub mod coqui_sql::tls
+pub use coqui_sql::tls::rustls
+#[non_exhaustive] pub enum coqui_sql::tls::Roots
+pub coqui_sql::tls::Roots::Certificates(alloc::vec::Vec<rustls_pki_types::CertificateDer<'static>>)
+pub coqui_sql::tls::Roots::File(std::path::PathBuf)
+pub coqui_sql::tls::Roots::Platform
+#[non_exhaustive] pub enum coqui_sql::Access
+pub coqui_sql::Access::Read
+pub coqui_sql::Access::Write
+#[non_exhaustive] pub enum coqui_sql::Dialect
+pub coqui_sql::Dialect::Postgres
+pub coqui_sql::Dialect::Sqlite
+impl coqui_sql::Dialect
+pub fn coqui_sql::Dialect::name(self) -> &'static str
+pub fn coqui_sql::Dialect::now_expr(self) -> &'static str
+impl core::fmt::Display for coqui_sql::Dialect
+pub fn coqui_sql::Dialect::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum coqui_sql::ErrorKind
+pub coqui_sql::ErrorKind::Conflict
+pub coqui_sql::ErrorKind::ConnectionLost
+pub coqui_sql::ErrorKind::InvalidData
+pub coqui_sql::ErrorKind::InvalidLocation
+pub coqui_sql::ErrorKind::Other
+pub coqui_sql::ErrorKind::PermissionDenied
+pub coqui_sql::ErrorKind::SchemaLacking
+pub coqui_sql::ErrorKind::SchemaNewer
+pub coqui_sql::ErrorKind::TimedOut
+pub coqui_sql::ErrorKind::Unreachable
+pub coqui_sql::ErrorKind::Unsupported
+pub coqui_sql::ErrorKind::Usage
+#[non_exhaustive] pub enum coqui_sql::Isolation
+pub coqui_sql::Isolation::ReadCommitted
+pub coqui_sql::Isolation::RepeatableRead
+pub coqui_sql::Isolation::Serializable
+#[non_exhaustive] pub enum coqui_sql::TlsMode
+pub coqui_sql::TlsMode::Disable
+pub coqui_sql::TlsMode::Require
+pub coqui_sql::TlsMode::VerifyFull
+pub enum coqui_sql::Value
+pub coqui_sql::Value::Bytes(alloc::vec::Vec<u8>)
+pub coqui_sql::Value::Int(i64)
+pub coqui_sql::Value::Null
+pub coqui_sql::Value::Real(f64)
+pub coqui_sql::Value::Text(alloc::string::String)
+impl core::convert::From<&[u8]> for coqui_sql::Value
+pub fn coqui_sql::Value::from(&[u8]) -> Self
+impl core::convert::From<&alloc::string::String> for coqui_sql::Value
+pub fn coqui_sql::Value::from(&alloc::string::String) -> Self
+impl core::convert::From<&str> for coqui_sql::Value
+pub fn coqui_sql::Value::from(&str) -> Self
+impl core::convert::From<alloc::string::String> for coqui_sql::Value
+pub fn coqui_sql::Value::from(alloc::string::String) -> Self
+impl core::convert::From<bool> for coqui_sql::Value
+pub fn coqui_sql::Value::from(bool) -> Self
+impl core::convert::From<f64> for coqui_sql::Value
+pub fn coqui_sql::Value::from(f64) -> Self
+impl core::convert::From<i32> for coqui_sql::Value
+pub fn coqui_sql::Value::from(i32) -> Self
+impl core::convert::From<i64> for coqui_sql::Value
+pub fn coqui_sql::Value::from(i64) -> Self
+impl core::convert::From<u32> for coqui_sql::Value
+pub fn coqui_sql::Value::from(u32) -> Self
+impl core::convert::From<usize> for coqui_sql::Value
+pub fn coqui_sql::Value::from(usize) -> Self
+impl postgres_types::ToSql for coqui_sql::Value
+pub fn coqui_sql::Value::accepts(&postgres_types::Type) -> bool
+pub fn coqui_sql::Value::to_sql(&self, &postgres_types::Type, &mut bytes::bytes_mut::BytesMut) -> core::result::Result<postgres_types::IsNull, alloc::boxed::Box<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>>
+pub fn coqui_sql::Value::to_sql_checked(&self, &postgres_types::Type, &mut bytes::bytes_mut::BytesMut) -> core::result::Result<postgres_types::IsNull, alloc::boxed::Box<(dyn core::error::Error + core::marker::Sync + core::marker::Send)>>
+impl rusqlite::types::to_sql::ToSql for coqui_sql::Value
+pub fn coqui_sql::Value::to_sql(&self) -> rusqlite::Result<rusqlite::types::to_sql::ToSqlOutput<'_>>
+impl<T: core::convert::Into<coqui_sql::Value>> core::convert::From<core::option::Option<T>> for coqui_sql::Value
+pub fn coqui_sql::Value::from(core::option::Option<T>) -> Self
+pub struct coqui_sql::Database
+impl coqui_sql::Database
+pub fn coqui_sql::Database::builder(coqui_sql::location::Location) -> coqui_sql::DatabaseBuilder
+pub fn coqui_sql::Database::dialect(&self) -> coqui_sql::Dialect
+pub fn coqui_sql::Database::location(&self) -> &coqui_sql::location::Location
+pub fn coqui_sql::Database::non_defaults(&self) -> alloc::vec::Vec<coqui_builder::non_default::NonDefault>
+pub fn coqui_sql::Database::read<T, E: core::convert::From<coqui_sql::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_sql::Transaction<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
+pub fn coqui_sql::Database::read_lone<T, E: core::convert::From<coqui_sql::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_sql::Transaction<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
+pub fn coqui_sql::Database::read_one(&self, &str, &[coqui_sql::Value]) -> coqui_sql::Result<alloc::vec::Vec<coqui_sql::Row>>
+pub fn coqui_sql::Database::settings(&self) -> &coqui_sql::Settings
+pub fn coqui_sql::Database::stats(&self) -> coqui_sql::Stats
+pub fn coqui_sql::Database::transaction(&self, coqui_sql::Access) -> coqui_sql::TransactionBuilder<'_>
+pub fn coqui_sql::Database::write<T, E: core::convert::From<coqui_sql::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_sql::Transaction<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
+pub struct coqui_sql::DatabaseBuilder
+impl coqui_sql::DatabaseBuilder
+pub fn coqui_sql::DatabaseBuilder::busy_timeout(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::checkout_timeout(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::connect_timeout(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::idle_in_transaction_timeout(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::keepalives_idle(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::keepalives_interval(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::lock_timeout(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::non_defaults(&self) -> alloc::vec::Vec<coqui_builder::non_default::NonDefault>
+pub fn coqui_sql::DatabaseBuilder::open(self) -> coqui_sql::Result<coqui_sql::Database>
+pub fn coqui_sql::DatabaseBuilder::password(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn coqui_sql::DatabaseBuilder::pool_size(self, usize) -> Self
+pub fn coqui_sql::DatabaseBuilder::schema(self, coqui_sql::Schema) -> Self
+pub fn coqui_sql::DatabaseBuilder::session_setting(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn coqui_sql::DatabaseBuilder::settings(self, coqui_sql::Settings) -> Self
+pub fn coqui_sql::DatabaseBuilder::statement_timeout(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::tcp_user_timeout(self, core::time::Duration) -> Self
+impl coqui_sql::DatabaseBuilder
+pub fn coqui_sql::DatabaseBuilder::tls_client_config(self, alloc::sync::Arc<rustls::client::client_conn::ClientConfig>) -> Self
+pub fn coqui_sql::DatabaseBuilder::tls_roots(self, coqui_sql::tls::Roots) -> Self
+pub struct coqui_sql::Error
+impl coqui_sql::Error
+pub fn coqui_sql::Error::kind(&self) -> coqui_sql::ErrorKind
+impl core::convert::From<coqui_sql::Error> for core::io::error::Error
+pub fn core::io::error::Error::from(coqui_sql::Error) -> Self
+pub struct coqui_sql::Location
+impl coqui_sql::location::Location
+pub fn coqui_sql::location::Location::as_str(&self) -> &str
+pub fn coqui_sql::location::Location::dialect(&self) -> coqui_sql::Dialect
+pub fn coqui_sql::location::Location::parse(&str) -> coqui_sql::Result<Self>
+pub fn coqui_sql::location::Location::redacted(&self) -> alloc::string::String
+pub fn coqui_sql::location::Location::sqlite_path(&self) -> core::option::Option<&str>
+pub fn coqui_sql::location::Location::tls_mode(&self) -> coqui_sql::location::TlsMode
+impl core::fmt::Debug for coqui_sql::location::Location
+pub fn coqui_sql::location::Location::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for coqui_sql::location::Location
+pub fn coqui_sql::location::Location::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::str::traits::FromStr for coqui_sql::location::Location
+pub type coqui_sql::location::Location::Err = coqui_sql::Error
+pub fn coqui_sql::location::Location::from_str(&str) -> coqui_sql::Result<Self>
+pub struct coqui_sql::Row(_)
+impl coqui_sql::Row
+pub fn coqui_sql::Row::bytes(&self, usize) -> coqui_sql::Result<alloc::vec::Vec<u8>>
+pub fn coqui_sql::Row::get(&self, usize) -> core::option::Option<&coqui_sql::Value>
+pub fn coqui_sql::Row::int(&self, usize) -> coqui_sql::Result<i64>
+pub fn coqui_sql::Row::into_values(self) -> alloc::vec::Vec<coqui_sql::Value>
+pub fn coqui_sql::Row::is_empty(&self) -> bool
+pub fn coqui_sql::Row::len(&self) -> usize
+pub fn coqui_sql::Row::new(alloc::vec::Vec<coqui_sql::Value>) -> Self
+pub fn coqui_sql::Row::opt_bytes(&self, usize) -> coqui_sql::Result<core::option::Option<alloc::vec::Vec<u8>>>
+pub fn coqui_sql::Row::opt_int(&self, usize) -> coqui_sql::Result<core::option::Option<i64>>
+pub fn coqui_sql::Row::opt_real(&self, usize) -> coqui_sql::Result<core::option::Option<f64>>
+pub fn coqui_sql::Row::opt_text(&self, usize) -> coqui_sql::Result<core::option::Option<alloc::string::String>>
+pub fn coqui_sql::Row::real(&self, usize) -> coqui_sql::Result<f64>
+pub fn coqui_sql::Row::text(&self, usize) -> coqui_sql::Result<alloc::string::String>
+pub struct coqui_sql::Schema
+impl coqui_sql::Schema
+pub fn coqui_sql::Schema::builder(&str, i64) -> coqui_sql::SchemaBuilder
+pub fn coqui_sql::Schema::check_version(&self, i64) -> coqui_sql::Result<()>
+pub fn coqui_sql::Schema::statements(&self, coqui_sql::Dialect) -> alloc::vec::Vec<&str>
+pub fn coqui_sql::Schema::version(&self) -> i64
+pub fn coqui_sql::Schema::version_table(&self) -> &str
+impl coqui_sql::Schema
+pub fn coqui_sql::Schema::objects_present(&self, &mut coqui_sql::Transaction<'_>) -> coqui_sql::Result<alloc::collections::btree::set::BTreeSet<alloc::string::String>>
+pub fn coqui_sql::Schema::stored_version(&self, &mut coqui_sql::Transaction<'_>) -> coqui_sql::Result<i64>
+pub struct coqui_sql::SchemaBuilder
+impl coqui_sql::SchemaBuilder
+pub fn coqui_sql::SchemaBuilder::build(self) -> coqui_sql::Result<coqui_sql::Schema>
+pub fn coqui_sql::SchemaBuilder::label(self, &str) -> Self
+pub fn coqui_sql::SchemaBuilder::lock_key(self, i64) -> Self
+pub fn coqui_sql::SchemaBuilder::objects(self, coqui_sql::Text) -> Self
+pub fn coqui_sql::SchemaBuilder::seed(self, coqui_sql::Text, impl core::convert::Into<alloc::string::String>, i64) -> Self
+pub fn coqui_sql::SchemaBuilder::step(self, i64, coqui_sql::Text) -> Self
+#[non_exhaustive] pub struct coqui_sql::Settings
+pub coqui_sql::Settings::busy_timeout: core::time::Duration
+pub coqui_sql::Settings::checkout_timeout: core::option::Option<core::time::Duration>
+pub coqui_sql::Settings::connect_timeout: core::time::Duration
+pub coqui_sql::Settings::idle_in_transaction_timeout: core::time::Duration
+pub coqui_sql::Settings::keepalives_idle: core::time::Duration
+pub coqui_sql::Settings::keepalives_interval: core::time::Duration
+pub coqui_sql::Settings::lock_timeout: core::time::Duration
+pub coqui_sql::Settings::password: core::option::Option<coqui_builder::secret::Secret<alloc::string::String>>
+pub coqui_sql::Settings::pool_size: usize
+pub coqui_sql::Settings::session_settings: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
+pub coqui_sql::Settings::statement_timeout: core::time::Duration
+pub coqui_sql::Settings::tcp_user_timeout: core::time::Duration
+impl coqui_sql::Settings
+pub fn coqui_sql::Settings::non_defaults(&self) -> alloc::vec::Vec<coqui_builder::non_default::NonDefault>
+impl core::default::Default for coqui_sql::Settings
+pub fn coqui_sql::Settings::default() -> Self
+#[non_exhaustive] pub struct coqui_sql::Stats
+pub coqui_sql::Stats::statements: u64
+pub coqui_sql::Stats::transactions: u64
+pub struct coqui_sql::Text
+impl coqui_sql::Text
+pub fn coqui_sql::Text::new() -> Self
+pub fn coqui_sql::Text::postgres(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn coqui_sql::Text::shared(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn coqui_sql::Text::sqlite(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub struct coqui_sql::Transaction<'a>
+impl coqui_sql::Transaction<'_>
+pub fn coqui_sql::Transaction<'_>::batch(&mut self, &str) -> coqui_sql::Result<()>
+pub fn coqui_sql::Transaction<'_>::dialect(&self) -> coqui_sql::Dialect
+pub fn coqui_sql::Transaction<'_>::execute(&mut self, &str, &[coqui_sql::Value]) -> coqui_sql::Result<u64>
+pub fn coqui_sql::Transaction<'_>::now(&mut self) -> coqui_sql::Result<f64>
+pub fn coqui_sql::Transaction<'_>::query(&mut self, &str, &[coqui_sql::Value]) -> coqui_sql::Result<alloc::vec::Vec<coqui_sql::Row>>
+pub fn coqui_sql::Transaction<'_>::query_opt(&mut self, &str, &[coqui_sql::Value]) -> coqui_sql::Result<core::option::Option<coqui_sql::Row>>
+impl core::fmt::Debug for coqui_sql::Transaction<'_>
+pub fn coqui_sql::Transaction<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct coqui_sql::TransactionBuilder<'a>
+impl coqui_sql::TransactionBuilder<'_>
+pub fn coqui_sql::TransactionBuilder<'_>::isolation(self, coqui_sql::Isolation) -> Self
+pub fn coqui_sql::TransactionBuilder<'_>::run<T, E: core::convert::From<coqui_sql::Error>>(self, impl core::ops::function::FnOnce(&mut coqui_sql::Transaction<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
+pub type coqui_sql::Result<T, E> = core::result::Result<T, E>

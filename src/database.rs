@@ -1,0 +1,484 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A database, opened from a location: its builder, its handle and the transactions it runs.
+
+pub(crate) mod pool;
+
+use core::time::Duration;
+
+use coqui_builder::{Datum, NonDefault, Shown};
+
+use crate::dialect::Dialect;
+use crate::error::{Error, Result};
+use crate::location::{Location, TlsMode};
+use crate::schema::Schema;
+use crate::settings::Settings;
+use crate::transaction::{Access, Counters, Inner, Isolation, Stats, Transaction};
+
+#[cfg(feature = "postgres")]
+use alloc::sync::Arc;
+
+/// Sets what a [`Database`] is opened with, then opens it.
+///
+/// A setter is named for its setting (see [`Settings`]). What the location sets itself (a query
+/// parameter, or `-c` in `options`) wins over the builder; the builder fills only what the
+/// location leaves out.
+#[derive(Debug)]
+#[must_use]
+pub struct DatabaseBuilder {
+    location: Location,
+    settings: Settings,
+    schema: Option<Schema>,
+    #[cfg(feature = "postgres")]
+    roots: crate::postgres::tls::Roots,
+    #[cfg(feature = "postgres")]
+    client_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl DatabaseBuilder {
+    /// All the settings at once, in place of those set so far.
+    pub fn settings(mut self, settings: Settings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// The password to connect with when the location gives none.
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.settings.password = Some(coqui_builder::Secret::new(password.into()));
+        self
+    }
+
+    /// How long a PostgreSQL statement may run. Default 15 s.
+    pub fn statement_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.statement_timeout = timeout;
+        self
+    }
+
+    /// How long a PostgreSQL statement may wait for a lock. Default 15 s.
+    pub fn lock_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.lock_timeout = timeout;
+        self
+    }
+
+    /// How long a PostgreSQL transaction may sit idle. Default 15 s.
+    pub fn idle_in_transaction_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.idle_in_transaction_timeout = timeout;
+        self
+    }
+
+    /// How long connecting to PostgreSQL may take. Default 10 s.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.connect_timeout = timeout;
+        self
+    }
+
+    /// How long a PostgreSQL connection is idle before keepalive probes start. Default 10 s.
+    pub fn keepalives_idle(mut self, idle: Duration) -> Self {
+        self.settings.keepalives_idle = idle;
+        self
+    }
+
+    /// How often keepalive probes are sent. Default 1 s.
+    pub fn keepalives_interval(mut self, interval: Duration) -> Self {
+        self.settings.keepalives_interval = interval;
+        self
+    }
+
+    /// How long unacknowledged data may sit on a PostgreSQL connection. Default 15 s.
+    pub fn tcp_user_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.tcp_user_timeout = timeout;
+        self
+    }
+
+    /// How long a SQLite connection waits for another's lock. Default 30 s.
+    pub fn busy_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.busy_timeout = timeout;
+        self
+    }
+
+    /// How many connections the database keeps at most. Default 1.
+    pub fn pool_size(mut self, size: usize) -> Self {
+        self.settings.pool_size = size;
+        self
+    }
+
+    /// How long a call waits for a free connection before failing with `TimedOut`. Default:
+    /// until one is free.
+    pub fn checkout_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.checkout_timeout = Some(timeout);
+        self
+    }
+
+    /// A server setting to `SET` on each new PostgreSQL connection, unless the location's
+    /// `options` set it. The name must be an identifier (`extension.name` is allowed) and the
+    /// value is quoted as a literal.
+    pub fn session_setting(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.settings
+            .session_settings
+            .insert(name.into(), value.into());
+        self
+    }
+
+    /// The schema to bring the database up to date with when it is opened.
+    pub fn schema(mut self, schema: Schema) -> Self {
+        self.schema = Some(schema);
+        self
+    }
+
+    /// What differs from the defaults: each setting that does, and the `sslmode` when it
+    /// encrypts less than `verify-full`.
+    #[must_use]
+    pub fn non_defaults(&self) -> Vec<NonDefault> {
+        non_defaults(&self.location, &self.settings)
+    }
+
+    /// Opens the database: connects, and brings the schema up to date if one was given.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when this build lacks the location's cargo feature (`sqlite`, `postgres`),
+    /// `InvalidLocation` for a location that could not work, `Unreachable` for a server that
+    /// cannot be reached for now, `Usage` for a pool of no connections or a session setting
+    /// whose name is not an identifier, and what the schema refuses.
+    pub fn open(self) -> Result<Database> {
+        if self.settings.pool_size == 0 {
+            return Err(Error::usage("a pool needs at least one connection"));
+        }
+        let non_defaults = self.non_defaults();
+        if !non_defaults.is_empty() {
+            tracing::debug!(
+                location = %self.location,
+                settings = ?non_defaults.iter().map(|each| each.setting.as_str()).collect::<Vec<_>>(),
+                "opening a database with settings that differ from their defaults"
+            );
+        }
+        let backend = match self.location.dialect() {
+            Dialect::Sqlite => self.open_sqlite()?,
+            Dialect::Postgres => self.open_postgres()?,
+        };
+        let database = Database {
+            location: self.location,
+            settings: self.settings,
+            backend,
+            counters: Counters::default(),
+        };
+        if let Some(schema) = &self.schema {
+            schema.migrate(&database)?;
+        }
+        Ok(database)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn open_sqlite(&self) -> Result<Backend> {
+        let path = self.location.sqlite_path().unwrap_or_default();
+        Ok(Backend::Sqlite(crate::sqlite::Backend::open(
+            path,
+            &self.settings,
+        )?))
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    fn open_sqlite(&self) -> Result<Backend> {
+        Err(Error::unsupported(
+            "this build has no SQLite support (cargo feature `sqlite`)",
+        ))
+    }
+
+    #[cfg(feature = "postgres")]
+    fn open_postgres(&self) -> Result<Backend> {
+        Ok(Backend::Postgres(Box::new(crate::postgres::Backend::open(
+            &self.location,
+            &self.settings,
+            &self.roots,
+            self.client_config.as_ref(),
+        )?)))
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    fn open_postgres(&self) -> Result<Backend> {
+        Err(Error::unsupported(
+            "this build has no PostgreSQL support (cargo feature `postgres`)",
+        ))
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl DatabaseBuilder {
+    /// The certificates a `verify-full` connection trusts, when the location names no
+    /// `sslrootcert` (which wins). Default: the platform's roots.
+    pub fn tls_roots(mut self, roots: crate::postgres::tls::Roots) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    /// The rustls configuration to use for TLS, in place of the one the location's `sslmode`
+    /// builds: the way in for a caller that brings its own verifier or client certificate.
+    /// `sslmode=disable` still means no TLS.
+    pub fn tls_client_config(mut self, config: Arc<rustls::ClientConfig>) -> Self {
+        self.client_config = Some(config);
+        self
+    }
+}
+
+/// The settings that differ from their defaults, and the `sslmode` when it is not
+/// `verify-full`.
+fn non_defaults(location: &Location, settings: &Settings) -> Vec<NonDefault> {
+    let mut found = settings.non_defaults();
+    let mode = match location.tls_mode() {
+        TlsMode::Require if location.dialect() == Dialect::Postgres => Some("require"),
+        TlsMode::Disable if location.dialect() == Dialect::Postgres => Some("disable"),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        found.push(NonDefault::new(
+            "sslmode",
+            Shown::One(Datum::new("String", mode)),
+            Shown::One(Datum::new("String", "verify-full")),
+        ));
+    }
+    found
+}
+
+#[derive(Debug)]
+enum Backend {
+    #[cfg(feature = "sqlite")]
+    Sqlite(crate::sqlite::Backend),
+    #[cfg(feature = "postgres")]
+    Postgres(Box<crate::postgres::Backend>),
+}
+
+/// An open database, with its schema in place.
+///
+/// A handle is `Send + Sync` and may be used from any thread, async workers included; its calls
+/// block the thread that makes them, so async code reaches it through `spawn_blocking`. Dropping
+/// it closes its connections.
+#[derive(Debug)]
+pub struct Database {
+    location: Location,
+    settings: Settings,
+    backend: Backend,
+    counters: Counters,
+}
+
+impl Database {
+    /// A builder to open the database at `location`.
+    pub fn builder(location: Location) -> DatabaseBuilder {
+        DatabaseBuilder {
+            location,
+            settings: Settings::default(),
+            schema: None,
+            #[cfg(feature = "postgres")]
+            roots: crate::postgres::tls::Roots::default(),
+            #[cfg(feature = "postgres")]
+            client_config: None,
+        }
+    }
+
+    /// The dialect of the database.
+    #[must_use]
+    pub fn dialect(&self) -> Dialect {
+        self.location.dialect()
+    }
+
+    /// The location the database was opened at.
+    #[must_use]
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+
+    /// The settings the database was opened with.
+    #[must_use]
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// What differs from the defaults, as [`DatabaseBuilder::non_defaults`] reported at open.
+    #[must_use]
+    pub fn non_defaults(&self) -> Vec<NonDefault> {
+        non_defaults(&self.location, &self.settings)
+    }
+
+    /// What this handle has asked of its database so far.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        self.counters.read()
+    }
+
+    /// Runs `work` in a transaction that writes nothing: `REPEATABLE READ READ ONLY` on
+    /// PostgreSQL, so a read of several tables sees one commit, and `DEFERRED` on SQLite. An
+    /// `Err` from `work` rolls back; a read's rollback is not waited for.
+    ///
+    /// # Errors
+    ///
+    /// `work`'s own, or a failure to begin or commit, converted into `E`.
+    pub fn read<T, E: From<Error>>(
+        &self,
+        work: impl FnOnce(&mut Transaction<'_>) -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        self.run(Access::Read, None, false, work)
+    }
+
+    /// Runs `work`, which asks the database one question, with no transaction around it where
+    /// the database has none to spare: on PostgreSQL the statement goes out on its own, one round
+    /// trip where a transaction takes three and holds the connection idle in a transaction
+    /// between them. A second statement is `Usage`: a read of several needs one snapshot, which
+    /// is [`read`](Self::read).
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    pub fn read_lone<T, E: From<Error>>(
+        &self,
+        work: impl FnOnce(&mut Transaction<'_>) -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        self.run(Access::Read, None, true, work)
+    }
+
+    /// Runs one query that writes nothing, with no transaction around it (see
+    /// [`read_lone`](Self::read_lone)).
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    pub fn read_one(&self, sql: &str, params: &[crate::Value]) -> Result<Vec<crate::Row>> {
+        self.read_lone(|tx| tx.query(sql, params))
+    }
+
+    /// Runs `work` in a write transaction: `READ COMMITTED` on PostgreSQL whatever the server's
+    /// default, so each statement sees what the last writer committed, and `IMMEDIATE` on
+    /// SQLite, so a read-then-write never meets another writer half-way. An `Err` from `work`
+    /// rolls everything back.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    pub fn write<T, E: From<Error>>(
+        &self,
+        work: impl FnOnce(&mut Transaction<'_>) -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        self.run(Access::Write, None, false, work)
+    }
+
+    /// A transaction of the access and isolation given, for what [`read`](Self::read) and
+    /// [`write`](Self::write) do not cover.
+    pub fn transaction(&self, access: Access) -> TransactionBuilder<'_> {
+        TransactionBuilder {
+            database: self,
+            access,
+            isolation: None,
+        }
+    }
+
+    /// A write transaction that makes or checks the schema.
+    pub(crate) fn migration<T>(
+        &self,
+        work: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.run(Access::Write, None, false, work)
+    }
+
+    fn run<T, E: From<Error>>(
+        &self,
+        access: Access,
+        isolation: Option<Isolation>,
+        lone: bool,
+        work: impl FnOnce(&mut Transaction<'_>) -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        // A lone statement is not a transaction, whatever the database does for it.
+        if !lone {
+            self.counters.transaction();
+        }
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(backend) => {
+                let _ = isolation;
+                let mut connection = backend.checkout()?;
+                let transaction = crate::sqlite::begin(&mut connection, access)?;
+                let mut tx = Transaction {
+                    inner: Inner::Sqlite(transaction),
+                    counters: &self.counters,
+                    lone: lone.then_some(0),
+                    access,
+                };
+                let value = work(&mut tx)?;
+                tx.commit()?;
+                Ok(value)
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(backend) => {
+                let mut client = backend.checkout()?;
+                if lone {
+                    let mut tx = Transaction {
+                        inner: Inner::Postgres(crate::postgres::Tx::Lone(&client)),
+                        counters: &self.counters,
+                        lone: Some(0),
+                        access,
+                    };
+                    return work(&mut tx);
+                }
+                // A connection the server closed since the last check fails to begin, before
+                // anything ran: replace it and begin again, once.
+                let mut started = crate::postgres::begin(&mut client, access, isolation);
+                if started
+                    .as_ref()
+                    .is_err_and(crate::postgres::connection_gone)
+                {
+                    drop(started);
+                    backend.reconnect(&mut client)?;
+                    started = crate::postgres::begin(&mut client, access, isolation);
+                }
+                let transaction = started.map_err(crate::postgres::error)?;
+                let mut tx = Transaction {
+                    inner: Inner::Postgres(crate::postgres::Tx::Transaction(transaction)),
+                    counters: &self.counters,
+                    lone: None,
+                    access,
+                };
+                let outcome = work(&mut tx);
+                match (access, outcome) {
+                    // Nothing was written, so there is nothing to wait for: dropping the
+                    // transaction sends its rollback without waiting for the answer, one round
+                    // trip less for a slow link to hold the connection.
+                    (Access::Read, outcome) => outcome,
+                    (_, Ok(value)) => {
+                        tx.commit()?;
+                        Ok(value)
+                    }
+                    (_, Err(failure)) => Err(failure),
+                }
+            }
+        }
+    }
+}
+
+/// A transaction waiting for its isolation, if it needs one other than its access's own.
+#[derive(Debug)]
+#[must_use]
+pub struct TransactionBuilder<'a> {
+    database: &'a Database,
+    access: Access,
+    isolation: Option<Isolation>,
+}
+
+impl TransactionBuilder<'_> {
+    /// The isolation to begin with, in place of the access's own (`REPEATABLE READ` for a read,
+    /// `READ COMMITTED` for a write). SQLite takes any and stays serializable.
+    pub fn isolation(mut self, isolation: Isolation) -> Self {
+        self.isolation = Some(isolation);
+        self
+    }
+
+    /// Runs `work` in the transaction, as [`Database::read`] and [`Database::write`] do.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::read`].
+    pub fn run<T, E: From<Error>>(
+        self,
+        work: impl FnOnce(&mut Transaction<'_>) -> core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        self.database.run(self.access, self.isolation, false, work)
+    }
+}

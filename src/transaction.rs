@@ -1,0 +1,208 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! An open transaction, and the choices that start one.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::dialect::Dialect;
+use crate::error::{Error, Result};
+use crate::value::{Row, Value};
+
+/// What a transaction may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Access {
+    /// Reads only. PostgreSQL enforces it (`READ ONLY`).
+    Read,
+    /// Reads and writes.
+    Write,
+}
+
+/// How far a transaction is kept from the others, as PostgreSQL knows the levels. SQLite takes
+/// any of them and stays serializable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Isolation {
+    /// Each statement sees what was committed before it began.
+    ReadCommitted,
+    /// Every statement sees one snapshot.
+    RepeatableRead,
+    /// As if transactions ran one at a time; one may fail and need running again.
+    Serializable,
+}
+
+/// How much a database has been asked of: transactions, and statements run in them or alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Stats {
+    /// The transactions begun. A lone read is not one.
+    pub transactions: u64,
+    /// The statements run, in a transaction or alone.
+    pub statements: u64,
+}
+
+/// The counters a database keeps and its transactions bump.
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    transactions: AtomicU64,
+    statements: AtomicU64,
+}
+
+impl Counters {
+    pub(crate) fn transaction(&self) {
+        self.transactions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn statement(&self) {
+        self.statements.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn read(&self) -> Stats {
+        Stats {
+            transactions: self.transactions.load(Ordering::Relaxed),
+            statements: self.statements.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub(crate) enum Inner<'a> {
+    #[cfg(feature = "sqlite")]
+    Sqlite(rusqlite::Transaction<'a>),
+    #[cfg(feature = "postgres")]
+    Postgres(crate::postgres::Tx<'a>),
+}
+
+/// An open transaction, which a statement runs in.
+///
+/// Statements are written with `$n` parameters on both databases. A transaction is committed
+/// when the work that was given it returns `Ok`, and rolled back when it returns `Err`.
+pub struct Transaction<'a> {
+    pub(crate) inner: Inner<'a>,
+    pub(crate) counters: &'a Counters,
+    /// For a lone read: the statements it has run. It may run one.
+    pub(crate) lone: Option<u32>,
+    pub(crate) access: Access,
+}
+
+impl core::fmt::Debug for Transaction<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Transaction")
+            .field("dialect", &self.dialect())
+            .field("access", &self.access)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Transaction<'_> {
+    /// The dialect of the database the transaction runs in.
+    #[must_use]
+    pub fn dialect(&self) -> Dialect {
+        match &self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(_) => Dialect::Sqlite,
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(_) => Dialect::Postgres,
+        }
+    }
+
+    /// Counts a statement, and refuses the second of a lone read.
+    fn counted(&mut self) -> Result<()> {
+        self.counters.statement();
+        if let Some(ran) = &mut self.lone {
+            *ran += 1;
+            if *ran > 1 {
+                return Err(Error::usage(
+                    "a read of one statement ran a second; reads of several take `read`",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The database's clock, in Unix seconds: one clock for everyone using the database,
+    /// whatever their own clocks say.
+    ///
+    /// # Errors
+    ///
+    /// When the database cannot be asked.
+    pub fn now(&mut self) -> Result<f64> {
+        let sql = format!("SELECT {}", self.dialect().now_expr());
+        let now = self
+            .query_opt(&sql, &[])?
+            .ok_or_else(|| Error::invalid_data("the database returned no time"))?
+            .real(0)?;
+        if !now.is_finite() {
+            return Err(Error::invalid_data("the database returned an invalid time"));
+        }
+        Ok(now)
+    }
+
+    /// Runs one statement and returns how many rows it changed.
+    ///
+    /// # Errors
+    ///
+    /// The database's own, with the kind it maps to (`Conflict` for a unique violation,
+    /// `TimedOut` for a lock that was not freed in time); `Usage` for a second statement of a
+    /// lone read.
+    pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
+        self.counted()?;
+        match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(transaction) => crate::sqlite::execute(transaction, sql, params),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(transaction) => transaction.execute(sql, params),
+        }
+    }
+
+    /// Runs one query and returns every row.
+    ///
+    /// # Errors
+    ///
+    /// As [`execute`](Self::execute), and `InvalidData` for a column of a type `Value` has no
+    /// form for.
+    pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+        self.counted()?;
+        match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(transaction) => crate::sqlite::query(transaction, sql, params),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(transaction) => transaction.query(sql, params),
+        }
+    }
+
+    /// Runs one query and returns its first row, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// As [`query`](Self::query).
+    pub fn query_opt(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>> {
+        Ok(self.query(sql, params)?.into_iter().next())
+    }
+
+    /// Runs statements that take no parameters, such as DDL; more than one may be given.
+    ///
+    /// # Errors
+    ///
+    /// As [`execute`](Self::execute).
+    pub fn batch(&mut self, sql: &str) -> Result<()> {
+        self.counted()?;
+        match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(transaction) => crate::sqlite::batch(transaction, sql),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(transaction) => transaction.batch(sql),
+        }
+    }
+
+    pub(crate) fn commit(self) -> Result<()> {
+        match self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(transaction) => transaction.commit().map_err(crate::sqlite::error),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(transaction) => transaction.commit(),
+        }
+    }
+}
