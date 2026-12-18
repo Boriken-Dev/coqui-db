@@ -4,7 +4,7 @@
 
 mod support;
 
-use coqui_sql::{Database, ErrorKind, Schema, Text, Value};
+use coqui_db::{Database, ErrorKind, Schema, Text, Value};
 
 fn open(fixture: &support::Fixture) -> Database {
     let schema = Schema::builder("types_schema", 1)

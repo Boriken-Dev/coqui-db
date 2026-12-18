@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# Throwaway PostgreSQL servers for coqui-sql's tests.
+# Throwaway PostgreSQL servers for coqui-db's tests.
 #
 #   test-postgres.sh start     start both servers and wait until they accept connections
 #   test-postgres.sh url       print the plain server's location
 #   test-postgres.sh tls-url   print the TLS-only server's location
 #   test-postgres.sh stop      remove both containers and the certificates
 #
-# `coqui-sql-pg` listens in plain text on 55432. `coqui-sql-pg-tls` listens on 55433 and takes
+# `coqui-db-pg` listens in plain text on 55432. `coqui-db-pg-tls` listens on 55433 and takes
 # TLS only; its certificate for `localhost` is signed by a throwaway CA made here with openssl.
 # The container engine is $COQUI_SQL_ENGINE (podman by default; docker works).
 set -euo pipefail
 
 engine="${COQUI_SQL_ENGINE:-podman}"
 image="docker.io/library/postgres:17"
-plain="coqui-sql-pg"
-tls_name="coqui-sql-pg-tls"
+plain="coqui-db-pg"
+tls_name="coqui-db-pg-tls"
 plain_port=55432
 tls_port=55433
 password="coqui"
-tls_dir="${TMPDIR:-/tmp}/coqui-sql-pg-tls"
+tls_dir="${TMPDIR:-/tmp}/coqui-db-pg-tls"
 
 make_certificates() {
   mkdir -p "$tls_dir"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=coqui-sql test CA" \
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=coqui-db test CA" \
     -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.pem" \
     -addext "basicConstraints=critical,CA:TRUE" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
@@ -82,7 +82,7 @@ tls_url() {
 stop() {
   "$engine" rm -f "$plain" "$tls_name" >/dev/null 2>&1 || true
   if [ -n "$tls_dir" ] && [ -d "$tls_dir" ]; then
-    rm -rf "${TMPDIR:-/tmp}/coqui-sql-pg-tls"
+    rm -rf "${TMPDIR:-/tmp}/coqui-db-pg-tls"
   fi
 }
 

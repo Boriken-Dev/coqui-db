@@ -6,7 +6,7 @@ mod support;
 
 use std::sync::{Arc, Barrier};
 
-use coqui_sql::{Database, ErrorKind, Schema, Text};
+use coqui_db::{Database, ErrorKind, Schema, Text};
 
 fn schema() -> Schema {
     Schema::builder("pragma_schema", 1)

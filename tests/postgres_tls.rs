@@ -6,9 +6,9 @@ mod support;
 
 use std::sync::Arc;
 
-use coqui_sql::tls::rustls::pki_types::pem::PemObject;
-use coqui_sql::tls::{Roots, rustls};
-use coqui_sql::{Database, Location};
+use coqui_db::tls::rustls::pki_types::pem::PemObject;
+use coqui_db::tls::{Roots, rustls};
+use coqui_db::{Database, Location};
 
 /// The TLS server's location without its `sslrootcert` and `sslmode`, with `extra` added.
 fn location(extra: &[(&str, &str)]) -> Location {

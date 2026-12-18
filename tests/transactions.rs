@@ -7,7 +7,7 @@ mod support;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use coqui_sql::{Access, Database, Dialect, Error, ErrorKind, Isolation, Value};
+use coqui_db::{Access, Database, Dialect, Error, ErrorKind, Isolation, Value};
 
 /// A failure a caller's own error type holds, as the plan's callers have.
 #[derive(Debug)]
@@ -351,7 +351,7 @@ on_each_dialect!(a_busy_database_is_timed_out_not_hung, |fixture| {
 mod postgres {
     use super::*;
 
-    fn show(tx: &mut coqui_sql::Transaction<'_>, setting: &str) -> Result<String, Error> {
+    fn show(tx: &mut coqui_db::Transaction<'_>, setting: &str) -> Result<String, Error> {
         tx.query_opt(&format!("SHOW {setting}"), &[])?
             .expect("a setting")
             .text(0)

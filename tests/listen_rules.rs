@@ -1,6 +1,6 @@
 //! What a dialect says about LISTEN, which needs no driver.
 
-use coqui_sql::Dialect;
+use coqui_db::Dialect;
 
 #[test]
 fn only_postgres_listens() {

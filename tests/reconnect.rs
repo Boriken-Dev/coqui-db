@@ -5,7 +5,7 @@ mod support;
 
 #[cfg(feature = "postgres")]
 mod postgres {
-    use coqui_sql::{Database, ErrorKind, Location};
+    use coqui_db::{Database, ErrorKind, Location};
 
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
@@ -51,8 +51,8 @@ mod postgres {
 
 #[cfg(feature = "testing")]
 mod server {
-    use coqui_sql::testing;
-    use coqui_sql::{Database, Error, Location};
+    use coqui_db::testing;
+    use coqui_db::{Database, Error, Location};
 
     #[test]
     #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]

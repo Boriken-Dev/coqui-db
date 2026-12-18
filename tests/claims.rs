@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use coqui_sql::{Claims, Database, Error, ErrorKind, Row, Schema, Text, Value};
+use coqui_db::{Claims, Database, Error, ErrorKind, Row, Schema, Text, Value};
 
 const TTL: Duration = Duration::from_secs(60);
 

@@ -6,7 +6,7 @@ mod support;
 
 use std::sync::{Arc, Barrier};
 
-use coqui_sql::{Database, ErrorKind, Schema, Text};
+use coqui_db::{Database, ErrorKind, Schema, Text};
 
 fn schema_of(version: i64, objects: &str) -> Schema {
     Schema::builder("vt", version)
@@ -261,8 +261,8 @@ on_each_dialect!(
 #[cfg(feature = "testing")]
 mod without_the_right_to_create {
     use super::*;
-    use coqui_sql::Location;
-    use coqui_sql::testing;
+    use coqui_db::Location;
+    use coqui_db::testing;
 
     /// A role that may read and write the test schema but not create in it, dropped with this.
     struct Role {
@@ -273,7 +273,7 @@ mod without_the_right_to_create {
 
     impl Role {
         fn new(server: &str, schema: &str) -> Self {
-            let name = format!("coqui_sql_ro_{}", &schema[schema.len() - 12..]);
+            let name = format!("coqui_db_ro_{}", &schema[schema.len() - 12..]);
             testing::admin(
                 &Location::parse(server).unwrap(),
                 &format!(

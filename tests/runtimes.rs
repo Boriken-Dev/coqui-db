@@ -4,7 +4,7 @@
 
 mod support;
 
-use coqui_sql::{Database, Error, Location};
+use coqui_db::{Database, Error, Location};
 
 fn use_and_drop(location: &Location) {
     let database = Database::builder(location.clone())

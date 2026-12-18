@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use coqui_sql::Lease;
+use coqui_db::Lease;
 
 const TTL: Duration = Duration::from_secs(10);
 

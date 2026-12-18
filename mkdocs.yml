@@ -1,8 +1,8 @@
-site_name: coqui-sql
+site_name: coqui-db
 site_description: "One synchronous API over SQLite and PostgreSQL"
-site_url: https://boriken-dev.github.io/coqui-sql/
-repo_url: https://github.com/Boriken-Dev/coqui-sql
-repo_name: Boriken-Dev/coqui-sql
+site_url: https://boriken-dev.github.io/coqui-db/
+repo_url: https://github.com/Boriken-Dev/coqui-db
+repo_name: Boriken-Dev/coqui-db
 edit_uri: edit/main/docs/
 
 # Constrained to docs/ so a strict build does not scan the repository's own markdown.
@@ -27,7 +27,7 @@ theme:
 
 nav:
   - Home: index.md
-  - Rust API: https://boriken-dev.github.io/coqui-sql/rust/index.html
+  - Rust API: https://boriken-dev.github.io/coqui-db/rust/index.html
 
 markdown_extensions:
   - admonition

@@ -1,15 +1,15 @@
-# coqui-sql
+# coqui-db
 
-[![Version](https://img.shields.io/crates/v/coqui-sql.svg)](https://crates.io/crates/coqui-sql)
-[![Rust version](https://img.shields.io/crates/msrv/coqui-sql.svg)](https://crates.io/crates/coqui-sql)
-[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](https://github.com/Boriken-Dev/coqui-sql/blob/main/LICENSE)
-[![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://boriken-dev.github.io/coqui-sql/)
-[![CI](https://img.shields.io/github/actions/workflow/status/Boriken-Dev/coqui-sql/test.yml)](https://github.com/Boriken-Dev/coqui-sql/actions/workflows/test.yml)
+[![Version](https://img.shields.io/crates/v/coqui-db.svg)](https://crates.io/crates/coqui-db)
+[![Rust version](https://img.shields.io/crates/msrv/coqui-db.svg)](https://crates.io/crates/coqui-db)
+[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](https://github.com/Boriken-Dev/coqui-db/blob/main/LICENSE)
+[![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://boriken-dev.github.io/coqui-db/)
+[![CI](https://img.shields.io/github/actions/workflow/status/Boriken-Dev/coqui-db/test.yml)](https://github.com/Boriken-Dev/coqui-db/actions/workflows/test.yml)
 
 **One synchronous API over SQLite and PostgreSQL: the same statements, transactions and schema
 on both.** Statements are written once with `$1` parameters, values cross as plain `Value`s, and
 a schema brings its own database up to date. See the
-[documentation site](https://boriken-dev.github.io/coqui-sql/).
+[documentation site](https://boriken-dev.github.io/coqui-db/).
 
 ## Features
 
@@ -34,7 +34,7 @@ a schema brings its own database up to date. See the
 ## Installation
 
 ```bash
-cargo add coqui-sql --features sqlite,postgres
+cargo add coqui-db --features sqlite,postgres
 ```
 
 | Feature | Adds | Needed for |
@@ -52,9 +52,9 @@ A database is opened from a location, with a schema; the same code runs on eithe
 ```rust
 # #[cfg(feature = "sqlite")]
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-use coqui_sql::{Database, Location, Schema, Text};
+use coqui_db::{Database, Location, Schema, Text};
 
-# let directory = std::env::temp_dir().join(format!("coqui-sql-readme-{}", std::process::id()));
+# let directory = std::env::temp_dir().join(format!("coqui-db-readme-{}", std::process::id()));
 # std::fs::create_dir_all(&directory)?;
 # let path = directory.join("app.db");
 let schema = Schema::builder("app_schema", 1)
@@ -83,11 +83,11 @@ assert_eq!(notes[0].text(0)?, "hello");
 Settings differ from their defaults as data:
 
 ```rust
-use coqui_sql::{Location, Settings};
+use coqui_db::{Location, Settings};
 
-# fn main() -> Result<(), coqui_sql::Error> {
+# fn main() -> Result<(), coqui_db::Error> {
 let location = Location::parse("postgres://app@db.example/app?sslmode=require")?;
-assert_eq!(location.tls_mode(), coqui_sql::TlsMode::Require);
+assert_eq!(location.tls_mode(), coqui_db::TlsMode::Require);
 
 let mut settings = Settings::default();
 settings.statement_timeout = std::time::Duration::from_millis(500);
@@ -132,4 +132,4 @@ A `v*` tag runs the test and strict docs gates, then creates the release from `C
 
 ## License
 
-[MPL-2.0](https://github.com/Boriken-Dev/coqui-sql/blob/main/LICENSE)
+[MPL-2.0](https://github.com/Boriken-Dev/coqui-db/blob/main/LICENSE)

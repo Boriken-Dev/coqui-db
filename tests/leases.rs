@@ -7,7 +7,7 @@ mod support;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use coqui_sql::{Database, Error, ErrorKind, Leases, Schema, Text};
+use coqui_db::{Database, Error, ErrorKind, Leases, Schema, Text};
 
 fn leases() -> Leases {
     Leases::new("leases").expect("a table name")
@@ -37,7 +37,7 @@ fn acquire(
     name: &str,
     holder: &str,
     ttl: Duration,
-) -> Option<coqui_sql::Lease> {
+) -> Option<coqui_db::Lease> {
     database
         .write(|tx| leases().acquire(tx, name, holder, ttl))
         .unwrap()

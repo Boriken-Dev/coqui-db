@@ -1,9 +1,9 @@
-# `coqui-sql` — API header
+# `coqui-db` — API header
 
-Header-file-style reference for the `coqui-sql` crate: every public item with its signature,
+Header-file-style reference for the `coqui-db` crate: every public item with its signature,
 contract and gotchas, so the crate can be used without reading its source. It ships inside the
 package and is self-contained. Development documentation lives with the source at
-<https://github.com/Boriken-Dev/coqui-sql>.
+<https://github.com/Boriken-Dev/coqui-db>.
 
 | Feature | Adds | Default |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ The root re-exports `Database`, `DatabaseBuilder`, `TransactionBuilder`, `Transa
 `SchemaBuilder`, `Text`, `Settings`, `Row` and `Value`. The modules `location` (`redact`), `tls`
 (`postgres`) and `testing` (`testing`) are public.
 
-## Locations (`coqui_sql::location`)
+## Locations (`coqui_db::location`)
 
 ```rust
 pub struct Location;   // Clone, PartialEq, Eq, FromStr, Display and Debug (password hidden)
@@ -68,7 +68,7 @@ impl Database {
 
 `Database` is `Send + Sync`. Its calls block the calling thread: async code calls them through
 `spawn_blocking`. PostgreSQL connections are driven by one current-thread Tokio runtime per
-database, on a thread named `coqui-sql-postgres`; the call waits on it with a parking executor that
+database, on a thread named `coqui-db-postgres`; the call waits on it with a parking executor that
 never enters a runtime, so any thread works. Dropping the database stops the runtime and joins the
 thread, waiting at most a second.
 
@@ -378,7 +378,7 @@ statement timeout, or a checkout that waited past `checkout_timeout`. `Display` 
 and its cause chain; for a server's own error it gives the severity and message only, never its
 `DETAIL` or `HINT`, which can quote row values.
 
-## TLS (`coqui_sql::tls`, `postgres`)
+## TLS (`coqui_db::tls`, `postgres`)
 
 ```rust
 #[non_exhaustive] pub enum Roots { Platform, File(PathBuf), Certificates(Vec<CertificateDer<'static>>) }  // Default: Platform
@@ -390,12 +390,12 @@ the builder's `Roots`. An empty root store is `InvalidLocation`. `require` encry
 certificate; `disable` sends plaintext. No pin, client certificate or channel binding is built in:
 `tls_client_config` is the way in.
 
-## Test support (`coqui_sql::testing`, `testing`)
+## Test support (`coqui_db::testing`, `testing`)
 
 ```rust
 pub struct TestSchema;
 impl TestSchema {
-    pub fn create(server: &str) -> Result<TestSchema>;   // makes coqui_sql_test_<uuid> on the server
+    pub fn create(server: &str) -> Result<TestSchema>;   // makes coqui_db_test_<uuid> on the server
     pub fn name(&self) -> &str;
     pub fn location(&self) -> Location;                  // the server's, with the schema first on the search path
 }                                                         // Drop drops the schema with CASCADE

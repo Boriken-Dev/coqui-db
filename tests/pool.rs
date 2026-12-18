@@ -7,7 +7,7 @@ mod support;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use coqui_sql::{Database, Error, ErrorKind};
+use coqui_db::{Database, Error, ErrorKind};
 
 on_each_dialect!(
     a_checkout_that_waits_past_its_limit_is_timed_out,

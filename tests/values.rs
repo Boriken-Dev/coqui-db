@@ -1,6 +1,6 @@
 //! Values and rows: what crosses the API, and what a wrong read says.
 
-use coqui_sql::{ErrorKind, Row, Value};
+use coqui_db::{ErrorKind, Row, Value};
 
 #[test]
 fn every_from_impl_makes_the_value_it_names() {

@@ -29,7 +29,7 @@ impl TestSchema {
     /// creating a schema fail with.
     pub fn create(server: &str) -> Result<Self> {
         let server = Location::parse(server)?;
-        let name = format!("coqui_sql_test_{}", uuid::Uuid::new_v4().simple());
+        let name = format!("coqui_db_test_{}", uuid::Uuid::new_v4().simple());
         admin(&server, &format!("CREATE SCHEMA {name}"))?;
         Ok(Self { server, name })
     }

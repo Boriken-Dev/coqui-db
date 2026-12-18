@@ -261,7 +261,7 @@ impl Runtime {
         let handle = runtime.handle().clone();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
-            .name("coqui-sql-postgres".to_owned())
+            .name("coqui-db-postgres".to_owned())
             .spawn(move || {
                 runtime.block_on(async {
                     let _ = stopped.await;

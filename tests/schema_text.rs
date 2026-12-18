@@ -1,6 +1,6 @@
 //! Reading schema text needs no database and no driver.
 
-use coqui_sql::{Dialect, ErrorKind, Schema, Text};
+use coqui_db::{Dialect, ErrorKind, Schema, Text};
 
 const BASE: &str = "CREATE TABLE IF NOT EXISTS vt (version INTEGER NOT NULL);";
 

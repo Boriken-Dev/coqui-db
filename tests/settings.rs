@@ -7,7 +7,7 @@ mod support;
 
 use std::time::Duration;
 
-use coqui_sql::{Database, Location, Settings};
+use coqui_db::{Database, Location, Settings};
 
 fn location(text: &str) -> Location {
     Location::parse(text).expect("a location")
@@ -102,7 +102,7 @@ fn a_pool_of_no_connections_is_refused_at_open() {
         .pool_size(0)
         .open()
         .unwrap_err();
-    assert_eq!(failure.kind(), coqui_sql::ErrorKind::Usage);
+    assert_eq!(failure.kind(), coqui_db::ErrorKind::Usage);
 }
 
 #[cfg(feature = "sqlite")]
@@ -125,7 +125,7 @@ fn the_busy_timeout_reaches_a_sqlite_connection() {
 #[cfg(feature = "testing")]
 mod postgres {
     use super::*;
-    use coqui_sql::ErrorKind;
+    use coqui_db::ErrorKind;
 
     fn setting(database: &Database, name: &str) -> String {
         database
@@ -149,7 +149,7 @@ mod postgres {
             .statement_timeout(Duration::from_millis(1500))
             .lock_timeout(Duration::from_secs(3))
             .idle_in_transaction_timeout(Duration::from_secs(4))
-            .session_setting("application_name", "coqui_sql_settings")
+            .session_setting("application_name", "coqui_db_settings")
             .open()
             .unwrap();
         assert_eq!(setting(&database, "statement_timeout"), "1500ms");
@@ -158,7 +158,7 @@ mod postgres {
             setting(&database, "idle_in_transaction_session_timeout"),
             "4s"
         );
-        assert_eq!(setting(&database, "application_name"), "coqui_sql_settings");
+        assert_eq!(setting(&database, "application_name"), "coqui_db_settings");
     }
 
     #[test]

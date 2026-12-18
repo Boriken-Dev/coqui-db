@@ -1,13 +1,13 @@
 [package]
-name = "coqui-sql"
+name = "coqui-db"
 version = "0.0.0-alpha.0"
 description = "One synchronous API over SQLite and PostgreSQL: transactions with a fixed isolation, a schema that brings itself up to date, reconnects, and rustls"
 readme = "README.md"
 edition = "2024"
 rust-version = "1.89"
 license = "MPL-2.0"
-repository = "https://github.com/Boriken-Dev/coqui-sql"
-homepage = "https://boriken-dev.github.io/coqui-sql/"
+repository = "https://github.com/Boriken-Dev/coqui-db"
+homepage = "https://boriken-dev.github.io/coqui-db/"
 keywords = ["sql", "sqlite", "postgres", "database"]
 categories = ["database"]
 exclude = [".*", "*.local.*", "/tools/"]

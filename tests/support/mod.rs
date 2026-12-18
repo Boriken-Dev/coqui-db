@@ -1,7 +1,7 @@
 //! What the integration tests share: a database on each dialect, made fresh for a test.
 #![allow(dead_code, reason = "each test binary uses some of these")]
 
-use coqui_sql::Location;
+use coqui_db::Location;
 
 /// The variable naming a plaintext PostgreSQL server the tests may create schemas on.
 pub const POSTGRES_URL: &str = "COQUI_SQL_TEST_POSTGRES_URL";
@@ -19,7 +19,7 @@ pub struct Fixture {
 enum Guard {
     Directory(tempfile::TempDir),
     #[cfg(feature = "testing")]
-    Schema(coqui_sql::testing::TestSchema),
+    Schema(coqui_db::testing::TestSchema),
 }
 
 /// The value of `name`, or a failure that says what to set: a PostgreSQL test run without its
@@ -45,7 +45,7 @@ pub fn sqlite() -> Fixture {
 /// A schema of its own on the PostgreSQL server `COQUI_SQL_TEST_POSTGRES_URL` names.
 #[cfg(feature = "testing")]
 pub fn postgres() -> Fixture {
-    let schema = coqui_sql::testing::TestSchema::create(&required(POSTGRES_URL))
+    let schema = coqui_db::testing::TestSchema::create(&required(POSTGRES_URL))
         .expect("a schema on the test server");
     let location = schema.location();
     Fixture {
@@ -82,10 +82,10 @@ macro_rules! on_each_dialect {
 }
 
 /// A schema of one version table and one table of items, the same text on both dialects.
-pub fn items_schema() -> coqui_sql::Schema {
-    coqui_sql::Schema::builder("test_schema", 1)
+pub fn items_schema() -> coqui_db::Schema {
+    coqui_db::Schema::builder("test_schema", 1)
         .label("the tests' items schema")
-        .objects(coqui_sql::Text::new().shared(
+        .objects(coqui_db::Text::new().shared(
             "CREATE TABLE IF NOT EXISTS test_schema (version INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS items (
                  id INTEGER PRIMARY KEY,
@@ -101,8 +101,8 @@ pub fn items_schema() -> coqui_sql::Schema {
 
 /// A database on `fixture` with the items schema in place.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub fn open(fixture: &Fixture) -> coqui_sql::Database {
-    coqui_sql::Database::builder(fixture.location.clone())
+pub fn open(fixture: &Fixture) -> coqui_db::Database {
+    coqui_db::Database::builder(fixture.location.clone())
         .schema(items_schema())
         .open()
         .expect("the database opens")

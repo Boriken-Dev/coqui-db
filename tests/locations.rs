@@ -1,7 +1,7 @@
 //! Reading a location, and keeping its password out of every message.
 
-use coqui_sql::location::{self, TlsMode};
-use coqui_sql::{Dialect, ErrorKind, Location};
+use coqui_db::location::{self, TlsMode};
+use coqui_db::{Dialect, ErrorKind, Location};
 
 #[test]
 fn sqlite_and_sqlite_slashes_both_name_a_file() {

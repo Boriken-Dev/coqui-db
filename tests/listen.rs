@@ -7,7 +7,7 @@ mod support;
 #[cfg(feature = "sqlite")]
 #[test]
 fn on_sqlite_listen_and_notify_are_unsupported() {
-    use coqui_sql::ErrorKind;
+    use coqui_db::ErrorKind;
 
     let fixture = support::sqlite();
     let database = support::open(&fixture);
@@ -28,7 +28,7 @@ mod postgres {
     use super::*;
     use std::time::Duration;
 
-    use coqui_sql::{Database, Error, ErrorKind, Event, Listener};
+    use coqui_db::{Database, Error, ErrorKind, Event, Listener};
 
     /// A failure that rolls the work back, whatever the work did.
     #[derive(Debug)]
@@ -49,7 +49,7 @@ mod postgres {
     /// so tests running side by side on one server would hear each other on a shared name.
     fn channel(fixture: &support::Fixture, name: &str) -> String {
         let text = fixture.location.as_str();
-        let at = text.find("coqui_sql_test_").expect("a test schema") + "coqui_sql_test_".len();
+        let at = text.find("coqui_db_test_").expect("a test schema") + "coqui_db_test_".len();
         format!("{name}_{}", &text[at..at + 12])
     }
 
@@ -123,7 +123,7 @@ mod postgres {
     {
         let fixture = support::postgres();
         let events = channel(&fixture, "events");
-        let name = format!("coqui-sql-listen-{}", std::process::id());
+        let name = format!("coqui-db-listen-{}", std::process::id());
         let listening = Database::builder(fixture.location.clone())
             .session_setting("application_name", &name)
             .listen_retry(Duration::from_millis(100))
@@ -136,7 +136,7 @@ mod postgres {
             notification(listener.recv(Duration::from_secs(5)).unwrap()).1,
             "before"
         );
-        coqui_sql::testing::admin(
+        coqui_db::testing::admin(
             &fixture.location,
             &format!(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \

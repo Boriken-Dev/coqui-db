@@ -5,7 +5,7 @@
 
 mod support;
 
-use coqui_sql::{Database, Dialect, Schema, Text};
+use coqui_db::{Database, Dialect, Schema, Text};
 
 fn schema() -> Schema {
     Schema::builder("dialect_schema", 1)
