@@ -26,6 +26,10 @@ a schema brings its own database up to date. See the
   `non_defaults()` lists what departs from the defaults, never as a warning.
 - **TLS through rustls** — `verify-full` by default, with roots from a file, the platform or the
   caller, and a hook for the caller's own verifier.
+- **Leases and claims** — one holder of a name at a time, judged on the database's clock; ready rows
+  taken by one worker at a time (`FOR UPDATE SKIP LOCKED` on PostgreSQL, the write lock on SQLite).
+- **Events** — `LISTEN` on a connection of its own that reconnects, and `NOTIFY` at commit, on
+  PostgreSQL; SQLite answers `Unsupported`.
 
 ## Installation
 
@@ -35,9 +39,9 @@ cargo add coqui-sql --features sqlite,postgres
 
 | Feature | Adds | Needed for |
 | --- | --- | --- |
-| (none) | `Location`, `redact`, `Value`, `Row`, `Dialect`, `Error`, `Settings`, `Schema` and its text parser | reading a location or a schema with no driver |
-| `sqlite` | `Database` and its transactions on SQLite, through `rusqlite` (bundled; needs a C compiler) | SQLite databases |
-| `postgres` | `Database` on PostgreSQL, through `tokio-postgres`, `tokio-rustls`, `rustls` (ring), `rustls-native-certs` and `tokio` | PostgreSQL databases |
+| (none) | `Location`, `redact`, `Value`, `Row`, `Dialect`, `Error`, `Settings`, `Schema` and its text parser, `Lease::next` | reading a location or a schema with no driver |
+| `sqlite` | `Database`, its transactions, `Leases`, `Claims` and `listen` (unsupported) on SQLite, through `rusqlite` (bundled; needs a C compiler) | SQLite databases |
+| `postgres` | `Database` on PostgreSQL with `Listener`, through `tokio-postgres`, `tokio-rustls`, `rustls` (ring), `rustls-native-certs` and `tokio` | PostgreSQL databases |
 | `testing` | `testing::TestSchema` and `testing::admin`; implies `postgres` | tests on a PostgreSQL server |
 | `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` | settings read from a document |
 
