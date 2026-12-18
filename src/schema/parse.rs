@@ -180,7 +180,7 @@ fn made_columns(text: &str) -> Result<Vec<String>> {
     }
     let mut columns = Vec::new();
     for element in elements {
-        let first = element.split_whitespace().next().ok_or_else(unreadable)?;
+        let (first, rest, quoted) = first_word(element).ok_or_else(unreadable)?;
         let constraint = [
             "PRIMARY",
             "UNIQUE",
@@ -190,12 +190,36 @@ fn made_columns(text: &str) -> Result<Vec<String>> {
             "EXCLUDE",
         ]
         .iter()
-        .any(|word| first.eq_ignore_ascii_case(word));
-        if !constraint && !first.contains('=') {
-            columns.push(first.trim_matches('"').to_ascii_lowercase());
+        .any(|word| !quoted && first.eq_ignore_ascii_case(word));
+        // `key=value` and `key = value` are options of a virtual table, not columns.
+        if !constraint && !rest.starts_with('=') {
+            columns.push(first.to_ascii_lowercase());
         }
     }
     Ok(columns)
+}
+
+/// The name an element of a column list starts with, quotes taken off, and what follows it with
+/// its leading whitespace removed, and whether it was quoted. A quoted name may hold spaces; an
+/// unquoted one ends at whitespace, `=` or `(`.
+fn first_word(element: &str) -> Option<(&str, &str, bool)> {
+    let element = element.trim_start();
+    let close = match element.chars().next()? {
+        '"' => Some('"'),
+        '`' => Some('`'),
+        '[' => Some(']'),
+        _ => None,
+    };
+    if let Some(close) = close {
+        let inner = &element[1..];
+        if let Some(end) = inner.find(close) {
+            return Some((&inner[..end], inner[end + 1..].trim_start(), true));
+        }
+    }
+    let end = element
+        .find(|character: char| character.is_whitespace() || matches!(character, '=' | '('))
+        .unwrap_or(element.len());
+    Some((&element[..end], element[end..].trim_start(), false))
 }
 
 #[cfg(test)]
@@ -216,6 +240,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(virtual_columns, ["body"]);
+    }
+
+    #[test]
+    fn an_fts5_column_with_a_flag_and_spaced_options_are_read_as_columns_and_options() {
+        let columns = made_columns(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS v USING fts5(title, item UNINDEXED, \"note\" UNINDEXED, \
+             tokenize = 'porter unicode61', prefix='2 3', content = '')",
+        )
+        .unwrap();
+        assert_eq!(columns, ["title", "item", "note"]);
+    }
+
+    #[test]
+    fn a_quoted_name_may_hold_spaces_and_a_constraint_may_have_no_space_before_its_list() {
+        let columns = made_columns(
+            "CREATE TABLE IF NOT EXISTS t (\"my col\" INTEGER, [other one] TEXT, \"check\" INTEGER, \
+             CHECK(a > 0), UNIQUE(a), PRIMARY KEY(a))",
+        )
+        .unwrap();
+        assert_eq!(columns, ["my col", "other one", "check"]);
     }
 
     #[test]

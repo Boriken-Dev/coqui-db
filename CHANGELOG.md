@@ -31,3 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   at commit, `Dialect::supports_listen` says which databases listen, and SQLite answers
   `Unsupported`.
 - `Text::and` joins two schema texts, dialect by dialect.
+
+### Fixed
+
+- A schema check read the options of an FTS5 table written with spaces (`tokenize = '...'`) as
+  columns and refused the database as lacking them. A quoted column name with spaces and a constraint
+  written `CHECK(...)` without a space are read right too.

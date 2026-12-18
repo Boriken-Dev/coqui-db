@@ -371,3 +371,111 @@ mod without_the_right_to_create {
         }
     }
 }
+
+// Columns the check reads out of the text of a table.
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn an_fts5_table_with_unindexed_columns_and_spaced_options_opens_again() {
+    let fixture = support::sqlite();
+    let objects = format!(
+        "{BASE} CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(
+             title,
+             item UNINDEXED,
+             \"note\" UNINDEXED,
+             tokenize = 'porter unicode61',
+             prefix = '2 3'
+         );"
+    );
+    let first = Database::builder(fixture.location.clone())
+        .schema(schema_of(1, &objects))
+        .open()
+        .unwrap();
+    first
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO docs (title, item, note) VALUES ('running fast', 'a-1', 'n')",
+                &[],
+            )
+        })
+        .unwrap();
+    // The second open runs the check for the columns the text names: `UNINDEXED`, `tokenize` and
+    // `prefix` are no columns of the table.
+    let second = Database::builder(fixture.location.clone())
+        .schema(schema_of(1, &objects))
+        .open()
+        .expect("every column the text names is there, and only those");
+    let found = second
+        .read(|tx| tx.query("SELECT item FROM docs WHERE docs MATCH 'run'", &[]))
+        .unwrap();
+    assert_eq!(found[0].text(0).unwrap(), "a-1");
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_column_the_text_names_that_the_table_lacks_is_refused_even_in_an_fts5_table() {
+    let fixture = support::sqlite();
+    let old = format!(
+        "{BASE} CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(title, tokenize = 'porter');"
+    );
+    let new = format!(
+        "{BASE} CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(title, item UNINDEXED, \
+         tokenize = 'porter');"
+    );
+    Database::builder(fixture.location.clone())
+        .schema(schema_of(1, &old))
+        .open()
+        .unwrap();
+    let refused = Database::builder(fixture.location.clone())
+        .schema(schema_of(1, &new))
+        .open()
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    assert!(refused.to_string().contains("item"), "{refused}");
+    assert!(
+        !refused.to_string().contains("tokenize") && !refused.to_string().contains("unindexed"),
+        "{refused}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[test]
+#[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+fn a_postgres_generated_column_parses_opens_and_is_filled_by_the_server() {
+    let fixture = support::postgres();
+    let objects = format!(
+        "{BASE} CREATE TABLE IF NOT EXISTS articles (
+             id INTEGER PRIMARY KEY,
+             title TEXT NOT NULL,
+             search tsvector GENERATED ALWAYS AS (to_tsvector('simple', title)) STORED,
+             CONSTRAINT titled CHECK (title <> '')
+         );
+         CREATE INDEX IF NOT EXISTS articles_search ON articles USING gin (search);"
+    );
+    let first = Database::builder(fixture.location.clone())
+        .schema(schema_of(1, &objects))
+        .open()
+        .unwrap();
+    first
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO articles (id, title) VALUES (1, 'Quick brown fox')",
+                &[],
+            )
+        })
+        .unwrap();
+    // Opened again, the check finds `search` among the table's columns.
+    let second = Database::builder(fixture.location.clone())
+        .schema(schema_of(1, &objects))
+        .open()
+        .unwrap();
+    let found = second
+        .read(|tx| {
+            tx.query(
+                "SELECT id FROM articles WHERE search @@ to_tsquery('simple', 'fox')",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(found[0].int(0).unwrap(), 1);
+}
