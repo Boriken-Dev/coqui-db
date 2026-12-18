@@ -1,0 +1,59 @@
+[package]
+name = "coqui-sql"
+version = "0.0.0-alpha.0"
+description = "One synchronous API over SQLite and PostgreSQL: transactions with a fixed isolation, a schema that brings itself up to date, reconnects, and rustls"
+readme = "README.md"
+edition = "2024"
+rust-version = "1.89"
+license = "MPL-2.0"
+repository = "https://github.com/Boriken-Dev/coqui-sql"
+homepage = "https://boriken-dev.github.io/coqui-sql/"
+keywords = ["sql", "sqlite", "postgres", "database"]
+categories = ["database"]
+exclude = [".*", "*.local.*", "/tools/"]
+# Nothing is published until the owner chooses a release.
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unsafe_code = "forbid"
+
+[features]
+# A default build has no database driver; each database is a feature.
+default = []
+# SQLite through `rusqlite`, which compiles SQLite and so needs a C compiler.
+sqlite = ["dep:rusqlite"]
+# PostgreSQL through `tokio-postgres`, with rustls (the ring provider) for TLS.
+postgres = ["dep:tokio-postgres", "dep:tokio-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:tokio"]
+# `testing::TestSchema`, a schema of its own on a test server.
+testing = ["postgres", "dep:uuid"]
+# guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings`.
+guatiao = ["dep:guatiao"]
+
+[dependencies]
+# Every setting is described, so a profile can judge it and a caller can list what departs from its defaults.
+coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "8b640c314b7a08abaf7e58c66c04c818b4f32ad9", features = ["derive", "zeroize"] }
+thiserror = { version = "2", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+rusqlite = { version = "0.41", optional = true, default-features = false, features = ["bundled", "cache"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "time", "sync"] }
+tokio-postgres = { version = "0.7.18", optional = true, default-features = false, features = ["runtime"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "ring"] }
+rustls-native-certs = { version = "0.8", optional = true }
+uuid = { version = "1", optional = true, default-features = false, features = ["std", "v4"] }
+# The revision AI6 names, so a settings type reads the same in both.
+guatiao = { git = "https://github.com/Boriken-Dev/guatiao", rev = "11500898fa95bf9155da8ed524d183c87951d83e", optional = true }
+
+[dev-dependencies]
+# The directories SQLite tests keep their files in.
+tempfile = "3"
+# A certificate authority the server does not trust.
+rcgen = "0.14"
+# A Database is used and dropped on both kinds of Tokio runtime.
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

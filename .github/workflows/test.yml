@@ -1,0 +1,97 @@
+name: Test
+
+# On demand: workflow_dispatch (optionally at a ref), or a pushed "ci-*" tag, which is
+# throwaway and deleted after its run. Not run on every push.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to test (branch, tag, or SHA)"
+        required: false
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to test (branch, tag, or SHA)"
+        type: string
+        required: false
+        default: ""
+  push:
+    tags:
+      - "ci-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The committed public API, so a change to it is seen in review. Regenerate with:
+  # cargo +nightly-2026-09-21 public-api --all-features -sss --color never > tools/public-api.txt
+  public-api:
+    name: Public API snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      # cargo-public-api 0.52 reads the rustdoc JSON of this nightly.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-21
+      - name: Install cargo-public-api
+        run: cargo +stable install cargo-public-api --version 0.52.0 --locked
+      - name: Compare with tools/public-api.txt
+        run: |
+          cargo +nightly-2026-09-21 public-api --all-features -sss --color never > "$RUNNER_TEMP/public-api.txt"
+          diff -u tools/public-api.txt "$RUNNER_TEMP/public-api.txt"
+
+  rust:
+    name: Rust (${{ matrix.os }}, Rust ${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        toolchain: [stable, "1.89"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+        if: matrix.toolchain == 'stable'
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      # PostgreSQL for the tests: a plaintext server and a TLS-only one whose certificate a
+      # throwaway CA signs. Linux runners only; the other legs run the tests that need no
+      # server and report the rest as ignored.
+      - name: Start PostgreSQL
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        env:
+          COQUI_SQL_ENGINE: docker
+        run: |
+          bash tools/test-postgres.sh start
+          echo "COQUI_SQL_TEST_POSTGRES_URL=$(bash tools/test-postgres.sh url)" >> "$GITHUB_ENV"
+          echo "COQUI_SQL_TEST_POSTGRES_TLS_URL=$(bash tools/test-postgres.sh tls-url)" >> "$GITHUB_ENV"
+      - name: Test with the servers
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --all-features -- --include-ignored
+      - name: Test without a server
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test --all-features
+      - run: cargo test --no-default-features
+      - run: cargo test --features sqlite
+      - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
