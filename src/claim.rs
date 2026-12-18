@@ -1,0 +1,239 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Claims: rows of the caller's own table taken by one worker at a time, and given back when the
+//! claim lapses.
+
+use core::time::Duration;
+
+use crate::dialect::Dialect;
+use crate::error::{Error, Result};
+use crate::schema::is_identifier;
+use crate::transaction::Transaction;
+use crate::value::{Row, Value};
+
+/// How workers claim rows of one table: which columns hold the claim, which rows are ready, and
+/// in what order they go.
+///
+/// The table is the caller's. Besides its key it needs a holder column (text, `NULL` or empty
+/// when unclaimed) and an until column (a floating-point time, in Unix seconds on the database's
+/// clock). A row is claimable when it is ready and unclaimed, or its claim has lapsed.
+///
+/// Table and column names must be identifiers (`[A-Za-z_][A-Za-z0-9_]*`), which each call
+/// checks before it sends anything. [`ready`](Self::ready), [`order`](Self::order) and
+/// [`set`](Self::set) are SQL the caller writes: they are put in the statement as given, and
+/// take no parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct Claims {
+    table: String,
+    key: String,
+    holder: String,
+    until: String,
+    ready: String,
+    order: Option<String>,
+    set: Option<String>,
+    returning: Option<Vec<String>>,
+}
+
+impl Claims {
+    /// Claims on `table`, keyed by `id`, held in `claimed_by` until `claimed_until`, every row
+    /// ready, taken in key order, and returning the key.
+    pub fn new(table: &str) -> Self {
+        Self {
+            table: table.to_owned(),
+            key: "id".to_owned(),
+            holder: "claimed_by".to_owned(),
+            until: "claimed_until".to_owned(),
+            ready: "1 = 1".to_owned(),
+            order: None,
+            set: None,
+            returning: None,
+        }
+    }
+
+    /// The column that identifies a row.
+    pub fn key(mut self, column: &str) -> Self {
+        column.clone_into(&mut self.key);
+        self
+    }
+
+    /// The column that names who holds the claim.
+    pub fn holder(mut self, column: &str) -> Self {
+        column.clone_into(&mut self.holder);
+        self
+    }
+
+    /// The column that holds when the claim lapses.
+    pub fn until(mut self, column: &str) -> Self {
+        column.clone_into(&mut self.until);
+        self
+    }
+
+    /// The condition a row must meet to be claimed, as a SQL expression (for example `due <=
+    /// 100`).
+    pub fn ready(mut self, condition: &str) -> Self {
+        condition.clone_into(&mut self.ready);
+        self
+    }
+
+    /// The `ORDER BY` terms rows are taken in, as SQL.
+    pub fn order(mut self, order: &str) -> Self {
+        self.order = Some(order.to_owned());
+        self
+    }
+
+    /// Assignments run on each row claimed, besides the claim's own, as SQL (for example
+    /// `attempts = attempts + 1`).
+    pub fn set(mut self, assignments: &str) -> Self {
+        self.set = Some(assignments.to_owned());
+        self
+    }
+
+    /// The columns [`claim`](Self::claim) returns, as they are after the claim.
+    pub fn returning(mut self, columns: &[&str]) -> Self {
+        self.returning = Some(columns.iter().map(|column| (*column).to_owned()).collect());
+        self
+    }
+
+    /// Claims up to `limit` ready rows for `holder` until `ttl` from now, and returns them.
+    ///
+    /// A row is taken when its holder is empty or its claim has lapsed. On PostgreSQL the rows
+    /// are chosen `FOR UPDATE SKIP LOCKED`, so a claimer skips the rows another transaction
+    /// holds and never waits for them. On SQLite the statement runs under the write
+    /// transaction's lock, so one claimer at a time chooses and the next sees the rows taken.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` in a transaction that cannot write, or for a name that is not an identifier;
+    /// the database's own otherwise.
+    pub fn claim(
+        &self,
+        tx: &mut Transaction<'_>,
+        holder: &str,
+        ttl: Duration,
+        limit: usize,
+    ) -> Result<Vec<Row>> {
+        tx.require_write("rows are claimed in a write transaction")?;
+        self.check()?;
+        if holder.is_empty() {
+            return Err(Error::usage("the holder of a claim must not be empty"));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (table, key, holder_column, until) =
+            (&self.table, &self.key, &self.holder, &self.until);
+        let order = self.order.as_deref().unwrap_or(key);
+        let extra = self
+            .set
+            .as_deref()
+            .map_or_else(String::new, |set| format!(", {set}"));
+        let returning = self
+            .returning
+            .as_ref()
+            .map_or_else(|| key.clone(), |columns| columns.join(", "));
+        let skip = match tx.dialect() {
+            Dialect::Postgres => " FOR UPDATE SKIP LOCKED",
+            Dialect::Sqlite => "",
+        };
+        let now = tx.now()?;
+        tx.query(
+            &format!(
+                "UPDATE {table} SET {holder_column} = $1, {until} = $2{extra} \
+                 WHERE {key} IN (SELECT {key} FROM {table} WHERE ({ready}) \
+                 AND ({holder_column} IS NULL OR {holder_column} = '' OR {until} IS NULL \
+                 OR {until} < $3) ORDER BY {order} LIMIT $4{skip}) RETURNING {returning}",
+                ready = self.ready,
+            ),
+            &[
+                Value::from(holder),
+                Value::Real(now + ttl.as_secs_f64()),
+                Value::Real(now),
+                Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
+            ],
+        )
+    }
+
+    /// Moves the claim of `holder` on the rows `keys` to `ttl` from now. Returns how many
+    /// rows were renewed: a row someone else holds is not `holder`'s to renew.
+    ///
+    /// # Errors
+    ///
+    /// As [`claim`](Self::claim).
+    pub fn renew(
+        &self,
+        tx: &mut Transaction<'_>,
+        holder: &str,
+        keys: &[Value],
+        ttl: Duration,
+    ) -> Result<u64> {
+        tx.require_write("claims are renewed in a write transaction")?;
+        self.check()?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let now = tx.now()?;
+        let (table, until, holder_column) = (&self.table, &self.until, &self.holder);
+        let mut params = vec![Value::from(holder), Value::Real(now + ttl.as_secs_f64())];
+        let marks = keys_in(&mut params, keys);
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET {until} = $2 WHERE {holder_column} = $1 AND {} IN ({marks})",
+                self.key
+            ),
+            &params,
+        )
+    }
+
+    /// Gives up the claim of `holder` on the rows `keys`, so another may take them. Returns how
+    /// many rows were released.
+    ///
+    /// # Errors
+    ///
+    /// As [`claim`](Self::claim).
+    pub fn release(&self, tx: &mut Transaction<'_>, holder: &str, keys: &[Value]) -> Result<u64> {
+        tx.require_write("claims are released in a write transaction")?;
+        self.check()?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let (table, until, holder_column) = (&self.table, &self.until, &self.holder);
+        let mut params = vec![Value::from(holder)];
+        let marks = keys_in(&mut params, keys);
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET {holder_column} = NULL, {until} = NULL \
+                 WHERE {holder_column} = $1 AND {} IN ({marks})",
+                self.key
+            ),
+            &params,
+        )
+    }
+
+    /// Refuses a name that is not an identifier.
+    fn check(&self) -> Result<()> {
+        let names = [&self.table, &self.key, &self.holder, &self.until]
+            .into_iter()
+            .chain(self.returning.iter().flatten());
+        for name in names {
+            if !is_identifier(name) {
+                return Err(Error::usage(
+                    "a table or column of a claim must be an identifier: letters, digits and `_`",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Appends `keys` to `params` and returns the placeholders that follow the ones already there.
+fn keys_in(params: &mut Vec<Value>, keys: &[Value]) -> String {
+    let first = params.len() + 1;
+    params.extend_from_slice(keys);
+    (first..first + keys.len())
+        .map(|number| format!("${number}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}

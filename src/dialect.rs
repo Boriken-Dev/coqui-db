@@ -28,6 +28,16 @@ impl Dialect {
         }
     }
 
+    /// Whether the database tells its connections of events (`LISTEN` and `NOTIFY`): PostgreSQL
+    /// does. SQLite does not, since one process holds its file.
+    #[must_use]
+    pub fn supports_listen(self) -> bool {
+        match self {
+            Self::Sqlite => false,
+            Self::Postgres => true,
+        }
+    }
+
     /// The database's name, as it spells itself.
     #[must_use]
     pub fn name(self) -> &'static str {

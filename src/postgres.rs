@@ -6,6 +6,7 @@
 
 mod block_on;
 pub(crate) mod connection;
+mod listen;
 pub(crate) mod tls;
 
 use alloc::sync::Arc;
@@ -67,6 +68,15 @@ impl Backend {
             *client = self.link.connect()?;
         }
         Ok(client)
+    }
+
+    /// Starts a listener on `channels`, on a connection of its own.
+    pub(crate) fn listen(
+        &self,
+        channels: &[&str],
+        retry: core::time::Duration,
+    ) -> Result<crate::listen::Listener> {
+        self.link.listen(channels, retry)
     }
 
     /// A new client in place of `client`, which the server closed.

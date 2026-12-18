@@ -12,6 +12,7 @@ use coqui_builder::{Datum, NonDefault, Shown};
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
+use crate::listen::Listener;
 use crate::location::{Location, TlsMode};
 use crate::schema::Schema;
 use crate::settings::Settings;
@@ -108,6 +109,12 @@ impl DatabaseBuilder {
     /// until one is free.
     pub fn checkout_timeout(mut self, timeout: Duration) -> Self {
         self.settings.checkout_timeout = Some(timeout);
+        self
+    }
+
+    /// How long a listener waits before it makes its connection again. Default 1 s.
+    pub fn listen_retry(mut self, retry: Duration) -> Self {
+        self.settings.listen_retry = retry;
         self
     }
 
@@ -304,6 +311,34 @@ impl Database {
     #[must_use]
     pub fn stats(&self) -> Stats {
         self.counters.read()
+    }
+
+    /// A [`Listener`](crate::Listener) on `channels`, on a connection of its own, so it takes no
+    /// slot of the pool. It reports each notification sent on a channel by any connection of the
+    /// database ([`Transaction::notify`]), and an [`Event::Reconnected`](crate::Event::Reconnected)
+    /// after it lost its connection and made it again, every
+    /// [`listen_retry`](DatabaseBuilder::listen_retry); anything sent while it was down is lost.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` on SQLite. `Usage` for no channel, or a channel that is not an identifier of
+    /// at most 63 bytes. What connecting fails with otherwise.
+    pub fn listen(&self, channels: &[&str]) -> Result<Listener> {
+        if !self.dialect().supports_listen() {
+            return Err(crate::listen::unsupported());
+        }
+        if channels.is_empty() {
+            return Err(Error::usage("a listener needs at least one channel"));
+        }
+        for channel in channels {
+            crate::listen::check_channel(channel)?;
+        }
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(_) => Err(crate::listen::unsupported()),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(backend) => backend.listen(channels, self.settings.listen_retry),
+        }
     }
 
     /// Runs `work` in a transaction that writes nothing: `REPEATABLE READ READ ONLY` on

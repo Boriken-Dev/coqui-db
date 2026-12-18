@@ -265,3 +265,15 @@ mod postgres {
         );
     }
 }
+
+#[test]
+fn the_listen_retry_is_one_second_and_a_changed_one_is_reported_as_data() {
+    assert_eq!(Settings::default().listen_retry, Duration::from_secs(1));
+    let builder =
+        Database::builder(location("postgres://u@db/app")).listen_retry(Duration::from_millis(250));
+    let found = builder.non_defaults();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].setting, "listen_retry");
+    assert_eq!(found[0].value.to_string(), "Duration(250ms)");
+    assert_eq!(found[0].default.to_string(), "Duration(1s)");
+}

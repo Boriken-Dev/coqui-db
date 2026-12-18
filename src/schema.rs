@@ -51,6 +51,21 @@ impl Text {
         self
     }
 
+    /// This text followed by `next`, dialect by dialect: what a dialect runs is its text of this
+    /// followed by its text of `next`. A dialect either lacks stays without it.
+    #[must_use]
+    pub fn and(self, next: Text) -> Text {
+        let join = |dialect| match (self.for_dialect(dialect), next.for_dialect(dialect)) {
+            (Some(first), Some(second)) => Some(format!("{first}\n;\n{second}")),
+            _ => None,
+        };
+        Text {
+            sqlite: join(Dialect::Sqlite),
+            postgres: join(Dialect::Postgres),
+            shared: None,
+        }
+    }
+
     fn for_dialect(&self, dialect: Dialect) -> Option<&str> {
         let own = match dialect {
             Dialect::Sqlite => self.sqlite.as_deref(),

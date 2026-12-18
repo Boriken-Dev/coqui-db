@@ -13,10 +13,15 @@
 extern crate alloc;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod claim;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod database;
 mod dialect;
 mod error;
+mod lease;
 mod lex;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod listen;
 pub mod location;
 #[cfg(feature = "postgres")]
 mod postgres;
@@ -39,9 +44,16 @@ pub mod tls {
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use claim::Claims;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use database::{Database, DatabaseBuilder, TransactionBuilder};
 pub use dialect::Dialect;
 pub use error::{Error, ErrorKind, Result};
+pub use lease::Lease;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use lease::Leases;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use listen::{Event, Listener, Notification};
 pub use location::{Location, TlsMode};
 pub use schema::{Schema, SchemaBuilder, Text};
 pub use settings::Settings;

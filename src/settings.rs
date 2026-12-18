@@ -58,6 +58,9 @@ pub struct Settings {
     /// How long a call waits for a free connection before failing with `TimedOut`; `None`
     /// waits until one is free. Default `None`.
     pub checkout_timeout: Option<Duration>,
+    /// How long a listener waits before it makes its connection again after losing it, and
+    /// again after each failure. Default 1 s.
+    pub listen_retry: Duration,
     /// Server settings to `SET` on every new PostgreSQL connection, by name, except those the
     /// location's own `options` set. Default none.
     pub session_settings: BTreeMap<String, String>,
@@ -77,6 +80,7 @@ impl Default for Settings {
             busy_timeout: Duration::from_secs(30),
             pool_size: 1,
             checkout_timeout: None,
+            listen_retry: Duration::from_secs(1),
             session_settings: BTreeMap::new(),
         }
     }

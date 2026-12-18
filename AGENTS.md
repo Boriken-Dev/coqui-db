@@ -13,13 +13,14 @@ package and is self-contained. Development documentation lives with the source a
 | `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` (`guatiao`) | no |
 
 MSRV 1.89, edition 2024. A default build depends on `coqui-builder` and `thiserror` and has no
-driver: it reads a `Location`, a `Schema`'s text and a `Row`. `Database`, `DatabaseBuilder`,
-`TransactionBuilder`, `Transaction`, `Access`, `Isolation` and `Stats` exist with `sqlite` or
-`postgres`. The crate holds no `unsafe` (`#![forbid(unsafe_code)]`), no `static` and no logger;
+driver: it reads a `Location`, a `Schema`'s text, a `Row` and the `Lease` rule. `Database`,
+`DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`, `Isolation`, `Stats`, `Leases`,
+`Claims`, `Listener`, `Event` and `Notification` exist with `sqlite` or `postgres`; only `postgres`
+listens. The crate holds no `unsafe` (`#![forbid(unsafe_code)]`), no `static` and no logger;
 with a driver it emits `tracing` events at `debug`.
 
 The root re-exports `Database`, `DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`,
-`Isolation`, `Stats`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
+`Isolation`, `Stats`, `Lease`, `Leases`, `Claims`, `Listener`, `Event`, `Notification`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
 `SchemaBuilder`, `Text`, `Settings`, `Row` and `Value`. The modules `location` (`redact`), `tls`
 (`postgres`) and `testing` (`testing`) are public.
 
@@ -61,6 +62,7 @@ impl Database {
     pub fn read_one(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>>;
     pub fn write<T, E: From<Error>>(&self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn transaction(&self, access: Access) -> TransactionBuilder<'_>;   // .isolation(Isolation).run(work)
+    pub fn listen(&self, channels: &[&str]) -> Result<Listener>;           // PostgreSQL; Unsupported on SQLite
 }
 ```
 
@@ -97,6 +99,7 @@ impl DatabaseBuilder {
     pub fn busy_timeout(self, timeout: Duration) -> Self;
     pub fn pool_size(self, size: usize) -> Self;
     pub fn checkout_timeout(self, timeout: Duration) -> Self;
+    pub fn listen_retry(self, retry: Duration) -> Self;
     pub fn session_setting(self, name: impl Into<String>, value: impl Into<String>) -> Self;
     pub fn schema(self, schema: Schema) -> Self;
     pub fn tls_roots(self, roots: tls::Roots) -> Self;                          // postgres
@@ -124,6 +127,7 @@ impl Transaction<'_> {
     pub fn query_opt(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>>;
     pub fn batch(&mut self, sql: &str) -> Result<()>;                               // no parameters; several statements
     pub fn now(&mut self) -> Result<f64>;                                           // the database's clock, Unix seconds
+    pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()>;           // delivered at commit; see LISTEN
 }
 ```
 
@@ -173,11 +177,13 @@ impl SchemaBuilder {   // #[must_use]
     pub fn step(self, version: i64, text: Text) -> Self;
     pub fn build(self) -> Result<Schema>;
 }
-impl Text { pub fn new() -> Text; pub fn sqlite(self, ..) -> Text; pub fn postgres(self, ..) -> Text; pub fn shared(self, ..) -> Text; }
+impl Text { pub fn new() -> Text; pub fn sqlite(self, ..) -> Text; pub fn postgres(self, ..) -> Text; pub fn shared(self, ..) -> Text;
+             pub fn and(self, next: Text) -> Text; }
 ```
 
 `Text` is a dialect's own text, else the shared one; `build` refuses a text a dialect has neither
-for (`Usage`; pass `""` for none). The objects are repeatable statements: `CREATE TABLE`, `CREATE
+for (`Usage`; pass `""` for none). `a.and(b)` is a's text then b's, dialect
+by dialect (what `Leases::schema` is joined to a schema with); a dialect either lacks stays without. The objects are repeatable statements: `CREATE TABLE`, `CREATE
 VIRTUAL TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX` and `CREATE VIEW`, each with `IF NOT EXISTS`,
 and `CREATE OR REPLACE VIEW`; anything else is `InvalidData`. A `;` inside a string, a quoted name, a
 dollar-quoted body or a comment does not split a statement. A seed is `INSERT` statements. The
@@ -198,6 +204,96 @@ Nothing runs when nothing is missing, so a role without `CREATE` opens a whole d
 something is missing and the role may not make it, the open is `PermissionDenied` naming everything
 missing, the role and the schema. A view is made when missing, not replaced.
 
+## Leases (`Lease`; `Leases` with `sqlite` or `postgres`)
+
+```rust
+pub struct Lease;   // Debug, Clone, PartialEq
+impl Lease {
+    pub fn next(name: &str, current: Option<&Lease>, holder: &str, ttl: Duration, now: f64) -> Option<Lease>;
+    pub fn name(&self) -> &str;  pub fn holder(&self) -> &str;
+    pub fn expires(&self) -> f64;                  // Unix seconds on the database's clock
+    pub fn term(&self) -> u64;
+}
+pub struct Leases;   // Debug, Clone
+impl Leases {
+    pub fn new(table: &str) -> Result<Leases>;      // Usage unless an identifier
+    pub fn table(&self) -> &str;
+    pub fn schema(&self) -> Text;                   // the table: name PRIMARY KEY, holder, expires, term
+    pub fn acquire(&self, tx: &mut Transaction<'_>, name: &str, holder: &str, ttl: Duration) -> Result<Option<Lease>>;
+    pub fn current(&self, tx: &mut Transaction<'_>, name: &str) -> Result<Option<Lease>>;
+    pub fn release(&self, tx: &mut Transaction<'_>, name: &str, holder: &str) -> Result<bool>;
+}
+```
+
+`Lease::next` is the whole rule, with no database: the holder asking again keeps its term and has its
+expiry moved to `now + ttl`; another holder is refused (`None`) while `expires >= now`; otherwise the
+lease is taken with the next term (1 for a name never held). Add `Leases::schema()` to your `Schema`
+with `Text::and`. `acquire` runs in a `Database::write` (`Usage` in a read, for an empty name or
+holder, or a zero `ttl`): it inserts the row if absent (`ON CONFLICT DO NOTHING`), reads it (`FOR
+UPDATE` on PostgreSQL; SQLite's `IMMEDIATE` transaction holds the write lock), asks `Lease::next` at
+`tx.now()` and writes the answer, so two askers never both win. A holder renews by asking again
+before `expires`: ask every `ttl / 3`. `current` is the live lease (held and not lapsed by the
+database's clock) and works in a read. `release` empties the holder and expires the lease, keeping
+the term, so the next asker, the releasing holder included, gets term + 1; it is `true` when
+`holder` held it.
+
+## Claims (`Claims`; `sqlite` or `postgres`)
+
+```rust
+pub struct Claims;   // Debug, Clone, PartialEq, Eq; #[must_use] builder
+impl Claims {
+    pub fn new(table: &str) -> Claims;           // key "id", holder "claimed_by", until "claimed_until", ready "1 = 1"
+    pub fn key(self, column: &str) -> Claims;    pub fn holder(self, column: &str) -> Claims;
+    pub fn until(self, column: &str) -> Claims;
+    pub fn ready(self, condition: &str) -> Claims;   // SQL, no parameters
+    pub fn order(self, order: &str) -> Claims;       // SQL; default the key
+    pub fn set(self, assignments: &str) -> Claims;   // SQL run on each row claimed, e.g. "attempts = attempts + 1"
+    pub fn returning(self, columns: &[&str]) -> Claims;   // default the key
+    pub fn claim(&self, tx: &mut Transaction<'_>, holder: &str, ttl: Duration, limit: usize) -> Result<Vec<Row>>;
+    pub fn renew(&self, tx: &mut Transaction<'_>, holder: &str, keys: &[Value], ttl: Duration) -> Result<u64>;
+    pub fn release(&self, tx: &mut Transaction<'_>, holder: &str, keys: &[Value]) -> Result<u64>;
+}
+```
+
+The table is the caller's: a key, a holder column (text, `NULL` or empty when unclaimed) and an until
+column (floating point, Unix seconds). `claim` runs in a `Database::write` and updates up to `limit`
+rows that are `ready` and unclaimed or lapsed (`until` before `tx.now()`), in `order`, then returns
+the `returning` columns as they are after the update. On PostgreSQL the choice is `FOR UPDATE SKIP
+LOCKED`: a claimer skips rows another transaction holds and never waits for them. On SQLite the same
+statement runs under the write transaction's lock, so one claimer at a time chooses and the next
+sees the rows taken. `renew` moves `until` to `ttl` from now on the rows `holder` holds; `release`
+clears holder and until; both return the rows changed (0 for another holder's rows). Every call is
+`Usage` in a read transaction, and the table and column names are checked as identifiers
+(`[A-Za-z_][A-Za-z0-9_]*`, `Usage` otherwise) before anything is sent. `ready`, `order` and `set` are
+SQL you write, put in the statement as given; they take no parameters (`$1` to `$4` are the claim's).
+
+## LISTEN and NOTIFY (`Database::listen`, `Transaction::notify`)
+
+```rust
+impl Dialect { pub fn supports_listen(self) -> bool; }   // PostgreSQL true, SQLite false
+impl Database { pub fn listen(&self, channels: &[&str]) -> Result<Listener>; }
+impl Transaction<'_> { pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()>; }
+pub struct Listener;   // Debug, Send; #[must_use]; dropping it ends its connection
+impl Listener {
+    pub fn recv(&self, timeout: Duration) -> Result<Option<Event>>;   // None when none came in time
+    pub fn try_recv(&self) -> Result<Option<Event>>;
+}
+#[non_exhaustive] pub enum Event { Notification(Notification), Reconnected }   // Debug, Clone, PartialEq, Eq
+#[non_exhaustive] pub struct Notification { pub channel: String, pub payload: String, pub process_id: i32 }
+```
+
+`listen` opens a connection of its own on the database's runtime (it takes no slot of the pool), issues
+`LISTEN` for each channel and returns once the server has answered. A channel is an identifier of at
+most 63 bytes (`Usage` otherwise, as is no channel), and its case is kept. `notify` runs
+`SELECT pg_notify($1, $2)` in a write transaction: it is delivered when the transaction commits and
+never if it rolls back; a payload of 8000 bytes or more is `Usage` before anything is sent. When the
+listener's connection is lost it is made again every `listen_retry` (1 s by default) with `LISTEN`
+issued again, and `Event::Reconnected` comes before any later notification: **what was sent while it
+was down is lost**, so read your state again on `Reconnected`. `recv` and `try_recv` are
+`ConnectionLost` once the database is dropped. Events queue without a limit until read. On SQLite,
+`listen` and `notify` are `Unsupported`: one process holds a SQLite database, so its events stay in
+process, and the crate offers no polling.
+
 ## Settings (`Settings`)
 
 ```rust
@@ -213,6 +309,7 @@ missing, the role and the schema. A view is made when missing, not replaced.
     pub busy_timeout: Duration,                  // 30 s (SQLite)
     pub pool_size: usize,                        // 1
     pub checkout_timeout: Option<Duration>,      // None: wait until a connection is free
+    pub listen_retry: Duration,                  // 1 s: between attempts to make a listener's connection again
     pub session_settings: BTreeMap<String, String>,
 }
 impl Settings { pub fn non_defaults(&self) -> Vec<NonDefault>; }
@@ -284,5 +381,9 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
 - A location's own parameters win over the builder's settings.
 - `pool_size` defaults to 1: one call at a time. SQLite connections of a pool share the file in WAL
   mode; a second writer waits for `busy_timeout`.
+- A notification channel belongs to the whole PostgreSQL database, not to a schema: handles on
+  different schemas of one database hear each other on a shared name. Tests give each channel a name of
+  their own.
+- Leases and claims are judged on the database's clock (`tx.now()`), never the caller's.
 - A driver's message may quote what the statement said (PostgreSQL's `invalid input syntax for type
   integer: "…"`); the crate never adds a parameter or a password to one.

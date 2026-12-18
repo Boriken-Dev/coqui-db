@@ -110,3 +110,32 @@ fn a_version_newer_than_the_schemas_is_refused_by_check_version() {
         std::io::ErrorKind::Unsupported
     );
 }
+
+#[test]
+fn text_followed_by_text_runs_both_in_order_for_each_dialect() {
+    let joined = Text::new()
+        .shared("CREATE TABLE IF NOT EXISTS a (x INTEGER)")
+        .and(
+            Text::new()
+                .sqlite("CREATE TABLE IF NOT EXISTS b (s INTEGER)")
+                .postgres("CREATE TABLE IF NOT EXISTS b (p INTEGER)"),
+        );
+    let schema = Schema::builder("vt", 1).objects(joined).build().unwrap();
+    let sqlite = schema.statements(Dialect::Sqlite);
+    let postgres = schema.statements(Dialect::Postgres);
+    assert_eq!(sqlite.len(), 3, "{sqlite:?}");
+    assert!(sqlite[1].contains("a (x") && sqlite[2].contains("b (s"));
+    assert!(postgres[1].contains("a (x") && postgres[2].contains("b (p"));
+}
+
+#[test]
+fn text_followed_by_text_a_dialect_lacks_still_lacks_it() {
+    let joined = Text::new()
+        .sqlite("CREATE TABLE IF NOT EXISTS a (x INTEGER)")
+        .and(Text::new().shared("CREATE TABLE IF NOT EXISTS b (y INTEGER)"));
+    let refused = Schema::builder("vt", 1)
+        .objects(joined)
+        .build()
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}

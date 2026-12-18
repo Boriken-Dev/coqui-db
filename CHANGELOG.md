@@ -21,3 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `Settings`, described by `coqui-builder`, with `non_defaults()` on the settings, the builder and the
   database; `Location` and `location::redact`; TLS through rustls with `Roots` and
   `tls_client_config`; `testing::TestSchema` and `testing::admin`.
+- Leader leases: `Lease::next`, the rule that decides who holds a lease (no database needed), and
+  `Leases`, which keeps leases in a table and takes, reads and releases them on the database's clock
+  so two askers never both win.
+- Claims: `Claims` takes ready rows for a holder (`FOR UPDATE SKIP LOCKED` on PostgreSQL, the write
+  lock on SQLite), renews them and releases them, with a lapsed claim taken again.
+- `LISTEN` and `NOTIFY`: `Database::listen` gives a `Listener` on a connection of its own that is
+  made again after a loss (`listen_retry`) with an `Event::Reconnected`, `Transaction::notify` sends
+  at commit, `Dialect::supports_listen` says which databases listen, and SQLite answers
+  `Unsupported`.
+- `Text::and` joins two schema texts, dialect by dialect.

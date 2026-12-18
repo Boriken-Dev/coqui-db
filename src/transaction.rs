@@ -197,6 +197,48 @@ impl Transaction<'_> {
         }
     }
 
+    /// Refuses a transaction that cannot write: `Usage`, with `reason`.
+    pub(crate) fn require_write(&self, reason: &str) -> Result<()> {
+        if self.access == Access::Write {
+            Ok(())
+        } else {
+            Err(Error::usage(reason))
+        }
+    }
+
+    /// Sends a notification to the listeners of `channel` when this transaction commits, and to
+    /// none if it rolls back. A listener on any handle of the same database receives it.
+    ///
+    /// A channel is an identifier of at most 63 bytes (`[A-Za-z_][A-Za-z0-9_]*`, case kept) and a
+    /// payload is under 8000 bytes.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` on SQLite, which one process holds, so its events stay in that process.
+    /// `Usage` for a transaction that cannot write, a channel that is not an identifier, or a
+    /// payload of 8000 bytes or more, all before anything is sent; the database's own otherwise.
+    pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()> {
+        if !self.dialect().supports_listen() {
+            return Err(crate::listen::unsupported());
+        }
+        self.require_write("a notification is sent in a write transaction")?;
+        if self.lone.is_some() {
+            return Err(Error::usage("a notification belongs to a transaction"));
+        }
+        crate::listen::check_channel(channel)?;
+        if payload.len() >= crate::listen::PAYLOAD_LIMIT {
+            return Err(Error::usage(format!(
+                "a notification's payload must be under {} bytes",
+                crate::listen::PAYLOAD_LIMIT
+            )));
+        }
+        self.execute(
+            "SELECT pg_notify($1, $2)",
+            &[Value::from(channel), Value::from(payload)],
+        )
+        .map(|_| ())
+    }
+
     pub(crate) fn commit(self) -> Result<()> {
         match self.inner {
             #[cfg(feature = "sqlite")]

@@ -122,10 +122,10 @@ fn is_setting_name(name: &str) -> bool {
 
 /// How to make a connection: where, with what TLS, and what to run first.
 pub(crate) struct Link {
-    config: tokio_postgres::Config,
-    tls: Option<Arc<ClientConfig>>,
-    session: String,
-    runtime: tokio::runtime::Handle,
+    pub(super) config: tokio_postgres::Config,
+    pub(super) tls: Option<Arc<ClientConfig>>,
+    pub(super) session: String,
+    pub(super) runtime: tokio::runtime::Handle,
 }
 
 impl Link {
@@ -186,7 +186,7 @@ where
 /// starting or full) is `Unreachable`, so a caller can try again. A refusal retrying cannot fix
 /// (a bad password, a failed certificate check, malformed settings) keeps the kind
 /// [`super::error`] gives it.
-fn connect_error(failure: tokio_postgres::Error) -> Error {
+pub(super) fn connect_error(failure: tokio_postgres::Error) -> Error {
     use tokio_postgres::error::SqlState;
     let transient = match failure.code() {
         Some(code) => [
