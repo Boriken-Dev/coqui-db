@@ -30,6 +30,7 @@ fn schema() -> Schema {
                  id INTEGER PRIMARY KEY,
                  ready INTEGER NOT NULL,
                  attempts INTEGER NOT NULL DEFAULT 0,
+                 needs TEXT,
                  claimed_by TEXT,
                  claimed_until DOUBLE PRECISION
              );",
@@ -305,3 +306,160 @@ fn a_second_claimer_skips_rows_another_transaction_holds_without_waiting() {
         "the second claim waited {waited:?} for locks it should have skipped"
     );
 }
+
+/// Sets what each job in `ids` needs.
+fn need(database: &Database, ids: &[i64], needs: &str) {
+    database
+        .write(|tx| {
+            for id in ids {
+                tx.execute(
+                    "UPDATE jobs SET needs = $1 WHERE id = $2",
+                    &[Value::from(needs), Value::Int(*id)],
+                )?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+}
+
+on_each_dialect!(
+    a_ready_condition_takes_parameters_after_the_claims_own,
+    |fixture| {
+        let database = open(&fixture);
+        add_jobs(&database, 1, 6, true);
+        need(&database, &[1, 2], "gpu");
+        need(&database, &[3], "tape");
+        need(&database, &[4], "it's a trap'); DROP TABLE jobs; --");
+        // Rows 5 and 6 need nothing. The node offers `gpu` and a name that would break the SQL
+        // if it were pasted into it.
+        let ready = claims().ready("ready = 1 AND (needs IS NULL OR needs IN ($5, $6))");
+        let offered = [
+            Value::from("gpu"),
+            Value::from("it's a trap'); DROP TABLE jobs; --"),
+        ];
+        let rows = database
+            .write(|tx| ready.claim_with(tx, "a", TTL, 100, &offered))
+            .unwrap();
+        assert_eq!(
+            ids(&rows).into_iter().collect::<BTreeSet<_>>(),
+            [1, 2, 4, 5, 6].into_iter().collect::<BTreeSet<_>>(),
+            "the row that needs `tape` is not taken, the one that needs the odd name is"
+        );
+        assert_eq!(
+            database.read_one("SELECT count(*) FROM jobs", &[]).unwrap()[0]
+                .int(0)
+                .unwrap(),
+            6,
+            "the table is still there"
+        );
+        let rest = database
+            .write(|tx| ready.claim_with(tx, "b", TTL, 100, &[Value::from("tape"), Value::Null]))
+            .unwrap();
+        assert_eq!(ids(&rest), vec![3]);
+    }
+);
+
+on_each_dialect!(an_order_and_a_set_clause_take_parameters_too, |fixture| {
+    let database = open(&fixture);
+    add_jobs(&database, 1, 3, true);
+    let by_distance = claims()
+        .order("abs(id - $5), id")
+        .set("needs = $6")
+        .returning(&["id", "needs"]);
+    let rows = database
+        .write(|tx| by_distance.claim_with(tx, "a", TTL, 2, &[Value::Int(3), Value::from("seen")]))
+        .unwrap();
+    // The two nearest to 3 are taken (RETURNING has no order of its own), and 1 is left.
+    assert_eq!(
+        ids(&rows).into_iter().collect::<BTreeSet<_>>(),
+        [2, 3].into_iter().collect::<BTreeSet<_>>()
+    );
+    assert!(rows.iter().all(|row| row.text(1).unwrap() == "seen"));
+});
+
+on_each_dialect!(claim_is_claim_with_no_parameters, |fixture| {
+    let database = open(&fixture);
+    add_jobs(&database, 1, 3, true);
+    let rows = database
+        .write(|tx| claims().claim_with(tx, "a", TTL, 2, &[]))
+        .unwrap();
+    assert_eq!(ids(&rows), vec![1, 2]);
+});
+
+on_each_dialect!(
+    holds_is_true_only_for_a_live_claim_of_that_holder,
+    |fixture| {
+        let database = open(&fixture);
+        add_jobs(&database, 1, 3, true);
+        let holds =
+            |holder: &str, id: i64| database.read(|tx| claims().holds(tx, holder, id)).unwrap();
+        assert!(!holds("a", 1), "nothing is claimed yet");
+        let mine = ids(&claim(&database, "a", 1));
+        assert_eq!(mine, vec![1]);
+        assert!(holds("a", 1));
+        assert!(!holds("b", 1), "another holder does not hold it");
+        assert!(!holds("a", 2), "a row that was not claimed is not held");
+        assert!(!holds("a", 99), "a row that is not there is not held");
+        // The claim lapses on the database's clock, whatever this process's.
+        database
+            .write(|tx| {
+                claims().claim(tx, "short", Duration::from_millis(400), 1)?;
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        assert!(holds("short", 2));
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(!holds("short", 2), "a lapsed claim is not held");
+        assert!(holds("a", 1), "a claim of a long ttl still is");
+        database
+            .write(|tx| claims().release(tx, "a", &[Value::Int(1)]))
+            .unwrap();
+        assert!(!holds("a", 1), "a released claim is not held");
+    }
+);
+
+on_each_dialect!(holds_needs_a_holder_and_works_in_a_read, |fixture| {
+    let database = open(&fixture);
+    add_jobs(&database, 1, 1, true);
+    let refused = database.read(|tx| claims().holds(tx, "", 1)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    let bad = database
+        .read(|tx| Claims::new("jobs; DROP TABLE jobs").holds(tx, "a", 1))
+        .unwrap_err();
+    assert_eq!(bad.kind(), ErrorKind::Usage, "{bad}");
+});
+
+on_each_dialect!(
+    renew_revives_a_lapsed_claim_nobody_took_and_holds_says_so,
+    |fixture| {
+        let database = open(&fixture);
+        add_jobs(&database, 1, 2, true);
+        database
+            .write(|tx| claims().claim(tx, "a", Duration::from_millis(300), 1))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        let holds = |holder: &str| database.read(|tx| claims().holds(tx, holder, 1)).unwrap();
+        assert!(!holds("a"), "the claim lapsed");
+        // Nobody took it, so the old holder's renew puts it back: renew checks the holder only.
+        let renewed = database
+            .write(|tx| claims().renew(tx, "a", &[Value::Int(1)], TTL))
+            .unwrap();
+        assert_eq!(renewed, 1);
+        assert!(holds("a"), "the lapsed claim is live again");
+        // Once another holder has taken the row, it is theirs: renew is 0 and holds is false.
+        database
+            .write(|tx| {
+                tx.execute("UPDATE jobs SET claimed_until = 1.0 WHERE id = 1", &[])?;
+                claims().claim(tx, "b", TTL, 1)
+            })
+            .unwrap();
+        assert!(!holds("a"));
+        assert!(holds("b"));
+        assert_eq!(
+            database
+                .write(|tx| claims().renew(tx, "a", &[Value::Int(1)], TTL))
+                .unwrap(),
+            0
+        );
+    }
+);

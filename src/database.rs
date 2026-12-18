@@ -118,12 +118,32 @@ impl DatabaseBuilder {
         self
     }
 
+    /// How many events a listener queues before it drops them and reports one
+    /// [`Event::Lagged`](crate::Event::Lagged). Default 1024; at least 1.
+    pub fn listen_queue(mut self, events: usize) -> Self {
+        self.settings.listen_queue = events;
+        self
+    }
+
     /// A server setting to `SET` on each new PostgreSQL connection, unless the location's
-    /// `options` set it. The name must be an identifier (`extension.name` is allowed) and the
-    /// value is quoted as a literal.
+    /// `options` set it. It applies to PostgreSQL only: SQLite ignores it (its per-connection
+    /// settings are [`sqlite_pragma`](Self::sqlite_pragma)). The name must be an identifier
+    /// (`extension.name` is allowed) and the value is quoted as a literal.
     pub fn session_setting(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.settings
             .session_settings
+            .insert(name.into(), value.into());
+        self
+    }
+
+    /// A SQLite `PRAGMA` to run on each new connection, after the connection's own setup (WAL
+    /// and the busy timeout). The name must be an identifier and the value letters, digits, `_`,
+    /// `-`, `+` or `.` (for example `foreign_keys` `ON`, `synchronous` `NORMAL`, `cache_size`
+    /// `-2000`); `open` refuses anything else. PostgreSQL ignores it, as SQLite ignores
+    /// [`session_setting`](Self::session_setting).
+    pub fn sqlite_pragma(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.settings
+            .sqlite_pragmas
             .insert(name.into(), value.into());
         self
     }
@@ -147,8 +167,9 @@ impl DatabaseBuilder {
     ///
     /// `Unsupported` when this build lacks the location's cargo feature (`sqlite`, `postgres`),
     /// `InvalidLocation` for a location that could not work, `Unreachable` for a server that
-    /// cannot be reached for now, `Usage` for a pool of no connections or a session setting
-    /// whose name is not an identifier, and what the schema refuses.
+    /// cannot be reached for now, `Usage` for a pool of no connections, a session setting whose name is
+    /// not an identifier, or a SQLite pragma whose name or value is not one (on SQLite), and what
+    /// the schema refuses.
     pub fn open(self) -> Result<Database> {
         if self.settings.pool_size == 0 {
             return Err(Error::usage("a pool needs at least one connection"));
@@ -317,12 +338,15 @@ impl Database {
     /// slot of the pool. It reports each notification sent on a channel by any connection of the
     /// database ([`Transaction::notify`]), and an [`Event::Reconnected`](crate::Event::Reconnected)
     /// after it lost its connection and made it again, every
-    /// [`listen_retry`](DatabaseBuilder::listen_retry); anything sent while it was down is lost.
+    /// [`listen_retry`](DatabaseBuilder::listen_retry); anything sent while it was down is lost. At most
+    /// [`listen_queue`](DatabaseBuilder::listen_queue) events wait to be read: past that the queue
+    /// is dropped and one [`Event::Lagged`](crate::Event::Lagged) delivered, which means the same as
+    /// `Reconnected`: read the state again.
     ///
     /// # Errors
     ///
     /// `Unsupported` on SQLite. `Usage` for no channel, or a channel that is not an identifier of
-    /// at most 63 bytes. What connecting fails with otherwise.
+    /// at most 63 bytes, or for a `listen_queue` of 0. What connecting fails with otherwise.
     pub fn listen(&self, channels: &[&str]) -> Result<Listener> {
         if !self.dialect().supports_listen() {
             return Err(crate::listen::unsupported());
@@ -337,7 +361,16 @@ impl Database {
             #[cfg(feature = "sqlite")]
             Backend::Sqlite(_) => Err(crate::listen::unsupported()),
             #[cfg(feature = "postgres")]
-            Backend::Postgres(backend) => backend.listen(channels, self.settings.listen_retry),
+            Backend::Postgres(backend) => {
+                if self.settings.listen_queue == 0 {
+                    return Err(Error::usage("a listener queues at least one event"));
+                }
+                backend.listen(
+                    channels,
+                    self.settings.listen_retry,
+                    self.settings.listen_queue,
+                )
+            }
         }
     }
 

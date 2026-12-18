@@ -255,4 +255,88 @@ mod postgres {
             "{ended:?}"
         );
     }
+
+    fn open_with_queue(fixture: &support::Fixture, queue: usize) -> Database {
+        Database::builder(fixture.location.clone())
+            .listen_queue(queue)
+            .open()
+            .expect("the database opens")
+    }
+
+    /// Every event waiting, reading until none is.
+    fn waiting(listener: &Listener) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Some(event) = listener.recv(Duration::from_millis(700)).unwrap() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+    fn a_listener_that_is_not_read_keeps_at_most_its_queue_and_then_says_lagged() {
+        let fixture = support::postgres();
+        let events = channel(&fixture, "events");
+        let listening = open_with_queue(&fixture, 3);
+        let sending = support::open(&fixture);
+        let listener = listening.listen(&[&events]).unwrap();
+        for number in 0..10 {
+            sending
+                .write(|tx| tx.notify(&events, &number.to_string()))
+                .unwrap();
+        }
+        // Nothing was read meanwhile, so the queue overflowed.
+        std::thread::sleep(Duration::from_millis(500));
+        let waiting_now = waiting(&listener);
+        assert!(
+            waiting_now.len() <= 3,
+            "no more than the queue is kept: {waiting_now:?}"
+        );
+        assert_eq!(
+            waiting_now.first(),
+            Some(&Event::Lagged),
+            "the queue was dropped and says so first: {waiting_now:?}"
+        );
+        assert!(
+            waiting_now[1..]
+                .iter()
+                .all(|event| matches!(event, Event::Notification(_))),
+            "after Lagged only events that came later: {waiting_now:?}"
+        );
+        // The listener goes on as before.
+        sending.write(|tx| tx.notify(&events, "after")).unwrap();
+        assert_eq!(
+            notification(listener.recv(Duration::from_secs(5)).unwrap()),
+            (events.clone(), "after".to_owned())
+        );
+    }
+
+    #[test]
+    #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+    fn a_listener_that_keeps_up_never_lags() {
+        let fixture = support::postgres();
+        let events = channel(&fixture, "events");
+        let listening = open_with_queue(&fixture, 3);
+        let sending = support::open(&fixture);
+        let listener = listening.listen(&[&events]).unwrap();
+        for number in 0..12 {
+            sending
+                .write(|tx| tx.notify(&events, &number.to_string()))
+                .unwrap();
+            assert_eq!(
+                notification(listener.recv(Duration::from_secs(5)).unwrap()).1,
+                number.to_string()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+    fn a_queue_of_no_events_is_a_usage_error() {
+        let fixture = support::postgres();
+        let events = channel(&fixture, "events");
+        let database = open_with_queue(&fixture, 0);
+        let refused = database.listen(&[&events]).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    }
 }

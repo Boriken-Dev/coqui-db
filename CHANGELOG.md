@@ -31,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   at commit, `Dialect::supports_listen` says which databases listen, and SQLite answers
   `Unsupported`.
 - `Text::and` joins two schema texts, dialect by dialect.
+- `Claims::claim_with` takes parameters for the ready condition, the order and the set clause, from
+  `$5` after the claim's own, so a condition that depends on the claimer needs no pasted text.
+- `Claims::holds` says whether a claim is live on the database's clock. `renew` is documented to
+  revive a lapsed claim nobody took.
+- `listen_queue` bounds a listener's queue (1024 by default); on overflow the queue is dropped and
+  one `Event::Lagged` delivered.
+- `sqlite_pragma` and `Settings::sqlite_pragmas` run a `PRAGMA` on every new SQLite connection
+  (`session_setting` is PostgreSQL's).
+- The PostgreSQL parameter types are documented, with the cast that reaches `box`, `jsonb`,
+  `timestamptz` and `float4`.
 
 ### Fixed
 

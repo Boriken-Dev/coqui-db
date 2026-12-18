@@ -100,7 +100,9 @@ impl DatabaseBuilder {
     pub fn pool_size(self, size: usize) -> Self;
     pub fn checkout_timeout(self, timeout: Duration) -> Self;
     pub fn listen_retry(self, retry: Duration) -> Self;
-    pub fn session_setting(self, name: impl Into<String>, value: impl Into<String>) -> Self;
+    pub fn listen_queue(self, events: usize) -> Self;
+    pub fn session_setting(self, name: impl Into<String>, value: impl Into<String>) -> Self;   // PostgreSQL only
+    pub fn sqlite_pragma(self, name: impl Into<String>, value: impl Into<String>) -> Self;    // SQLite only
     pub fn schema(self, schema: Schema) -> Self;
     pub fn tls_roots(self, roots: tls::Roots) -> Self;                          // postgres
     pub fn tls_client_config(self, config: Arc<rustls::ClientConfig>) -> Self;  // postgres
@@ -114,7 +116,13 @@ parameters, and `-c` in its `options`, win over the builder's settings; the buil
 the location leaves out. A dialect whose cargo feature is off is `Unsupported`; `pool_size(0)` and a
 `session_setting` name that is not an identifier (`extension.name` is allowed) are `Usage`.
 `session_setting` values are quoted as literals; each is sent with `SET` on every new connection
-unless the location's `options` set that name. `tls_client_config` replaces the configuration the
+unless the location's `options` set that name. **`session_setting` applies to PostgreSQL only; SQLite
+ignores it.** SQLite's per-connection settings are `sqlite_pragma(name, value)`: each runs
+`PRAGMA name = value` on every new connection of the pool, after the connection's own setup (WAL and
+`busy_timeout`), so a pragma may override those. A name that is not an identifier, and a value that is
+empty or holds anything but letters, digits, `_`, `-`, `+` and `.` (`foreign_keys` `OFF`,
+`synchronous` `NORMAL`, `cache_size` `-2000`), is `Usage` from `open`, before anything runs. PostgreSQL
+ignores pragmas. The bundled SQLite is built with `foreign_keys` on, and `synchronous` is 2 (FULL). `tls_client_config` replaces the configuration the
 `sslmode` would build, for any mode but `disable`.
 
 ## Transactions (`Transaction`)
@@ -157,6 +165,14 @@ the message names the column and the types, never the value. PostgreSQL `BOOL` a
 come back as `Int`, and an `Int` binds to a `BOOL`, `INT2`, `INT4`, `INT8` or `FLOAT8` parameter
 (refused if it does not fit). Other column types are read as text: cast what has no `Value` form
 (`::text`).
+
+**PostgreSQL parameter types.** Binding accepts a parameter PostgreSQL infers as `BOOL`, `INT2`,
+`INT4`, `INT8`, `FLOAT8`, `TEXT`, `VARCHAR` or `BYTEA` (`Real` binds to `FLOAT8`, `Int` to those that
+fit it). A parameter the server infers as anything else (`box`, `jsonb`, `timestamptz`, `float4`,
+`uuid`, `numeric`, ...) fails at bind time, before the statement runs. Cast in the SQL so the server
+infers a bindable type: `::text::box`, `::text::jsonb`, `::text::timestamptz`, and for a
+`Real` into `float4` (`real`) `::float8::real`. Reading goes the other way: select `col::text`, or
+`col::float8` for a `float4`.
 
 ## Schemas (`Schema`, `SchemaBuilder`, `Text`)
 
@@ -245,11 +261,13 @@ impl Claims {
     pub fn new(table: &str) -> Claims;           // key "id", holder "claimed_by", until "claimed_until", ready "1 = 1"
     pub fn key(self, column: &str) -> Claims;    pub fn holder(self, column: &str) -> Claims;
     pub fn until(self, column: &str) -> Claims;
-    pub fn ready(self, condition: &str) -> Claims;   // SQL, no parameters
-    pub fn order(self, order: &str) -> Claims;       // SQL; default the key
-    pub fn set(self, assignments: &str) -> Claims;   // SQL run on each row claimed, e.g. "attempts = attempts + 1"
+    pub fn ready(self, condition: &str) -> Claims;   // SQL; may use $5 onward
+    pub fn order(self, order: &str) -> Claims;       // SQL; default the key; may use $5 onward
+    pub fn set(self, assignments: &str) -> Claims;   // SQL run on each row claimed, e.g. "attempts = attempts + 1"; may use $5 onward
     pub fn returning(self, columns: &[&str]) -> Claims;   // default the key
     pub fn claim(&self, tx: &mut Transaction<'_>, holder: &str, ttl: Duration, limit: usize) -> Result<Vec<Row>>;
+    pub fn claim_with(&self, tx: &mut Transaction<'_>, holder: &str, ttl: Duration, limit: usize, params: &[Value]) -> Result<Vec<Row>>;
+    pub fn holds(&self, tx: &mut Transaction<'_>, holder: &str, key: impl Into<Value>) -> Result<bool>;
     pub fn renew(&self, tx: &mut Transaction<'_>, holder: &str, keys: &[Value], ttl: Duration) -> Result<u64>;
     pub fn release(&self, tx: &mut Transaction<'_>, holder: &str, keys: &[Value]) -> Result<u64>;
 }
@@ -263,9 +281,21 @@ LOCKED`: a claimer skips rows another transaction holds and never waits for them
 statement runs under the write transaction's lock, so one claimer at a time chooses and the next
 sees the rows taken. `renew` moves `until` to `ttl` from now on the rows `holder` holds; `release`
 clears holder and until; both return the rows changed (0 for another holder's rows). Every call is
-`Usage` in a read transaction, and the table and column names are checked as identifiers
-(`[A-Za-z_][A-Za-z0-9_]*`, `Usage` otherwise) before anything is sent. `ready`, `order` and `set` are
-SQL you write, put in the statement as given; they take no parameters (`$1` to `$4` are the claim's).
+`Usage` in a read transaction (but `holds`, which only reads), and the table and column names are
+checked as identifiers (`[A-Za-z_][A-Za-z0-9_]*`, `Usage` otherwise) before anything is sent.
+
+`ready`, `order` and `set` are SQL you write, put in the statement as given, so a value that depends on
+the claimer is a parameter, never pasted into the text. The claim's own parameters are `$1` to `$4`
+(holder, the lapse time, now, the limit); `claim_with` appends yours after them, so `params[0]` is
+`$5`: `.ready("needs IS NULL OR needs IN ($5, $6)")` with `&[Value::from("gpu"), Value::from("tape")]`.
+Every parameter must appear in the statement, and its type is what PostgreSQL infers from where it
+stands (see Values, PostgreSQL parameter types). `claim` is `claim_with` with none.
+
+`holds(tx, holder, key)` is true when the row `key` is claimed by `holder` and `until` is not before
+`tx.now()`: live, on the database's clock. It works in a read. **`renew` checks the holder only, not
+the lapse**: a claim that lapsed and that nobody took is made live again by its old holder's `renew`.
+A worker that must not carry on after its claim lapsed asks `holds` first (in the transaction that
+does the work). Once another holder has taken the row, `renew` is 0 and `holds` is false.
 
 ## LISTEN and NOTIFY (`Database::listen`, `Transaction::notify`)
 
@@ -278,7 +308,7 @@ impl Listener {
     pub fn recv(&self, timeout: Duration) -> Result<Option<Event>>;   // None when none came in time
     pub fn try_recv(&self) -> Result<Option<Event>>;
 }
-#[non_exhaustive] pub enum Event { Notification(Notification), Reconnected }   // Debug, Clone, PartialEq, Eq
+#[non_exhaustive] pub enum Event { Notification(Notification), Reconnected, Lagged }   // Debug, Clone, PartialEq, Eq
 #[non_exhaustive] pub struct Notification { pub channel: String, pub payload: String, pub process_id: i32 }
 ```
 
@@ -290,7 +320,11 @@ never if it rolls back; a payload of 8000 bytes or more is `Usage` before anythi
 listener's connection is lost it is made again every `listen_retry` (1 s by default) with `LISTEN`
 issued again, and `Event::Reconnected` comes before any later notification: **what was sent while it
 was down is lost**, so read your state again on `Reconnected`. `recv` and `try_recv` are
-`ConnectionLost` once the database is dropped. Events queue without a limit until read. On SQLite,
+`ConnectionLost` once the database is dropped. At most `listen_queue` events (default 1024; 0 is
+`Usage` from `listen`) wait to be read. When one more comes, the queued events and that one are
+dropped and a single `Event::Lagged` takes their place: it means the same as `Reconnected`, read your
+state again. Events that come after it queue in order behind it, and a reader that keeps up never sees
+it. On SQLite,
 `listen` and `notify` are `Unsupported`: one process holds a SQLite database, so its events stay in
 process, and the crate offers no polling.
 
@@ -310,7 +344,9 @@ process, and the crate offers no polling.
     pub pool_size: usize,                        // 1
     pub checkout_timeout: Option<Duration>,      // None: wait until a connection is free
     pub listen_retry: Duration,                  // 1 s: between attempts to make a listener's connection again
-    pub session_settings: BTreeMap<String, String>,
+    pub listen_queue: usize,                     // 1024: events a listener queues before it says Lagged
+    pub session_settings: BTreeMap<String, String>,   // PostgreSQL only
+    pub sqlite_pragmas: BTreeMap<String, String>,     // SQLite only
 }
 impl Settings { pub fn non_defaults(&self) -> Vec<NonDefault>; }
 ```
@@ -385,5 +421,9 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
   different schemas of one database hear each other on a shared name. Tests give each channel a name of
   their own.
 - Leases and claims are judged on the database's clock (`tx.now()`), never the caller's.
+- `session_setting` is PostgreSQL's and `sqlite_pragma` is SQLite's: each is ignored by the other.
+- A PostgreSQL parameter of type `box`, `jsonb`, `timestamptz` or `float4` needs a cast in the SQL
+  (`$1::text::jsonb`); see Values.
+- `Claims::renew` revives a lapsed claim nobody took; ask `holds` when that matters.
 - A driver's message may quote what the statement said (PostgreSQL's `invalid input syntax for type
   integer: "…"`); the crate never adds a parameter or a password to one.

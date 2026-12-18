@@ -15,7 +15,7 @@ use tokio_postgres::{AsyncMessage, Socket};
 use super::connection::{Link, connect_error};
 use super::tls::RustlsConnect;
 use crate::error::{Error, ErrorKind, Result};
-use crate::listen::{Event, Listener, Notification};
+use crate::listen::{Event, Listener, Notification, Sender as Events, queue};
 
 /// Ends the task that drives a connection when it is dropped, so a connection lost and one
 /// replaced never leave a driver running.
@@ -32,9 +32,15 @@ type Incoming =
 
 impl Link {
     /// Starts a listener on `channels` on the runtime, and returns once its first `LISTEN` has
-    /// been answered. A later loss is retried every `retry`, with no end.
-    pub(crate) fn listen(&self, channels: &[&str], retry: Duration) -> Result<Listener> {
-        let (events, receiver) = channel();
+    /// been answered. A later loss is retried every `retry`, with no end, and at most `queued`
+    /// events wait to be read.
+    pub(crate) fn listen(
+        &self,
+        channels: &[&str],
+        retry: Duration,
+        queued: usize,
+    ) -> Result<Listener> {
+        let (events, receiver) = queue(queued);
         let (ready, answered) = channel();
         let sql = listen_sql(&self.session, channels);
         let config = self.config.clone();
@@ -82,7 +88,7 @@ async fn run<T>(
     tls: T,
     sql: String,
     retry: Duration,
-    events: Sender<Event>,
+    events: Events,
     ready: Sender<Result<()>>,
 ) where
     T: MakeTlsConnect<Socket> + Clone + Send + 'static,
@@ -97,7 +103,7 @@ async fn run<T>(
                         let _ = ready.send(Ok(()));
                     }
                     // Sent before any notification of the new connection is passed on.
-                    None if events.send(Event::Reconnected).is_err() => return,
+                    None if !events.send(Event::Reconnected) => return,
                     None => {}
                 }
                 while let Some(Ok(notification)) = incoming.recv().await {
@@ -106,7 +112,7 @@ async fn run<T>(
                         payload: notification.payload().to_owned(),
                         process_id: notification.process_id(),
                     });
-                    if events.send(event).is_err() {
+                    if !events.send(event) {
                         return;
                     }
                 }

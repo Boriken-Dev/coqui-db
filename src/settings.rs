@@ -16,8 +16,8 @@ use coqui_builder::{Datum, Describe, Leaf, NonDefault, Secret, Shown};
 /// lists what departs from the defaults, as data and never as a warning.
 ///
 /// A location's own parameters (a query parameter, or `-c` in `options`) win over these: the
-/// settings fill only what the location leaves out. SQLite reads only `busy_timeout`, `pool_size` and
-/// `checkout_timeout`.
+/// settings fill only what the location leaves out. SQLite reads only `busy_timeout`, `pool_size`,
+/// `checkout_timeout` and `sqlite_pragmas`.
 #[derive(Debug, Clone, PartialEq, Describe)]
 #[map(default)]
 #[cfg_attr(
@@ -61,9 +61,16 @@ pub struct Settings {
     /// How long a listener waits before it makes its connection again after losing it, and
     /// again after each failure. Default 1 s.
     pub listen_retry: Duration,
+    /// How many events a listener queues before it drops them and delivers one `Event::Lagged`.
+    /// At least 1 (a listen of 0 is refused). Default 1024.
+    pub listen_queue: usize,
     /// Server settings to `SET` on every new PostgreSQL connection, by name, except those the
-    /// location's own `options` set. Default none.
+    /// location's own `options` set. PostgreSQL only; SQLite ignores them. Default none.
     pub session_settings: BTreeMap<String, String>,
+    /// `PRAGMA`s to run on every new SQLite connection, by name (an identifier) and value (letters,
+    /// digits, `_`, `-`, `+`, `.`), after the connection's own setup. SQLite only; PostgreSQL
+    /// ignores them. Default none.
+    pub sqlite_pragmas: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -81,7 +88,9 @@ impl Default for Settings {
             pool_size: 1,
             checkout_timeout: None,
             listen_retry: Duration::from_secs(1),
+            listen_queue: 1024,
             session_settings: BTreeMap::new(),
+            sqlite_pragmas: BTreeMap::new(),
         }
     }
 }

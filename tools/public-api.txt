@@ -61,6 +61,7 @@ pub coqui_sql::ErrorKind::Unreachable
 pub coqui_sql::ErrorKind::Unsupported
 pub coqui_sql::ErrorKind::Usage
 #[non_exhaustive] pub enum coqui_sql::Event
+pub coqui_sql::Event::Lagged
 pub coqui_sql::Event::Notification(coqui_sql::Notification)
 pub coqui_sql::Event::Reconnected
 #[non_exhaustive] pub enum coqui_sql::Isolation
@@ -108,7 +109,9 @@ pub fn coqui_sql::Value::from(core::option::Option<T>) -> Self
 pub struct coqui_sql::Claims
 impl coqui_sql::Claims
 pub fn coqui_sql::Claims::claim(&self, &mut coqui_sql::Transaction<'_>, &str, core::time::Duration, usize) -> coqui_sql::Result<alloc::vec::Vec<coqui_sql::Row>>
+pub fn coqui_sql::Claims::claim_with(&self, &mut coqui_sql::Transaction<'_>, &str, core::time::Duration, usize, &[coqui_sql::Value]) -> coqui_sql::Result<alloc::vec::Vec<coqui_sql::Row>>
 pub fn coqui_sql::Claims::holder(self, &str) -> Self
+pub fn coqui_sql::Claims::holds(&self, &mut coqui_sql::Transaction<'_>, &str, impl core::convert::Into<coqui_sql::Value>) -> coqui_sql::Result<bool>
 pub fn coqui_sql::Claims::key(self, &str) -> Self
 pub fn coqui_sql::Claims::new(&str) -> Self
 pub fn coqui_sql::Claims::order(self, &str) -> Self
@@ -140,6 +143,7 @@ pub fn coqui_sql::DatabaseBuilder::connect_timeout(self, core::time::Duration) -
 pub fn coqui_sql::DatabaseBuilder::idle_in_transaction_timeout(self, core::time::Duration) -> Self
 pub fn coqui_sql::DatabaseBuilder::keepalives_idle(self, core::time::Duration) -> Self
 pub fn coqui_sql::DatabaseBuilder::keepalives_interval(self, core::time::Duration) -> Self
+pub fn coqui_sql::DatabaseBuilder::listen_queue(self, usize) -> Self
 pub fn coqui_sql::DatabaseBuilder::listen_retry(self, core::time::Duration) -> Self
 pub fn coqui_sql::DatabaseBuilder::lock_timeout(self, core::time::Duration) -> Self
 pub fn coqui_sql::DatabaseBuilder::non_defaults(&self) -> alloc::vec::Vec<coqui_builder::non_default::NonDefault>
@@ -149,6 +153,7 @@ pub fn coqui_sql::DatabaseBuilder::pool_size(self, usize) -> Self
 pub fn coqui_sql::DatabaseBuilder::schema(self, coqui_sql::Schema) -> Self
 pub fn coqui_sql::DatabaseBuilder::session_setting(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn coqui_sql::DatabaseBuilder::settings(self, coqui_sql::Settings) -> Self
+pub fn coqui_sql::DatabaseBuilder::sqlite_pragma(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn coqui_sql::DatabaseBuilder::statement_timeout(self, core::time::Duration) -> Self
 pub fn coqui_sql::DatabaseBuilder::tcp_user_timeout(self, core::time::Duration) -> Self
 impl coqui_sql::DatabaseBuilder
@@ -241,11 +246,13 @@ pub coqui_sql::Settings::connect_timeout: core::time::Duration
 pub coqui_sql::Settings::idle_in_transaction_timeout: core::time::Duration
 pub coqui_sql::Settings::keepalives_idle: core::time::Duration
 pub coqui_sql::Settings::keepalives_interval: core::time::Duration
+pub coqui_sql::Settings::listen_queue: usize
 pub coqui_sql::Settings::listen_retry: core::time::Duration
 pub coqui_sql::Settings::lock_timeout: core::time::Duration
 pub coqui_sql::Settings::password: core::option::Option<coqui_builder::secret::Secret<alloc::string::String>>
 pub coqui_sql::Settings::pool_size: usize
 pub coqui_sql::Settings::session_settings: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
+pub coqui_sql::Settings::sqlite_pragmas: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
 pub coqui_sql::Settings::statement_timeout: core::time::Duration
 pub coqui_sql::Settings::tcp_user_timeout: core::time::Duration
 impl coqui_sql::Settings

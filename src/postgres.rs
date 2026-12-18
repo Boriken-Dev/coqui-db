@@ -75,8 +75,9 @@ impl Backend {
         &self,
         channels: &[&str],
         retry: core::time::Duration,
+        queued: usize,
     ) -> Result<crate::listen::Listener> {
-        self.link.listen(channels, retry)
+        self.link.listen(channels, retry, queued)
     }
 
     /// A new client in place of `client`, which the server closed.

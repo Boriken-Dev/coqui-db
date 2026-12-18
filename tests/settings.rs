@@ -277,3 +277,24 @@ fn the_listen_retry_is_one_second_and_a_changed_one_is_reported_as_data() {
     assert_eq!(found[0].value.to_string(), "Duration(250ms)");
     assert_eq!(found[0].default.to_string(), "Duration(1s)");
 }
+
+#[test]
+fn the_listen_queue_is_1024_and_a_changed_one_is_reported_as_data() {
+    assert_eq!(Settings::default().listen_queue, 1024);
+    let found = Database::builder(location("postgres://u@db/app"))
+        .listen_queue(8)
+        .non_defaults();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].setting, "listen_queue");
+    assert_eq!(found[0].value.to_string(), "usize(8)");
+}
+
+#[test]
+fn sqlite_pragmas_are_none_by_default_and_reported_as_data_when_set() {
+    assert!(Settings::default().sqlite_pragmas.is_empty());
+    let found = Database::builder(location("sqlite:/tmp/x.db"))
+        .sqlite_pragma("foreign_keys", "ON")
+        .non_defaults();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].setting, "sqlite_pragmas.foreign_keys");
+}
