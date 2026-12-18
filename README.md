@@ -28,8 +28,8 @@ a schema brings its own database up to date. See the
   caller, and a hook for the caller's own verifier.
 - **Leases and claims** — one holder of a name at a time, judged on the database's clock; ready rows
   taken by one worker at a time (`FOR UPDATE SKIP LOCKED` on PostgreSQL, the write lock on SQLite).
-- **Events** — `LISTEN` on a connection of its own that reconnects, and `NOTIFY` at commit, on
-  PostgreSQL; SQLite answers `Unsupported`.
+- **Events** — `LISTEN` on a connection of its own that reconnects, with a bounded queue that says
+  `Lagged` when it overflows, and `NOTIFY` at commit, on PostgreSQL; SQLite answers `Unsupported`.
 
 ## Installation
 
