@@ -2012,3 +2012,89 @@ pub fn delete_where_counts_and_moves_the_revision_once(maker: &dyn Maker) {
         2
     );
 }
+
+/// What makes a record table's state: its key's name with the table's own replaced by `<t>`,
+/// and the default of its revision column.
+fn table_state(database: &coqui_db::Database, table: &str) -> (String, Option<String>) {
+    let (key, default) = match database.dialect() {
+        coqui_db::Dialect::Postgres => (
+            "SELECT con.conname::text FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = current_schema() AND c.relname::text = $1 AND con.contype = 'p'",
+            "SELECT column_default::text FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name::text = $1 \
+             AND column_name::text = 'coqui_db_revision'",
+        ),
+        _ => (
+            "SELECT name FROM pragma_index_list($1) WHERE origin = 'pk'",
+            "SELECT dflt_value FROM pragma_table_info($1) WHERE name = 'coqui_db_revision'",
+        ),
+    };
+    let key = database.read_one(key, &[text(table)]).unwrap()[0]
+        .text(0)
+        .unwrap()
+        .replace(table, "<t>");
+    let default = database.read_one(default, &[text(table)]).unwrap()[0]
+        .opt_text(0)
+        .unwrap();
+    (key, default)
+}
+
+pub fn a_copied_table_ends_as_a_made_and_an_adopted_one(maker: &dyn Maker) {
+    let database = maker.database().unwrap();
+    drop(
+        maker
+            .store(&named(
+                "made",
+                1,
+                &[&Table::new::<TaskV2>("made_tasks").key(&["key"])],
+            ))
+            .unwrap(),
+    );
+    put_tasks(maker, &[("a", "1")]);
+    drop(maker.store(&tasks_v2(parse_task)).expect("the copy runs"));
+    let text_type = bytewise_text(&database);
+    database
+        .write(|tx| {
+            tx.batch(&format!(
+                "CREATE TABLE adopted_tasks (\"key\" {text_type} PRIMARY KEY, \"n\" BIGINT NOT NULL)"
+            ))
+        })
+        .unwrap();
+    let adopted = RecordSchema::builder("adopted", 1)
+        .table(&Table::new::<TaskV2>("adopted_tasks").key(&["key"]))
+        .existing(1, &["adopted_tasks"])
+        .build()
+        .unwrap();
+    drop(maker.store(&adopted).expect("the table is adopted"));
+
+    let made = table_state(&database, "made_tasks");
+    let expected_key = match database.dialect() {
+        coqui_db::Dialect::Postgres => "<t>_pkey",
+        _ => "sqlite_autoindex_<t>_1",
+    };
+    assert_eq!(made, (expected_key.to_owned(), Some("0".to_owned())));
+    for table in ["tasks", "adopted_tasks"] {
+        assert_eq!(table_state(&database, table), made, "{table}");
+    }
+    for table in ["made_tasks", "tasks", "adopted_tasks"] {
+        database
+            .write(|tx| {
+                tx.execute(
+                    &format!("INSERT INTO {table} (\"key\", \"n\") VALUES ('sql', 5)"),
+                    &[],
+                )
+            })
+            .unwrap_or_else(|error| panic!("{table}: {error}"));
+        assert_eq!(
+            number(
+                &database,
+                &format!("SELECT coqui_db_revision FROM {table} WHERE \"key\" = 'sql'"),
+                &[]
+            ),
+            0,
+            "{table}: a row SQL writes without the revision is at revision 0"
+        );
+    }
+}

@@ -11,6 +11,7 @@ use super::sql::{
     quote,
 };
 use super::table::Def;
+use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::transaction::Transaction;
 use crate::value::Value;
@@ -98,7 +99,44 @@ pub(super) fn copy(
             quote(&target),
             quote(&into.name)
         ))?;
+        if dialect == Dialect::Postgres {
+            name_key(tx, &into.name)?;
+        }
     }
     let indexes = names(tx, &Catalog::Indexes)?;
     create_indexes(tx, into, &indexes)
+}
+
+/// Gives the primary key of `table` the name PostgreSQL gives the key of a table it makes,
+/// rather than the name of the table it was made as.
+fn name_key(tx: &mut Transaction<'_>, table: &str) -> Result<()> {
+    let current = tx.query_opt(
+        "SELECT con.conname::text FROM pg_catalog.pg_constraint con \
+         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = current_schema() AND c.relname::text = $1 AND con.contype = 'p'",
+        &[Value::from(table)],
+    )?;
+    let Some(current) = current.map(|row| row.text(0)).transpose()? else {
+        return Ok(());
+    };
+    let wanted = key_name(table);
+    if current != wanted {
+        tx.batch(&format!(
+            "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
+            quote(table),
+            quote(&current),
+            quote(&wanted)
+        ))?;
+    }
+    Ok(())
+}
+
+/// `<table>_pkey`, the table's name cut at a character to fit 63 bytes, as PostgreSQL names it.
+fn key_name(table: &str) -> String {
+    let mut end = table.len().min(63 - "_pkey".len());
+    while !table.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}_pkey", &table[..end])
 }

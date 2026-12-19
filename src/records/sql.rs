@@ -125,9 +125,11 @@ pub(super) fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
         .iter()
         .map(|index| quote(def.columns[*index].name()))
         .collect();
+    // The default is the revision of a row written by SQL that leaves the column out, as an
+    // adopted table's rows are: one state for every table, however it was made.
     let _ = write!(
         sql,
-        "{} {} NOT NULL, PRIMARY KEY ({}))",
+        "{} {} NOT NULL DEFAULT 0, PRIMARY KEY ({}))",
         quote(REVISION),
         int_type(dialect),
         key.join(", ")
