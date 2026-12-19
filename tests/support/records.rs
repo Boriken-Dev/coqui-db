@@ -3831,3 +3831,83 @@ pub fn in_select_text_stays_inside_its_parentheses(maker: &dyn Maker) {
         .unwrap();
     assert_eq!(job_keys(&found), ["b", "c"]);
 }
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Stamps {
+    pub key: i64,
+    pub list: Vec<Timestamp>,
+    pub named: BTreeMap<String, Timestamp>,
+    pub part: Option<Part>,
+    pub when: When,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+#[map(tag = "kind")]
+pub enum When {
+    Never,
+    At { at: Timestamp },
+}
+
+fn stamps(nanoseconds: u32) -> Stamps {
+    let at = |seconds| at(seconds, nanoseconds);
+    Stamps {
+        key: 1,
+        list: vec![at(1_766_000_001), at(-2)],
+        named: [("a".to_owned(), at(1_766_000_003))].into(),
+        part: Some(Part {
+            layer: "l".to_owned(),
+            key: "k".to_owned(),
+            at: Some(at(1_766_000_004)),
+        }),
+        when: When::At {
+            at: at(1_766_000_006),
+        },
+    }
+}
+
+pub fn a_nested_timestamp_is_truncated_as_a_column_is(maker: &dyn Maker) {
+    let table = Table::new::<Stamps>("stamps").key(&["key"]);
+    let store = maker.store(&named("stamps", 1, &[&table])).unwrap();
+    store
+        .write(|tx| tx.insert(&table, &stamps(123_456_789)))
+        .unwrap();
+    let read = store
+        .read(|tx| tx.get(&table, &[Value::Int(1)]))
+        .unwrap()
+        .unwrap()
+        .row;
+    assert_eq!(read, stamps(123_456_000));
+
+    // Flattened or not, a field keeps the same instant.
+    let fine = thing("b", "stream", Some(1), Some("enricher"));
+    let mut fine = fine;
+    if let Some(part) = &mut fine.part_of {
+        part.at = Some(at(1_766_000_005, 123_456_789));
+    }
+    let nested = Table::new::<Thing>("nested_things").key(&["id"]);
+    let flat = Table::new::<Thing>("flat_things")
+        .key(&["id"])
+        .flatten("form")
+        .flatten("form_live")
+        .flatten("part_of");
+    let store = maker.store(&named("things", 1, &[&nested, &flat])).unwrap();
+    store
+        .write(|tx| {
+            tx.insert(&nested, &fine)?;
+            tx.insert(&flat, &fine)
+        })
+        .unwrap();
+    let read = |table: &Table<Thing>| {
+        store
+            .read(|tx| tx.get(table, &[text("b")]))
+            .unwrap()
+            .unwrap()
+            .row
+    };
+    let (from_nested, from_flat) = (read(&nested), read(&flat));
+    assert_eq!(from_nested, from_flat);
+    assert_eq!(
+        from_nested.part_of.and_then(|part| part.at),
+        Some(at(1_766_000_005, 123_456_000))
+    );
+}

@@ -13,6 +13,7 @@
 
 mod filter;
 mod flat;
+mod instants;
 mod row;
 mod schema;
 mod table;

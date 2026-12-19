@@ -103,7 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A record `Timestamp` is truncated to its microsecond when written, on every store, where its
   nanoseconds were rounded to the nearest microsecond: an instant reads back as its microsecond,
-  never the next one.
+  never the next one. One inside a nested field is truncated alike, where it kept its nanoseconds,
+  so flattening a field no longer changes the instant it holds.
 
 - A record table's `coqui_db_revision` defaults to 0 whether the table was made, copied or adopted
   (a made or copied one had no default), and a table a copy remade on PostgreSQL has its primary key

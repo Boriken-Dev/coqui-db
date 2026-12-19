@@ -73,6 +73,7 @@ on_each_store!(
     delete_where_refuses_no_criteria_and_delete_all_empties,
     a_declared_object_changes_only_with_the_version,
     in_select_text_stays_inside_its_parentheses,
+    a_nested_timestamp_is_truncated_as_a_column_is,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

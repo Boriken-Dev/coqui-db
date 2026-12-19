@@ -14,7 +14,8 @@ use core::convert::Infallible;
 use core::marker::PhantomData;
 
 use guatiao::value::visit::{
-    Build, FromWalk, ListVisitor, MapVisitor, MapWalker, Seed, Visitor, Walk, Walker,
+    Build, Flat, FromWalk, ListVisitor, MapVisitor, MapWalker, Seed, TreeSink, Visitor, Walk,
+    Walker,
 };
 use guatiao::value::wire::{self, Decoder};
 use guatiao::{MapError, Timestamp, ValueError};
@@ -524,7 +525,16 @@ fn cell_of<W: Walk + ?Sized>(
     let column = &def.columns[index];
     let name = column.name();
     if column.kind() == ColumnKind::Nested {
-        let bytes = wire::to_bytes_of(value)?;
+        let bytes = match &column.instants {
+            Some(instants) => {
+                let mut sink = TreeSink::new();
+                value.walk(Flat(&mut sink))?;
+                let mut tree = sink.into_value()?;
+                instants.truncate(&mut tree);
+                wire::to_bytes(&tree)?
+            }
+            None => wire::to_bytes_of(value)?,
+        };
         if bytes == wire::to_bytes(&guatiao::Value::absent())? {
             return Ok(None);
         }

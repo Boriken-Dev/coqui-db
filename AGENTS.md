@@ -461,7 +461,9 @@ flattened column goes in `dropping` when the new table has none like it); `add_c
 inside a flattened field that may be left out is refused at `build` unless the field is optional.
 
 On SQL: `Int` is `INTEGER`/`BIGINT`, `Real` and `Timestamp` `REAL`/`DOUBLE PRECISION` (Unix seconds;
-a `Timestamp` is truncated to its microsecond when written, the same on every store, so
+a `Timestamp` is truncated to its microsecond when written, the same on every store, in its own
+column or inside a nested one (through fields, items, map values, tuple positions and a tagged
+variant's arms; an untagged union's are kept as given), so
 `Timestamp::from_unix(t.seconds(), t.nanoseconds() / 1000 * 1000)` is what reads back, exactly
 within 2^33 seconds of 1970, the years 1698 to 2242), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a

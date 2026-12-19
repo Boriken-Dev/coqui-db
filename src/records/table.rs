@@ -11,6 +11,7 @@ use guatiao::schema::{FieldRef, KindRef as Kind, SchemaRef};
 
 use super::filter::{Filter, Node};
 use super::flat::{self, Group};
+use super::instants::Instants;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -44,7 +45,10 @@ pub enum ColumnKind {
     /// years 1698 to 2242), to a double's precision beyond.
     Timestamp,
     /// Any other shape (a struct, a list, a map, a union, any value), kept as one column of
-    /// bytes in guatiao's wire encoding.
+    /// bytes in guatiao's wire encoding. An instant inside it, where its schema says so through
+    /// fields, items, map values, tuple positions and a tagged variant's arms, is truncated to
+    /// its microsecond as a `Timestamp` column is, so flattening a field keeps what it holds;
+    /// inside an untagged union it is kept as given.
     Nested,
 }
 
@@ -66,6 +70,8 @@ pub struct Column {
     pub(crate) group: Option<usize>,
     /// For a nested field that is a map of fixed fields, its schema: what flattening reads.
     pub(crate) nested: Option<guatiao::Value>,
+    /// For a nested field, where its value holds instants.
+    pub(crate) instants: Option<Instants>,
 }
 
 impl Column {
@@ -136,6 +142,10 @@ pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
         (ColumnKind::Nested, Kind::Map(schema)) => Some(schema.clone()),
         _ => None,
     };
+    let instants = match kind {
+        ColumnKind::Nested => Instants::of(field.kind()),
+        _ => None,
+    };
     let default = field.default().cloned();
     let optional = field.is_nullable() || (!field.is_required() && default.is_none());
     Column {
@@ -149,6 +159,7 @@ pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
         assigned: false,
         group: None,
         nested,
+        instants,
     }
 }
 
@@ -372,6 +383,7 @@ impl<T> Table<T> {
                 assigned,
                 group: None,
                 nested: None,
+                instants: None,
             },
         );
         for key in &mut self.def.key {
