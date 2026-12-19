@@ -101,6 +101,7 @@ pub fn coqui_db::records::Step::add_column(&str, &str) -> Self
 pub fn coqui_db::records::Step::add_index(&str, &[&str]) -> Self
 pub fn coqui_db::records::Step::add_table(&str) -> Self
 pub fn coqui_db::records::Step::copy<T>(&coqui_db::records::Table<T>, &str, impl core::ops::function::Fn(guatiao::value::value::Value) -> core::result::Result<guatiao::value::value::Value, guatiao::value::convert::MapError> + core::marker::Send + core::marker::Sync + 'static) -> Self
+pub fn coqui_db::records::Step::dropping(self, &[&str]) -> Self
 impl core::fmt::Debug for coqui_db::records::Step
 pub fn coqui_db::records::Step::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct coqui_db::records::Store

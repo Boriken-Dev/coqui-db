@@ -2098,3 +2098,117 @@ pub fn a_copied_table_ends_as_a_made_and_an_adopted_one(maker: &dyn Maker) {
         );
     }
 }
+
+/// A table made without this crate whose rows a copy into the same name converts.
+fn odd_tasks(name: &str, index: bool, dropping: &[&str]) -> RecordSchema {
+    let into = Table::new::<TaskV2>(name).key(&["key"]);
+    let into = if index { into.index(&["n"]) } else { into };
+    let copy = Step::copy(&Table::new::<TaskV1>(name).key(&["key"]), name, parse_task);
+    let copy = if dropping.is_empty() {
+        copy
+    } else {
+        copy.dropping(dropping)
+    };
+    RecordSchema::builder(name, 2)
+        .table(&into)
+        .step(2, copy)
+        .existing(1, &[name])
+        .build()
+        .unwrap()
+}
+
+pub fn a_copy_refuses_to_drop_what_the_old_table_held(maker: &dyn Maker) {
+    let database = maker.database().unwrap();
+    let postgres = database.dialect() == coqui_db::Dialect::Postgres;
+    let unique_name = if postgres {
+        "odd_unique_n_key"
+    } else {
+        "sqlite_autoindex_odd_unique_2"
+    };
+    let cases = [
+        (
+            "odd_index",
+            "\"key\" TEXT PRIMARY KEY, \"n\" TEXT NOT NULL",
+            Some("CREATE INDEX odd_index_n ON odd_index (\"n\")"),
+            "index odd_index_n",
+            "odd_index_n",
+        ),
+        (
+            "odd_unique",
+            "\"key\" TEXT PRIMARY KEY, \"n\" TEXT NOT NULL, \
+             CONSTRAINT odd_unique_n_key UNIQUE (\"n\")",
+            None,
+            "UNIQUE constraint",
+            unique_name,
+        ),
+        (
+            "odd_generated",
+            "\"key\" TEXT PRIMARY KEY, \"n\" TEXT NOT NULL, \
+             \"len\" INTEGER GENERATED ALWAYS AS (length(\"n\")) STORED",
+            None,
+            "generated column len",
+            "len",
+        ),
+    ];
+    for (name, columns, extra, said, dropped) in cases {
+        database
+            .write(|tx| {
+                tx.batch(&format!("CREATE TABLE {name} ({columns})"))?;
+                if let Some(extra) = extra {
+                    tx.batch(extra)?;
+                }
+                tx.execute(
+                    &format!("INSERT INTO {name} (\"key\", \"n\") VALUES ('a', '12')"),
+                    &[],
+                )
+            })
+            .unwrap();
+        let refused = maker.store(&odd_tasks(name, false, &[])).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{name}: {refused}");
+        let message = refused.to_string();
+        assert!(
+            message.contains(said) && message.contains(dropped),
+            "{name}: {message}"
+        );
+        assert_eq!(
+            number(&database, &format!("SELECT count(*) FROM {name}"), &[]),
+            1,
+            "{name}: the table is left as it was"
+        );
+        assert!(
+            !table_names(&database)
+                .iter()
+                .any(|t| t.starts_with("coqui_db_copy_")),
+            "{name}: nothing of the copy is left"
+        );
+
+        let store = maker
+            .store(&odd_tasks(name, false, &[dropped]))
+            .unwrap_or_else(|error| panic!("{name}: dropping {dropped}: {error}"));
+        let table = Table::new::<TaskV2>(name).key(&["key"]);
+        let row = store
+            .read(|tx| tx.get(&table, &[text("a")]))
+            .unwrap()
+            .expect("the row is copied");
+        assert_eq!(row.row.n, 12);
+    }
+
+    database
+        .write(|tx| {
+            tx.batch(
+                "CREATE TABLE odd_carried (\"key\" TEXT PRIMARY KEY, \"n\" TEXT NOT NULL); \
+                 CREATE INDEX odd_carried_n ON odd_carried (\"n\")",
+            )
+        })
+        .unwrap();
+    maker
+        .store(&odd_tasks("odd_carried", true, &[]))
+        .expect("an index the new table declares is carried over");
+
+    let refused = RecordSchema::builder("test", 2)
+        .table(&tasks_v1())
+        .step(2, Step::add_table("tasks").dropping(&["x"]))
+        .build()
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}

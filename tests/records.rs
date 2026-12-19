@@ -55,6 +55,7 @@ on_each_store!(
     retire_leaves_other_schemas_tables_alone,
     delete_where_counts_and_moves_the_revision_once,
     a_copied_table_ends_as_a_made_and_an_adopted_one,
+    a_copy_refuses_to_drop_what_the_old_table_held,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

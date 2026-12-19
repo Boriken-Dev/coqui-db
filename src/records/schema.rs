@@ -31,7 +31,11 @@ pub(crate) enum StepKind {
         refused: Option<String>,
         into: String,
         convert: Convert,
+        /// What the old table holds beyond its columns that the copy may drop.
+        dropping: Vec<String>,
     },
+    /// A step made wrongly, refused when the schema is built.
+    Refused(String),
 }
 
 /// One change that brings a store of an older version up to date, given to
@@ -55,11 +59,18 @@ impl fmt::Debug for Step {
                 .field(table)
                 .field(columns)
                 .finish(),
-            StepKind::Copy { from, into, .. } => formatter
+            StepKind::Copy {
+                from,
+                into,
+                dropping,
+                ..
+            } => formatter
                 .debug_struct("Copy")
                 .field("from", &from.name)
                 .field("into", into)
+                .field("dropping", dropping)
                 .finish_non_exhaustive(),
+            StepKind::Refused(reason) => formatter.debug_tuple("Refused").field(reason).finish(),
         }
     }
 }
@@ -94,6 +105,11 @@ impl Step {
     /// columns as `from`'s. A record `convert` refuses, or one `into` cannot hold, refuses the
     /// whole upgrade with `InvalidData` naming the table and the field, and the store is left as
     /// it was, every row kept.
+    ///
+    /// The old table is dropped with everything it holds beyond its columns. An index of it is
+    /// carried over when `into` declares an index on the same columns; any other index, UNIQUE
+    /// constraint or generated column refuses the upgrade with `Usage` naming each, unless
+    /// [`dropping`](Self::dropping) names it.
     pub fn copy<T>(
         from: &Table<T>,
         into: &str,
@@ -108,7 +124,37 @@ impl Step {
             refused,
             into: into.to_owned(),
             convert: Arc::new(convert),
+            dropping: Vec::new(),
         })
+    }
+
+    /// Lets a [`copy`](Self::copy) drop the indexes, UNIQUE constraints and generated columns of
+    /// the old table named in `names`, as the database names them; a name the table lacks is
+    /// ignored. Given to any other step, the schema is refused when built.
+    pub fn dropping(self, names: &[&str]) -> Self {
+        match self.0 {
+            StepKind::Copy {
+                from,
+                refused,
+                into,
+                convert,
+                mut dropping,
+            } => {
+                dropping.extend(names.iter().map(|&name| name.to_owned()));
+                Self(StepKind::Copy {
+                    from,
+                    refused,
+                    into,
+                    convert,
+                    dropping,
+                })
+            }
+            StepKind::Refused(reason) => Self(StepKind::Refused(reason)),
+            other => Self(StepKind::Refused(format!(
+                "dropping is given to the step {:?}, which is not a copy",
+                Self(other)
+            ))),
+        }
     }
 
     /// The table the step changes.
@@ -118,6 +164,7 @@ impl Step {
             | StepKind::AddColumn(table, _)
             | StepKind::AddIndex(table, _) => table,
             StepKind::Copy { into, .. } => into,
+            StepKind::Refused(_) => "",
         }
     }
 }
@@ -270,6 +317,9 @@ impl RecordSchemaBuilder {
 }
 
 fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
+    if let StepKind::Refused(reason) = &step.0 {
+        return Err(Error::usage(reason.clone()));
+    }
     let name = step.table();
     let def = schema.def(name).ok_or_else(|| {
         Error::usage(format!(
@@ -277,7 +327,7 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
         ))
     })?;
     match &step.0 {
-        StepKind::AddTable(_) => Ok(()),
+        StepKind::AddTable(_) | StepKind::Refused(_) => Ok(()),
         StepKind::AddColumn(_, column) => {
             let Some(index) = def.position(column) else {
                 return Err(Error::usage(format!(

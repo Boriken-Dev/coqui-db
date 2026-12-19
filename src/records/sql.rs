@@ -799,9 +799,21 @@ fn run_step(
             let indexes = names(tx, &Catalog::Indexes)?;
             create_indexes(tx, def, &indexes)
         }
-        StepKind::Copy { from, convert, .. } => {
-            copy::copy(tx, from, def, version, &schema.name, convert.as_ref())
-        }
+        StepKind::Copy {
+            from,
+            convert,
+            dropping,
+            ..
+        } => copy::copy(
+            tx,
+            from,
+            def,
+            version,
+            &schema.name,
+            convert.as_ref(),
+            dropping,
+        ),
+        StepKind::Refused(reason) => Err(Error::usage(reason.clone())),
     }
 }
 
