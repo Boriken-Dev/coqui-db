@@ -82,8 +82,10 @@ thread, waiting at most a second.
 - **`write`**: `READ COMMITTED` on PostgreSQL whatever the server's default, `IMMEDIATE` on SQLite. An
   `Err` from `work` rolls back. A statement that failed rolls back too, even when `work` let it go and
   returned `Ok`: the write then answers that statement's kind, saying the transaction was rolled back
-  (PostgreSQL can commit nothing after a failure, and SQLite is made to match). A read answers what
-  `work` returned.
+  (PostgreSQL can commit nothing after a failure, and SQLite is made to match). This holds after a
+  `ROLLBACK TO SAVEPOINT` too, and for an error the client finds before sending (a wrong parameter
+  count): a write cannot recover from a failed statement and commit. A read answers what `work`
+  returned.
 - **`transaction(access).isolation(level).run(work)`**: `Access::{Read, Write}` and
   `Isolation::{ReadCommitted, RepeatableRead, Serializable}`; SQLite takes any isolation and stays
   serializable.
