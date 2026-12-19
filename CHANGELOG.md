@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: `delete` and `delete_where` take the table's counter before its rows, as every write
+  does, so a removal and a write of one table no longer deadlock on PostgreSQL.
+
 - A write in which a statement failed answers that failure, rolled back, even when its work let the
   failure go and returned `Ok`: PostgreSQL answered `Ok` and committed nothing, and SQLite committed
   the rest. `records::Store::write` runs its work again for a `Contended` statement the work let go.

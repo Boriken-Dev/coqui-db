@@ -97,3 +97,15 @@ mod a_contended_statement_let_go_still_runs_the_write_again {
         );
     }
 }
+
+/// On SQLite one writer holds the database from its first statement, so writers never cross.
+#[cfg(feature = "testing")]
+mod a_removal_and_a_write_of_one_table_never_deadlock {
+    #[test]
+    #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+    fn on_postgres() {
+        crate::support::records::a_removal_and_a_write_of_one_table_never_deadlock(
+            &crate::support::postgres(),
+        );
+    }
+}

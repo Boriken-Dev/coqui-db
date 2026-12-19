@@ -487,6 +487,7 @@ impl<'a> RecordTx<'a> {
         self.sql
             .require_write("a record is removed in a write transaction")?;
         row::check_key(def, key)?;
+        self.hold(def)?;
         let removed = sql::delete(&mut self.sql, def, key)? > 0;
         if removed {
             self.revision(def)?;
@@ -506,11 +507,20 @@ impl<'a> RecordTx<'a> {
         filter.check(def)?;
         self.sql
             .require_write("a record is removed in a write transaction")?;
+        self.hold(def)?;
         let removed = sql::delete_where(&mut self.sql, def, filter)?;
         if removed > 0 {
             self.revision(def)?;
         }
         Ok(removed)
+    }
+
+    /// Takes `def`'s counter before a removal touches its rows, unless this transaction has.
+    fn hold(&mut self, def: &Def) -> Result<()> {
+        if self.revisions.contains_key(&def.name) {
+            return Ok(());
+        }
+        sql::hold(&mut self.sql, &def.name)
     }
 
     /// At most `limit` rows `filter` answers, in `order` then by key (`usize::MAX` for all).

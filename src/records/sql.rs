@@ -207,6 +207,19 @@ pub(crate) fn bump(sql: &mut dyn Sql, table: &str) -> Result<i64> {
         .ok_or_else(|| Error::invalid_data(format!("table {table} has no revision counter")))
 }
 
+/// Takes `table`'s counter to the end of the transaction without moving it, as `bump` takes it:
+/// every write takes the counter before any row of its table, so two writers never hold one each.
+/// SQLite admits one writer at a time and needs no lock.
+pub(crate) fn hold(sql: &mut dyn Sql, table: &str) -> Result<()> {
+    if sql.dialect() == Dialect::Postgres {
+        sql.query(
+            &format!("SELECT revision FROM {REVISIONS} WHERE tbl = $1 FOR UPDATE"),
+            &[Value::from(table)],
+        )?;
+    }
+    Ok(())
+}
+
 /// Writes `cells` as a row of `def` in the table `name` (`def`'s own, or one a copy fills),
 /// stamped `revision`: replacing the row of its key when `replace`, else leaving it. Answers
 /// the rows written.

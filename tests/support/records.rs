@@ -2433,3 +2433,77 @@ pub fn a_contended_statement_let_go_still_runs_the_write_again(maker: &dyn Maker
         "every write's updates once"
     );
 }
+
+/// A removal and a write of one table, crossing on a row: neither waits on the other in a
+/// circle, so neither fails and neither runs again.
+pub fn a_removal_and_a_write_of_one_table_never_deadlock(maker: &dyn Maker) {
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    let jobs = jobs_table("jobs");
+    let one = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    let two = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    for removal_within in [false, true] {
+        one.write(|tx| {
+            tx.delete(&jobs, &[text("a")])?;
+            tx.put(&jobs, &job("r", 0))
+        })
+        .unwrap();
+        let meet = Barrier::new(2);
+        let (written, removed) = std::thread::scope(|scope| {
+            let meet = &meet;
+            let (jobs, one, two) = (&jobs, &one, &two);
+            // The writer takes the table's counter, waits for the remover to start, then
+            // writes the row the remover removes.
+            let writer = scope.spawn(move || {
+                let mut runs = 0;
+                let put_both = |tx: &mut RecordTx<'_>, runs: &mut i32| -> coqui_db::Result<i64> {
+                    *runs += 1;
+                    tx.put(jobs, &job("a", 1))?;
+                    if *runs == 1 {
+                        meet.wait();
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    tx.put(jobs, &job("r", 1))
+                };
+                let result = if removal_within {
+                    one.write(|tx| put_both(tx, &mut runs))
+                } else {
+                    let database = one.database().unwrap();
+                    database.write(|tx| put_both(&mut RecordTx::within(tx, one)?, &mut runs))
+                };
+                (result, runs)
+            });
+            let remover = scope.spawn(move || {
+                let mut runs = 0;
+                let remove = |tx: &mut RecordTx<'_>, runs: &mut i32| -> coqui_db::Result<u64> {
+                    *runs += 1;
+                    if *runs == 1 {
+                        meet.wait();
+                    }
+                    tx.delete_where(jobs, &Filter::eq("key", "r"))
+                };
+                let result = if removal_within {
+                    let database = two.database().unwrap();
+                    database.write(|tx| remove(&mut RecordTx::within(tx, two)?, &mut runs))
+                } else {
+                    two.write(|tx| remove(tx, &mut runs))
+                };
+                (result, runs)
+            });
+            (
+                writer.join().expect("the writer does not panic"),
+                remover.join().expect("the remover does not panic"),
+            )
+        });
+        let (written, written_runs) = written;
+        let (removed, removed_runs) = removed;
+        written.expect("the write finishes");
+        removed.expect("the removal finishes");
+        assert_eq!(
+            (written_runs, removed_runs),
+            (1, 1),
+            "neither ran again (removal within: {removal_within})"
+        );
+    }
+}

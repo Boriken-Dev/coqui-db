@@ -452,9 +452,9 @@ the revision when it removed any; a keyed table's rows of one item are replaced 
 both leave the transaction usable. A key part that is a field of the record must equal the record's.
 A key's values are `Int`, `Text` or `Bytes` as the column is (`Usage` otherwise).
 
-A transaction takes a table's counter at its first write to the table and holds it to commit, so
-writers of one table queue, and two transactions writing the same tables in opposite orders wait on
-each other. On PostgreSQL the server then fails one with a deadlock, which is `Contended`;
+A transaction takes a table's counter at its first write to the table, before any of its rows (a
+removal included), and holds it to commit, so writers of one table queue on the counter and never
+cross on a row, and two transactions writing the same tables in opposite orders wait on each other. On PostgreSQL the server then fails one with a deadlock, which is `Contended`;
 `Store::write` rolls that run back and runs `work` again, at most 4 runs in all, so `work` may run
 more than once and must not act outside the transaction: what it does inside, SQL through
 `RecordTx::sql` included, is rolled back with the run that failed and done again by the next, so it
