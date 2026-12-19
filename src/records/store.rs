@@ -19,7 +19,10 @@ use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::location::Location;
 use crate::settings::Settings;
-use crate::value::Value;
+use crate::value::{Row, Value};
+
+/// How many times [`Store::write`] runs its work when the database fails it for contention.
+const WRITE_ATTEMPTS: u32 = 4;
 
 /// A row as a store holds it: its key, the revision of its last write, and its record.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,15 +65,19 @@ impl Store {
     /// A store over `database`, whose records are brought up to `schema`. The database's own
     /// SQL tables are left alone, so one database may hold both.
     ///
-    /// A new database is made as the schema declares, and runs no step. An older one runs each
-    /// step above its stored version, in one write transaction: a refused step leaves it as it
-    /// was. Nothing is written when nothing is missing.
+    /// Other record schemas may share the database: each keeps its version under its name. A
+    /// database the schema has never opened is made as the schema declares and runs no step,
+    /// unless it holds a table [`existing`](super::RecordSchemaBuilder::existing) names: then it
+    /// starts at that version. An older one runs each step above its stored version. All of it
+    /// is one write transaction: a refused step leaves the database as it was. Nothing is
+    /// written when nothing is missing.
     ///
     /// # Errors
     ///
     /// `SchemaNewer` for records of a newer version; `SchemaLacking` for a table, column or index
-    /// the schema declares that no step made; `InvalidData` naming the table and the field for
-    /// a row a copy cannot convert; what the database fails with otherwise.
+    /// the schema declares that no step made, or a column kept otherwise than declared;
+    /// `InvalidData` naming the table and the field for a row a copy cannot convert; `Usage` for
+    /// a table another schema owns; what the database fails with otherwise.
     pub fn with_database(database: Database, schema: &RecordSchema) -> Result<Self> {
         sql::migrate(&database, schema)?;
         Ok(Self {
@@ -107,15 +114,74 @@ impl Store {
     /// Runs `work` in a write transaction, committed when it returns `Ok` and rolled back when
     /// it returns `Err`.
     ///
+    /// A transaction takes each table's revision when it first writes the table and holds it to
+    /// the end, so two transactions writing the same tables in opposite orders can wait on each
+    /// other. The database then fails one of them as `Contended`: when a record operation of
+    /// `work` failed so and `work` returned `Err`, the transaction is rolled back and `work` runs
+    /// again, up to 4 times in all. `work` may therefore run more than once.
+    ///
     /// # Errors
     ///
-    /// `work`'s own, or a failure to begin or commit, converted into `E`.
+    /// `work`'s own, or a failure to begin or commit, converted into `E`; the last one when every
+    /// run was `Contended`.
     pub fn write<T, E: From<Error>>(
         &self,
-        work: impl FnOnce(&mut RecordTx<'_>) -> core::result::Result<T, E>,
+        mut work: impl FnMut(&mut RecordTx<'_>) -> core::result::Result<T, E>,
     ) -> core::result::Result<T, E> {
-        self.database
-            .write(|tx| work(&mut RecordTx::new(tx, &self.schema)))
+        let mut attempt = 1;
+        loop {
+            let mut contended = false;
+            let result = self.database.write(|tx| {
+                let mut records = RecordTx::new(tx, &self.schema);
+                let result = work(&mut records);
+                contended = records.sql.contended;
+                result
+            });
+            if result.is_err() && contended && attempt < WRITE_ATTEMPTS {
+                attempt += 1;
+                continue;
+            }
+            return result;
+        }
+    }
+}
+
+/// A transaction that notes a statement the database failed for contention.
+struct Watched<'a> {
+    sql: &'a mut (dyn Sql + 'a),
+    contended: bool,
+}
+
+impl Watched<'_> {
+    fn note<V>(&mut self, result: Result<V>) -> Result<V> {
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == ErrorKind::Contended)
+        {
+            self.contended = true;
+        }
+        result
+    }
+}
+
+impl Sql for Watched<'_> {
+    fn dialect(&self) -> Dialect {
+        self.sql.dialect()
+    }
+    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
+        let result = self.sql.execute(sql, params);
+        self.note(result)
+    }
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+        let result = self.sql.query(sql, params);
+        self.note(result)
+    }
+    fn now(&mut self) -> Result<f64> {
+        let result = self.sql.now();
+        self.note(result)
+    }
+    fn require_write(&self, reason: &str) -> Result<()> {
+        self.sql.require_write(reason)
     }
 }
 
@@ -125,7 +191,7 @@ impl Store {
 /// otherwise). A table's revision moves on once per writing transaction, at its first write,
 /// and every row that transaction writes is stamped with it.
 pub struct RecordTx<'a> {
-    sql: &'a mut (dyn Sql + 'a),
+    sql: Watched<'a>,
     schema: &'a RecordSchema,
     revisions: BTreeMap<String, i64>,
 }
@@ -142,7 +208,10 @@ impl fmt::Debug for RecordTx<'_> {
 impl<'a> RecordTx<'a> {
     fn new(sql: &'a mut (dyn Sql + 'a), schema: &'a RecordSchema) -> Self {
         Self {
-            sql,
+            sql: Watched {
+                sql,
+                contended: false,
+            },
             schema,
             revisions: BTreeMap::new(),
         }
@@ -172,7 +241,7 @@ impl<'a> RecordTx<'a> {
         if let Some(revision) = self.revisions.get(&def.name) {
             return Ok(*revision);
         }
-        let revision = sql::bump(self.sql, &def.name)?;
+        let revision = sql::bump(&mut self.sql, &def.name)?;
         self.revisions.insert(def.name.clone(), revision);
         Ok(revision)
     }
@@ -188,7 +257,7 @@ impl<'a> RecordTx<'a> {
             .require_write("a record is written in a write transaction")?;
         let cells = row::encode(def, row, key)?;
         let revision = self.revision(def)?;
-        let written = sql::insert(self.sql, def, &def.name, &cells, revision, replace)?;
+        let written = sql::insert(&mut self.sql, def, &def.name, &cells, revision, replace)?;
         if written == 0 {
             return Err(Error::new(
                 ErrorKind::Conflict,
@@ -256,7 +325,7 @@ impl<'a> RecordTx<'a> {
     ) -> Result<Option<Stored<T>>> {
         let def = self.def(table)?;
         row::check_key(def, key)?;
-        match sql::get(self.sql, def, key)? {
+        match sql::get(&mut self.sql, def, key)? {
             Some((cells, revision)) => Ok(Some(Stored {
                 key: key.to_vec(),
                 revision,
@@ -286,7 +355,7 @@ impl<'a> RecordTx<'a> {
             .require_write("a record is written in a write transaction")?;
         let cells = row::encode(def, row, KeyGiven::Whole(key))?;
         let stamped = self.revision(def)?;
-        if sql::update_if(self.sql, def, key, revision, &cells, stamped)? == 0 {
+        if sql::update_if(&mut self.sql, def, key, revision, &cells, stamped)? == 0 {
             return Err(Error::new(
                 ErrorKind::Conflict,
                 format!(
@@ -308,7 +377,7 @@ impl<'a> RecordTx<'a> {
         self.sql
             .require_write("a record is removed in a write transaction")?;
         row::check_key(def, key)?;
-        let removed = sql::delete(self.sql, def, key)? > 0;
+        let removed = sql::delete(&mut self.sql, def, key)? > 0;
         if removed {
             self.revision(def)?;
         }
@@ -331,7 +400,7 @@ impl<'a> RecordTx<'a> {
         let def = self.def(table)?;
         filter.check(def)?;
         order.check(def)?;
-        sql::find(self.sql, def, filter, order, limit)?
+        sql::find(&mut self.sql, def, filter, order, limit)?
             .into_iter()
             .map(|(cells, revision)| {
                 Ok(Stored {
@@ -351,7 +420,7 @@ impl<'a> RecordTx<'a> {
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64> {
         let def = self.def(table)?;
         filter.check(def)?;
-        sql::count(self.sql, def, filter)
+        sql::count(&mut self.sql, def, filter)
     }
 
     /// The store's clock, in Unix seconds: the database's own.

@@ -101,7 +101,7 @@ pub fn coqui_db::records::Store::open(coqui_db::location::Location, &coqui_db::r
 pub fn coqui_db::records::Store::read<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_db::records::RecordTx<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
 pub fn coqui_db::records::Store::schema(&self) -> &coqui_db::records::RecordSchema
 pub fn coqui_db::records::Store::with_database(coqui_db::Database, &coqui_db::records::RecordSchema) -> coqui_db::Result<Self>
-pub fn coqui_db::records::Store::write<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_db::records::RecordTx<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
+pub fn coqui_db::records::Store::write<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnMut(&mut coqui_db::records::RecordTx<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
 #[non_exhaustive] pub struct coqui_db::records::Stored<T>
 pub coqui_db::records::Stored::key: alloc::vec::Vec<coqui_db::Value>
 pub coqui_db::records::Stored::revision: i64
@@ -153,6 +153,7 @@ pub fn coqui_db::Dialect::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt
 #[non_exhaustive] pub enum coqui_db::ErrorKind
 pub coqui_db::ErrorKind::Conflict
 pub coqui_db::ErrorKind::ConnectionLost
+pub coqui_db::ErrorKind::Contended
 pub coqui_db::ErrorKind::InvalidData
 pub coqui_db::ErrorKind::InvalidLocation
 pub coqui_db::ErrorKind::Other

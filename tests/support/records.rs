@@ -1318,6 +1318,75 @@ pub fn an_adopted_table_of_other_column_types_is_refused(maker: &dyn Maker) {
     }
 }
 
+/// Two writers that take two tables in opposite orders: each waits on the other at the second
+/// table, which PostgreSQL breaks by failing one; the store runs that one again.
+pub fn writers_crossing_two_tables_both_finish(maker: &dyn Maker) {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let left = Table::new::<JobV1>("left_jobs").key(&["key"]);
+    let right = Table::new::<JobV1>("right_jobs").key(&["key"]);
+    let schema = RecordSchema::builder("crossing", 1)
+        .table(&left)
+        .table(&right)
+        .build()
+        .unwrap();
+    let one = maker.store(&schema).expect("the first store opens");
+    let two = maker.store(&schema).expect("the second store opens");
+    let rounds = 3;
+    let attempts = AtomicUsize::new(0);
+    // Each round has threads of its own, so a writer that fails never leaves the other waiting
+    // at the barrier.
+    for round in 0..rounds {
+        let meet = Barrier::new(2);
+        let results: Vec<coqui_db::Result<i64>> = std::thread::scope(|scope| {
+            let writers: Vec<_> = [(&one, &left, &right), (&two, &right, &left)]
+                .into_iter()
+                .map(|(store, first, second)| {
+                    let (attempts, meet) = (&attempts, &meet);
+                    scope.spawn(move || {
+                        let mut tries = 0;
+                        store.write(|tx| {
+                            tries += 1;
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            tx.put(
+                                first,
+                                &JobV1 {
+                                    key: round.to_string(),
+                                    n: 1,
+                                },
+                            )?;
+                            if tries == 1 {
+                                meet.wait();
+                            }
+                            tx.put(
+                                second,
+                                &JobV1 {
+                                    key: round.to_string(),
+                                    n: 2,
+                                },
+                            )
+                        })
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().expect("the writer does not panic"))
+                .collect()
+        });
+        for result in results {
+            result.expect("each write finishes");
+        }
+    }
+    assert!(
+        attempts.load(Ordering::SeqCst) > 2 * rounds,
+        "the writers met and one ran again"
+    );
+    assert_eq!(one.read(|tx| tx.count(&left, &Filter::all())).unwrap(), 3);
+    assert_eq!(one.read(|tx| tx.count(&right, &Filter::all())).unwrap(), 3);
+}
+
 pub fn a_files_location_is_not_opened_as_a_database(maker: &dyn Maker) {
     let _ = maker;
     let location = coqui_db::Location::parse("files:/nowhere/records").unwrap();

@@ -44,3 +44,15 @@ on_each_store!(
     an_adopted_table_of_other_column_types_is_refused,
     a_files_location_is_not_opened_as_a_database,
 );
+
+/// On SQLite one writer holds the database from its first statement, so writers never cross.
+#[cfg(feature = "testing")]
+mod writers_crossing_two_tables_both_finish {
+    #[test]
+    #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+    fn on_postgres() {
+        crate::support::records::writers_crossing_two_tables_both_finish(
+            &crate::support::postgres(),
+        );
+    }
+}

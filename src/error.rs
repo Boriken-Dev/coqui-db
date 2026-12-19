@@ -38,6 +38,9 @@ pub enum ErrorKind {
     /// A value or an answer is not what was expected: a column of another type, a NULL where
     /// there must be none, text that is not UTF-8.
     InvalidData,
+    /// The database rolled the transaction back because it lost to another that holds what it
+    /// needs (a deadlock or a serialization failure). Running it again may work.
+    Contended,
     /// The caller used the API wrongly: a second statement in a lone read, a write in a read
     /// transaction, a name that is not an identifier.
     Usage,
@@ -122,8 +125,8 @@ impl From<Error> for io::Error {
     /// The `std::io::ErrorKind` each kind has always been reported as: `Conflict` is
     /// `AlreadyExists`, `Unreachable` is `ConnectionRefused`, `ConnectionLost` is
     /// `ConnectionAborted`, `InvalidLocation` is `InvalidInput`, `Unsupported` and
-    /// `SchemaNewer` are `Unsupported`, `SchemaLacking` and `InvalidData` are `InvalidData`, and
-    /// `Usage` and `Other` are `Other`.
+    /// `SchemaNewer` are `Unsupported`, `SchemaLacking` and `InvalidData` are `InvalidData`,
+    /// `Contended` is `ResourceBusy`, and `Usage` and `Other` are `Other`.
     fn from(error: Error) -> Self {
         let kind = match error.kind {
             ErrorKind::Conflict => io::ErrorKind::AlreadyExists,
@@ -134,6 +137,7 @@ impl From<Error> for io::Error {
             ErrorKind::InvalidLocation => io::ErrorKind::InvalidInput,
             ErrorKind::Unsupported | ErrorKind::SchemaNewer => io::ErrorKind::Unsupported,
             ErrorKind::SchemaLacking | ErrorKind::InvalidData => io::ErrorKind::InvalidData,
+            ErrorKind::Contended => io::ErrorKind::ResourceBusy,
             ErrorKind::Usage | ErrorKind::Other => io::ErrorKind::Other,
         };
         io::Error::new(kind, error)
@@ -158,6 +162,7 @@ mod tests {
             (ErrorKind::SchemaNewer, Io::Unsupported),
             (ErrorKind::SchemaLacking, Io::InvalidData),
             (ErrorKind::InvalidData, Io::InvalidData),
+            (ErrorKind::Contended, Io::ResourceBusy),
             (ErrorKind::Usage, Io::Other),
             (ErrorKind::Other, Io::Other),
         ] {

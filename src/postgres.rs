@@ -245,6 +245,15 @@ pub(crate) fn connection_gone(failure: &tokio_postgres::Error) -> bool {
 /// reason, such as which certificate check failed, and never a server's `DETAIL` or `HINT`.
 pub(crate) fn error(error: tokio_postgres::Error) -> Error {
     use tokio_postgres::error::SqlState;
+    if error.code().is_some_and(|code| {
+        *code == SqlState::T_R_DEADLOCK_DETECTED || *code == SqlState::T_R_SERIALIZATION_FAILURE
+    }) {
+        return Error::new(
+            ErrorKind::Contended,
+            "the transaction lost to another that holds what it needs (a deadlock or a \
+             serialization failure) and was rolled back: run it again",
+        );
+    }
     let kind = match error.code() {
         Some(code) if *code == SqlState::UNIQUE_VIOLATION => ErrorKind::Conflict,
         Some(code)
