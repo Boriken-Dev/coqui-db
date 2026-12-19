@@ -185,6 +185,13 @@ impl DatabaseBuilder {
         let backend = match self.location.dialect() {
             Dialect::Sqlite => self.open_sqlite()?,
             Dialect::Postgres => self.open_postgres()?,
+            Dialect::Files => {
+                return Err(Error::unsupported(format!(
+                    "{} is a files location, which holds records and runs no SQL: \
+                     open it as a records store",
+                    self.location
+                )));
+            }
         };
         let database = Database {
             location: self.location,

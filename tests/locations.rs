@@ -135,3 +135,26 @@ fn a_location_reads_back_from_its_text_as_given() {
     let location: Location = text.parse().unwrap();
     assert_eq!(location.as_str(), text);
 }
+
+#[test]
+fn files_names_a_directory_of_records() {
+    let location = Location::parse("files:/var/db/records").expect("a files location");
+    assert_eq!(location.dialect(), Dialect::Files);
+    assert_eq!(location.files_path(), Some("/var/db/records"));
+    assert_eq!(location.sqlite_path(), None);
+    assert_eq!(location.tls_mode(), TlsMode::Disable);
+    assert_eq!(
+        Location::parse("files:").unwrap_err().kind(),
+        ErrorKind::InvalidLocation
+    );
+    assert_eq!(Location::parse("sqlite:x.db").unwrap().files_path(), None);
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[test]
+fn a_files_location_never_opens_a_sql_database() {
+    let location = Location::parse("files:/var/db/records").unwrap();
+    let refused = coqui_db::Database::builder(location).open().unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Unsupported);
+    assert!(refused.to_string().contains("files"), "{refused}");
+}

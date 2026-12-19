@@ -162,7 +162,7 @@ impl Claims {
             .map_or_else(|| key.clone(), |columns| columns.join(", "));
         let skip = match tx.dialect() {
             Dialect::Postgres => " FOR UPDATE SKIP LOCKED",
-            Dialect::Sqlite => "",
+            Dialect::Sqlite | Dialect::Files => "",
         };
         let now = tx.now()?;
         let mut all = vec![

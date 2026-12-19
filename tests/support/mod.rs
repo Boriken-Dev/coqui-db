@@ -113,3 +113,7 @@ pub fn open(fixture: &Fixture) -> coqui_db::Database {
 pub fn with_server_option(fixture: &Fixture, option: &str) -> Location {
     Location::parse(&format!("{}%20-c%20{option}", fixture.location.as_str())).expect("a location")
 }
+
+/// The record suite, run on each store kind by `tests/records.rs`.
+#[cfg(all(feature = "records", any(feature = "sqlite", feature = "postgres")))]
+pub mod records;

@@ -36,7 +36,7 @@ impl Schema {
     /// When the catalog cannot be read.
     pub fn objects_present(&self, tx: &mut Transaction<'_>) -> Result<BTreeSet<String>> {
         let sql = match tx.dialect() {
-            Dialect::Sqlite => {
+            Dialect::Sqlite | Dialect::Files => {
                 "SELECT name FROM sqlite_master WHERE type IN ('table', 'index', 'view')"
             }
             Dialect::Postgres => {
@@ -55,7 +55,13 @@ impl Schema {
     /// table without a column this schema makes it with.
     pub(crate) fn migrate(&self, database: &Database) -> Result<()> {
         let dialect = database.dialect();
-        let statements = &self.objects[slot(dialect)];
+        let Some(slot) = slot(dialect) else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("a schema of SQL text does not apply to {dialect}"),
+            ));
+        };
+        let statements = &self.objects[slot];
         // Tables come before indexes, since an index names a column of a table.
         database.migration(|tx| {
             self.lock(tx)?;
@@ -65,8 +71,8 @@ impl Schema {
             // A newer build's database is refused before anything is made in it.
             self.check_version(stored)?;
             self.make_missing(tx, statements, &present, |s| s.made == Made::Table)?;
-            self.seed(tx, dialect)?;
-            self.upgrade(tx, dialect, fresh, stored)
+            self.seed(tx, slot)?;
+            self.upgrade(tx, slot, fresh, stored)
         })?;
         database.migration(|tx| {
             self.lock(tx)?;
@@ -88,14 +94,14 @@ impl Schema {
         Ok(())
     }
 
-    fn seed(&self, tx: &mut Transaction<'_>, dialect: Dialect) -> Result<()> {
+    fn seed(&self, tx: &mut Transaction<'_>, slot: usize) -> Result<()> {
         for seed in &self.seeds {
             let count = tx
                 .query_opt(&seed.count_query, &[])?
                 .ok_or_else(|| Error::invalid_data("a seed's count query returned no row"))?
                 .int(0)?;
             if count < seed.fewer_than {
-                for insert in &seed.inserts[slot(dialect)] {
+                for insert in &seed.inserts[slot] {
                     tx.batch(insert)?;
                 }
             }
@@ -107,7 +113,7 @@ impl Schema {
     fn upgrade(
         &self,
         tx: &mut Transaction<'_>,
-        dialect: Dialect,
+        slot: usize,
         fresh: bool,
         stored: i64,
     ) -> Result<()> {
@@ -115,7 +121,7 @@ impl Schema {
         let mut recorded = stored;
         if !fresh {
             for step in self.steps.iter().filter(|step| step.version > stored) {
-                tx.batch(&step.text[slot(dialect)])?;
+                tx.batch(&step.text[slot])?;
                 tx.execute(&record, &[Value::Int(step.version)])?;
                 recorded = step.version;
             }
@@ -182,7 +188,7 @@ impl Schema {
     fn table_columns(tx: &mut Transaction<'_>) -> Result<BTreeMap<String, BTreeSet<String>>> {
         let sql = match tx.dialect() {
             // Hidden 1 is a virtual table's own hidden column, which no statement names.
-            Dialect::Sqlite => {
+            Dialect::Sqlite | Dialect::Files => {
                 "SELECT m.name, c.name FROM sqlite_master m, pragma_table_xinfo(m.name) c \
                  WHERE m.type = 'table' AND c.hidden <> 1"
             }
@@ -240,7 +246,7 @@ impl Schema {
 /// The role and schema a `CREATE` would run as and in; on SQLite, the file's own.
 fn where_we_are(tx: &mut Transaction<'_>) -> Result<(String, String)> {
     match tx.dialect() {
-        Dialect::Sqlite => Ok(("this process".to_owned(), "main".to_owned())),
+        Dialect::Sqlite | Dialect::Files => Ok(("this process".to_owned(), "main".to_owned())),
         Dialect::Postgres => {
             let row = tx
                 .query_opt("SELECT current_user::text, current_schema()::text", &[])?

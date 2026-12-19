@@ -1,0 +1,28 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Tables of typed records: a record's fields are columns of their own types, read from its
+//! guatiao schema, and the same operations run on every store.
+//!
+//! A [`Table`] is declared from a Rust type deriving guatiao's `ToValue`, `FromValue` and
+//! `Schema` ([`Table::new`]), or at run time from a schema value with rows as
+//! [`guatiao::Value`] ([`Table::from_schema`]); both map the schema to columns the same way. A
+//! [`RecordSchema`] lists the tables and the [`Step`]s that bring an older store up to date, and
+//! a [`Store`] runs [`RecordTx`] transactions over it.
+
+mod filter;
+mod row;
+mod schema;
+mod table;
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod sql;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod store;
+
+pub use filter::{Filter, Order};
+pub use schema::{RecordSchema, RecordSchemaBuilder, Step};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use store::{RecordTx, Store, Stored};
+pub use table::{Column, ColumnKind, Table};

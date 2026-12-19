@@ -1,0 +1,294 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! What a store of records holds, and the steps that bring an older store up to date.
+
+#![cfg_attr(
+    not(any(feature = "sqlite", feature = "postgres")),
+    allow(dead_code, reason = "only a store runs steps")
+)]
+
+use alloc::sync::Arc;
+use core::fmt;
+
+use guatiao::MapError;
+
+use super::table::{ColumnKind, Def, Table};
+use crate::error::{Error, Result};
+
+/// What a copy does with each row: the old record in, the new one out.
+pub(crate) type Convert =
+    Arc<dyn Fn(guatiao::Value) -> core::result::Result<guatiao::Value, MapError> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) enum StepKind {
+    AddTable(String),
+    AddColumn(String, String),
+    AddIndex(String, Vec<String>),
+    Copy {
+        from: Def,
+        refused: Option<String>,
+        into: String,
+        convert: Convert,
+    },
+}
+
+/// One change that brings a store of an older version up to date, given to
+/// [`RecordSchemaBuilder::step`]. A step never drops a row: a change that is not an addition
+/// is a [`copy`](Self::copy), which refuses the whole upgrade when a row will not convert.
+#[derive(Clone)]
+#[must_use]
+pub struct Step(pub(crate) StepKind);
+
+impl fmt::Debug for Step {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            StepKind::AddTable(table) => formatter.debug_tuple("AddTable").field(table).finish(),
+            StepKind::AddColumn(table, column) => formatter
+                .debug_tuple("AddColumn")
+                .field(table)
+                .field(column)
+                .finish(),
+            StepKind::AddIndex(table, columns) => formatter
+                .debug_tuple("AddIndex")
+                .field(table)
+                .field(columns)
+                .finish(),
+            StepKind::Copy { from, into, .. } => formatter
+                .debug_struct("Copy")
+                .field("from", &from.name)
+                .field("into", into)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl Step {
+    /// Makes the table `table` as the schema declares it, with its indexes.
+    pub fn add_table(table: &str) -> Self {
+        Self(StepKind::AddTable(table.to_owned()))
+    }
+
+    /// Adds the column `column` to the table `table`, as the schema declares it. The rows already
+    /// there take the field's default, or stay empty when the column may be; a column that may
+    /// not be empty and has no default is refused when the schema is built.
+    pub fn add_column(table: &str, column: &str) -> Self {
+        Self(StepKind::AddColumn(table.to_owned(), column.to_owned()))
+    }
+
+    /// Makes the index on `columns` of the table `table`, which the schema declares.
+    pub fn add_index(table: &str, columns: &[&str]) -> Self {
+        Self(StepKind::AddIndex(
+            table.to_owned(),
+            columns.iter().map(|&column| column.to_owned()).collect(),
+        ))
+    }
+
+    /// Moves every row of the table `from` declares, as it was, into the table `into` as the
+    /// schema declares it, through `convert`, then drops the old table. `from` may have the
+    /// name of `into` (a table whose columns change) or another (a table renamed).
+    ///
+    /// `convert` takes each old record as a map of its fields and returns the new one; the key
+    /// columns outside the record go across as they were, and `into`'s key must name the same
+    /// columns as `from`'s. A record `convert` refuses, or one `into` cannot hold, refuses the
+    /// whole upgrade with `InvalidData` naming the table and the field, and the store is left as
+    /// it was, every row kept.
+    pub fn copy<T>(
+        from: &Table<T>,
+        into: &str,
+        convert: impl Fn(guatiao::Value) -> core::result::Result<guatiao::Value, MapError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let refused = from.checked().err().map(|error| error.to_string());
+        Self(StepKind::Copy {
+            from: from.def.clone(),
+            refused,
+            into: into.to_owned(),
+            convert: Arc::new(convert),
+        })
+    }
+
+    /// The table the step changes.
+    pub(crate) fn table(&self) -> &str {
+        match &self.0 {
+            StepKind::AddTable(table)
+            | StepKind::AddColumn(table, _)
+            | StepKind::AddIndex(table, _) => table,
+            StepKind::Copy { into, .. } => into,
+        }
+    }
+}
+
+/// The tables of a store, its version, and the steps from older versions.
+#[derive(Debug, Clone)]
+pub struct RecordSchema {
+    pub(crate) version: i64,
+    pub(crate) tables: Vec<Def>,
+    /// In the order they run: by version, then in the order given.
+    pub(crate) steps: Vec<(i64, Step)>,
+}
+
+/// Builds a [`RecordSchema`].
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct RecordSchemaBuilder {
+    version: i64,
+    tables: Vec<core::result::Result<Def, String>>,
+    steps: Vec<(i64, Step)>,
+}
+
+impl RecordSchema {
+    /// A builder for a schema of `version`.
+    pub fn builder(version: i64) -> RecordSchemaBuilder {
+        RecordSchemaBuilder {
+            version,
+            tables: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+
+    /// The version a store is brought to.
+    #[must_use]
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    /// The tables' names, in the order they were given.
+    pub fn tables(&self) -> impl Iterator<Item = &str> {
+        self.tables.iter().map(|def| def.name.as_str())
+    }
+
+    pub(crate) fn def(&self, name: &str) -> Option<&Def> {
+        self.tables.iter().find(|def| def.name == name)
+    }
+}
+
+impl RecordSchemaBuilder {
+    /// A table the store holds, as it is at this version.
+    pub fn table<T>(mut self, table: &Table<T>) -> Self {
+        self.tables
+            .push(table.checked().cloned().map_err(|error| error.to_string()));
+        self
+    }
+
+    /// What brings a store of an older version to `version`: the steps of a version run in the
+    /// order given, after those of every older version, on a store whose version is below it. A
+    /// new store is made as the tables are declared and runs no step.
+    pub fn step(mut self, version: i64, step: Step) -> Self {
+        self.steps.push((version, step));
+        self
+    }
+
+    /// The schema.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for a table refused while it was declared or declared twice, a step outside
+    /// `1..=version` or naming a table, column or index the schema does not declare, a column
+    /// added that may not be empty and has no default, and a copy whose `into` keys on other
+    /// columns than its `from`.
+    pub fn build(self) -> Result<RecordSchema> {
+        let mut tables: Vec<Def> = Vec::with_capacity(self.tables.len());
+        for table in self.tables {
+            let def = table.map_err(Error::usage)?;
+            if tables
+                .iter()
+                .any(|other| other.name.eq_ignore_ascii_case(&def.name))
+            {
+                return Err(Error::usage(format!("table {} is given twice", def.name)));
+            }
+            tables.push(def);
+        }
+        let schema = RecordSchema {
+            version: self.version,
+            tables,
+            steps: Vec::new(),
+        };
+        let mut steps = self.steps;
+        for (version, step) in &steps {
+            if *version < 1 || *version > self.version {
+                return Err(Error::usage(format!(
+                    "a step of version {version} is outside 1..={}",
+                    self.version
+                )));
+            }
+            check_step(&schema, step)?;
+        }
+        steps.sort_by_key(|(version, _)| *version);
+        Ok(RecordSchema { steps, ..schema })
+    }
+}
+
+fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
+    let name = step.table();
+    let def = schema.def(name).ok_or_else(|| {
+        Error::usage(format!(
+            "a step names table {name}, which the schema does not declare"
+        ))
+    })?;
+    match &step.0 {
+        StepKind::AddTable(_) => Ok(()),
+        StepKind::AddColumn(_, column) => {
+            let Some(index) = def.position(column) else {
+                return Err(Error::usage(format!(
+                    "a step adds column {column}, which table {name} does not declare"
+                )));
+            };
+            let column = &def.columns[index];
+            if def.is_key(index) {
+                return Err(Error::usage(format!(
+                    "a step adds key column {} to table {name}: a key changes by a copy",
+                    column.name()
+                )));
+            }
+            if !column.is_nullable() && column.default().is_none() {
+                return Err(Error::usage(format!(
+                    "a step adds column {} to table {name}, which may not be empty and has no \
+                     default for the rows already there",
+                    column.name()
+                )));
+            }
+            Ok(())
+        }
+        StepKind::AddIndex(_, columns) => {
+            let positions: Option<Vec<usize>> =
+                columns.iter().map(|column| def.position(column)).collect();
+            if positions.is_some_and(|positions| def.indexes.contains(&positions)) {
+                Ok(())
+            } else {
+                Err(Error::usage(format!(
+                    "a step adds an index on {} that table {name} does not declare",
+                    columns.join(", ")
+                )))
+            }
+        }
+        StepKind::Copy { from, refused, .. } => {
+            if let Some(refused) = refused {
+                return Err(Error::usage(refused.clone()));
+            }
+            let keys = |def: &Def| -> Vec<(String, ColumnKind, bool)> {
+                def.key
+                    .iter()
+                    .map(|index| {
+                        let column = &def.columns[*index];
+                        (column.name().to_owned(), column.kind(), column.is_field())
+                    })
+                    .collect()
+            };
+            let outside = |def: &Def| -> Vec<(String, ColumnKind, bool)> {
+                keys(def).into_iter().filter(|key| !key.2).collect()
+            };
+            if outside(from) != outside(def) {
+                return Err(Error::usage(format!(
+                    "a copy from table {} into table {name} needs the same key columns outside \
+                     the record in both",
+                    from.name
+                )));
+            }
+            Ok(())
+        }
+    }
+}

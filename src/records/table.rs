@@ -1,0 +1,411 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A table of records: its name, its key, its indexes, and the columns its schema maps to.
+
+use core::fmt;
+use core::marker::PhantomData;
+
+use guatiao::schema::{FieldRef, KindRef as Kind, SchemaRef};
+
+use crate::error::{Error, Result};
+
+/// The longest name a column, table or index may have: PostgreSQL cuts longer ones short.
+const LONGEST_NAME: usize = 63;
+
+/// The column managed by this crate in every table: the revision of the row's last write.
+pub(crate) const REVISION: &str = "revision";
+
+/// What a column holds, whatever store keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColumnKind {
+    /// A whole number of 64 bits: a schema's `integer`.
+    Int,
+    /// A double-precision number: a schema's `number`.
+    Real,
+    /// UTF-8 text: a schema's `string`, or an enumeration of strings.
+    Text,
+    /// Bytes: a schema's `bytes`.
+    Bytes,
+    /// True or false: a schema's `boolean`.
+    Bool,
+    /// An instant, kept as Unix seconds to the microsecond: a `string` of `format: date-time`,
+    /// which is how a guatiao `Timestamp` describes itself.
+    Timestamp,
+    /// Any other shape (a struct, a list, a map, a union, any value), kept as one column of
+    /// bytes in guatiao's wire encoding.
+    Nested,
+}
+
+/// One column of a table: a field of the record's schema, or a key column the caller named.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column {
+    name: String,
+    kind: ColumnKind,
+    nullable: bool,
+    default: Option<guatiao::Value>,
+    in_model: bool,
+}
+
+impl Column {
+    /// The column's name: the field's key in the schema.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What the column holds.
+    #[must_use]
+    pub fn kind(&self) -> ColumnKind {
+        self.kind
+    }
+
+    /// Whether the column may be empty: a field that accepts null, or that may be left out and
+    /// has no default.
+    #[must_use]
+    pub fn is_nullable(&self) -> bool {
+        self.nullable
+    }
+
+    /// The field's default, which a row that leaves the field out takes, and which fills the
+    /// rows a store held before the column was added.
+    #[must_use]
+    pub fn default(&self) -> Option<&guatiao::Value> {
+        self.default.as_ref()
+    }
+
+    /// Whether the column is a field of the record, rather than a key column the caller named.
+    #[must_use]
+    pub fn is_field(&self) -> bool {
+        self.in_model
+    }
+}
+
+/// The columns a record's schema maps to, one per field in the schema's order.
+///
+/// A pure function of the schema, the same for every store: what SQL calls each kind is
+/// decided by the store, never here.
+pub(crate) fn columns_of(schema: SchemaRef<'_>) -> Vec<Column> {
+    schema.fields().map(column_of).collect()
+}
+
+fn column_of(field: FieldRef<'_>) -> Column {
+    let kind = match field.kind() {
+        Kind::Bool => ColumnKind::Bool,
+        Kind::Int { .. } => ColumnKind::Int,
+        Kind::Float { .. } => ColumnKind::Real,
+        Kind::Str {
+            format: Some("date-time"),
+            ..
+        } => ColumnKind::Timestamp,
+        Kind::Str { .. } => ColumnKind::Text,
+        Kind::Enum(_) if field.declared_type() == Some("string") => ColumnKind::Text,
+        Kind::Bytes => ColumnKind::Bytes,
+        _ => ColumnKind::Nested,
+    };
+    let default = field.default().cloned();
+    Column {
+        name: field.key().to_owned(),
+        kind,
+        nullable: field.is_nullable() || (!field.is_required() && default.is_none()),
+        default,
+        in_model: true,
+    }
+}
+
+/// What a table is, with no row type: what a store and a schema keep.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Def {
+    pub(crate) name: String,
+    /// The key columns the caller named first, then the record's fields in the schema's order.
+    pub(crate) columns: Vec<Column>,
+    /// The key, as positions in `columns`, in the order it was named.
+    pub(crate) key: Vec<usize>,
+    pub(crate) indexes: Vec<Vec<usize>>,
+}
+
+impl Def {
+    /// The position of the column `name`.
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|column| column.name == name)
+    }
+
+    /// The position of the record field `name`.
+    pub(crate) fn field(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|column| column.in_model && column.name == name)
+    }
+
+    /// Whether the column at `index` is part of the key.
+    pub(crate) fn is_key(&self, index: usize) -> bool {
+        self.key.contains(&index)
+    }
+}
+
+/// A table of records of type `T`: its name, its key and its indexes, with the columns `T`'s
+/// schema maps to.
+///
+/// Made with [`Table::new`] for a Rust type or [`Table::from_schema`] for a schema known at run
+/// time, then given its key (fields of the record with [`key`](Self::key), or columns of the
+/// caller's with [`key_column`](Self::key_column)) and indexes. A mistake (a name that cannot be
+/// a column, a key field the record lacks) is kept and reported as `Usage` by
+/// [`RecordSchemaBuilder::build`](crate::records::RecordSchemaBuilder::build).
+#[must_use]
+pub struct Table<T = guatiao::Value> {
+    pub(crate) def: Def,
+    pub(crate) error: Option<String>,
+    row: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Table<T> {
+    fn clone(&self) -> Self {
+        Self {
+            def: self.def.clone(),
+            error: self.error.clone(),
+            row: PhantomData,
+        }
+    }
+}
+
+impl<T> fmt::Debug for Table<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Table")
+            .field("name", &self.def.name)
+            .field("columns", &self.def.columns)
+            .field("key", &self.def.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Table {
+    /// The table `name` of records of type `T`, whose columns are `T`'s fields.
+    pub fn new<T: guatiao::Schema>(name: &str) -> Table<T> {
+        match T::schema() {
+            Ok(schema) => match SchemaRef::new(&schema) {
+                Some(schema) => Table::make(name, schema),
+                None => Table::refused(name, "the record type's schema is not a map".to_owned()),
+            },
+            Err(error) => Table::refused(
+                name,
+                format!("the record type's schema could not be built: {error}"),
+            ),
+        }
+    }
+
+    /// The table `name` of records described by `schema`, a schema known only at run time:
+    /// its rows cross as [`guatiao::Value`] maps.
+    pub fn from_schema(name: &str, schema: SchemaRef<'_>) -> Table {
+        Table::make(name, schema)
+    }
+}
+
+impl<T> Table<T> {
+    fn refused(name: &str, reason: String) -> Self {
+        Self {
+            def: Def {
+                name: name.to_owned(),
+                columns: Vec::new(),
+                key: Vec::new(),
+                indexes: Vec::new(),
+            },
+            error: Some(format!("table {name}: {reason}")),
+            row: PhantomData,
+        }
+    }
+
+    fn make(name: &str, schema: SchemaRef<'_>) -> Self {
+        let root = FieldRef::new("", schema.as_value()).map(|field| field.kind());
+        if !matches!(root, Some(Kind::Map(_))) {
+            return Self::refused(
+                name,
+                "a record's schema is an object with properties".to_owned(),
+            );
+        }
+        let mut table = Self {
+            def: Def {
+                name: name.to_owned(),
+                columns: columns_of(schema),
+                key: Vec::new(),
+                indexes: Vec::new(),
+            },
+            error: None,
+            row: PhantomData,
+        };
+        if let Err(reason) = check_name("a table", name) {
+            table.fail(reason);
+        } else if name.to_ascii_lowercase().starts_with("coqui_db_") {
+            table.fail("a table's name may not start with coqui_db_".to_owned());
+        }
+        let names: Vec<String> = table.def.columns.iter().map(|c| c.name.clone()).collect();
+        for (index, column) in names.iter().enumerate() {
+            if let Err(reason) = check_column(column) {
+                table.fail(reason);
+            }
+            // SQLite compares names with no regard to case, quoted or not.
+            if names[..index]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(column))
+            {
+                table.fail(format!("two fields are named {column} but for case"));
+            }
+        }
+        table
+    }
+
+    fn fail(&mut self, reason: String) {
+        if self.error.is_none() {
+            self.error = Some(format!("table {}: {reason}", self.def.name));
+        }
+    }
+
+    /// The fields of the record that make the key, in order, after any named before.
+    pub fn key(mut self, fields: &[&str]) -> Self {
+        for field in fields {
+            match self.def.field(field) {
+                Some(index) => self.add_key(index),
+                None => self.fail(format!("the record has no field {field} to key on")),
+            }
+        }
+        self
+    }
+
+    /// A key column outside the record, named and typed by the caller, after any key named
+    /// before: [`ColumnKind::Int`], [`Text`](ColumnKind::Text) or [`Bytes`](ColumnKind::Bytes).
+    /// Its value is given beside the record, as part of the key.
+    pub fn key_column(mut self, name: &str, kind: ColumnKind) -> Self {
+        if let Err(reason) = check_column(name) {
+            self.fail(reason);
+            return self;
+        }
+        if self
+            .def
+            .columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+        {
+            self.fail(format!("a key column {name} would repeat a column"));
+            return self;
+        }
+        let at = self.def.columns.iter().filter(|c| !c.in_model).count();
+        self.def.columns.insert(
+            at,
+            Column {
+                name: name.to_owned(),
+                kind,
+                nullable: false,
+                default: None,
+                in_model: false,
+            },
+        );
+        for key in &mut self.def.key {
+            if *key >= at {
+                *key += 1;
+            }
+        }
+        for index in &mut self.def.indexes {
+            for column in index {
+                if *column >= at {
+                    *column += 1;
+                }
+            }
+        }
+        self.add_key(at);
+        self
+    }
+
+    fn add_key(&mut self, index: usize) {
+        let column = &self.def.columns[index];
+        let name = column.name.clone();
+        if !matches!(
+            column.kind,
+            ColumnKind::Int | ColumnKind::Text | ColumnKind::Bytes
+        ) {
+            self.fail(format!(
+                "key column {name} is not an integer, text or bytes"
+            ));
+        } else if column.nullable {
+            self.fail(format!("key column {name} may be empty"));
+        } else if self.def.key.contains(&index) {
+            self.fail(format!("key column {name} is named twice"));
+        } else {
+            self.def.key.push(index);
+        }
+    }
+
+    /// An index on `columns`, in order. A nested column cannot be indexed.
+    pub fn index(mut self, columns: &[&str]) -> Self {
+        let mut positions = Vec::with_capacity(columns.len());
+        for name in columns {
+            match self.def.position(name) {
+                Some(index) if self.def.columns[index].kind == ColumnKind::Nested => {
+                    self.fail(format!("column {name} is nested and cannot be indexed"));
+                }
+                Some(index) => positions.push(index),
+                None => self.fail(format!("an index names column {name}, which it lacks")),
+            }
+        }
+        if positions.is_empty() {
+            self.fail("an index needs a column".to_owned());
+        } else if !self.def.indexes.contains(&positions) {
+            self.def.indexes.push(positions);
+        }
+        self
+    }
+
+    /// The table's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.def.name
+    }
+
+    /// Every column, key columns the caller named first, then the record's fields; the
+    /// `revision` column this crate keeps is not among them.
+    #[must_use]
+    pub fn columns(&self) -> &[Column] {
+        &self.def.columns
+    }
+
+    /// The key's columns, in order.
+    pub fn key_columns(&self) -> impl Iterator<Item = &Column> {
+        self.def.key.iter().map(|index| &self.def.columns[*index])
+    }
+
+    /// The table as declared, or `Usage` for what was refused while declaring it.
+    pub(crate) fn checked(&self) -> Result<&Def> {
+        if let Some(reason) = &self.error {
+            return Err(Error::usage(reason.clone()));
+        }
+        if self.def.key.is_empty() {
+            return Err(Error::usage(format!(
+                "table {} has no key: name its fields with key or add a key_column",
+                self.def.name
+            )));
+        }
+        Ok(&self.def)
+    }
+}
+
+/// Refuses a name no store can keep as it is: empty, longer than 63 bytes, or holding a
+/// control character.
+fn check_name(what: &str, name: &str) -> core::result::Result<(), String> {
+    if name.is_empty() || name.len() > LONGEST_NAME || name.chars().any(char::is_control) {
+        return Err(format!(
+            "{what}'s name is 1 to {LONGEST_NAME} bytes with no control character"
+        ));
+    }
+    Ok(())
+}
+
+fn check_column(name: &str) -> core::result::Result<(), String> {
+    check_name("a column", name)?;
+    if name.eq_ignore_ascii_case(REVISION) {
+        return Err(format!(
+            "a column may not be called {REVISION}, which this crate keeps"
+        ));
+    }
+    Ok(())
+}

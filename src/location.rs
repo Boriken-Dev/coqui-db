@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Where a database is: a SQLite file or a PostgreSQL connection URL.
+//! Where a database is: a SQLite file, a PostgreSQL connection URL or a directory of records.
 
 use core::fmt;
 use core::str::FromStr;
@@ -49,7 +49,7 @@ pub(crate) struct Parameter<'a> {
 }
 
 impl Location {
-    /// Reads `sqlite:PATH`, `sqlite://PATH`, `postgres://…` and `postgresql://…`.
+    /// Reads `sqlite:PATH`, `sqlite://PATH`, `postgres://…`, `postgresql://…` and `files:PATH`.
     ///
     /// A PostgreSQL URL's parameters pass to the server (`options=-c search_path=…` for a
     /// schema), besides `sslmode` (`verify-full`, the default, `require` or `disable`) and
@@ -57,9 +57,21 @@ impl Location {
     ///
     /// # Errors
     ///
-    /// `InvalidLocation` for any other scheme, an empty SQLite path, an `sslmode` other than
-    /// the three, or a malformed `%` escape in a parameter.
+    /// `InvalidLocation` for any other scheme, an empty SQLite or files path, an `sslmode` other
+    /// than the three, or a malformed `%` escape in a parameter.
     pub fn parse(text: &str) -> Result<Self> {
+        if let Some(path) = text.strip_prefix("files:") {
+            if path.is_empty() {
+                return Err(Error::invalid_location(
+                    "a files: location needs a directory path",
+                ));
+            }
+            return Ok(Self {
+                text: text.to_owned(),
+                dialect: Dialect::Files,
+                tls: TlsMode::Disable,
+            });
+        }
         if let Some(path) = sqlite_path(text) {
             if path.is_empty() {
                 return Err(Error::invalid_location(
@@ -80,7 +92,7 @@ impl Location {
             });
         }
         Err(Error::invalid_location(
-            "a location starts with sqlite: or postgres://",
+            "a location starts with sqlite:, postgres:// or files:",
         ))
     }
 
@@ -90,17 +102,23 @@ impl Location {
         self.dialect
     }
 
-    /// The TLS the location asks for. A SQLite location has none and answers
+    /// The TLS the location asks for. A SQLite or files location has none and answers
     /// [`TlsMode::Disable`].
     #[must_use]
     pub fn tls_mode(&self) -> TlsMode {
         self.tls
     }
 
-    /// The SQLite file's path, `None` for a PostgreSQL location.
+    /// The SQLite file's path, `None` for any other location.
     #[must_use]
     pub fn sqlite_path(&self) -> Option<&str> {
         sqlite_path(&self.text)
+    }
+
+    /// The directory of a `files:` location, `None` for any other location.
+    #[must_use]
+    pub fn files_path(&self) -> Option<&str> {
+        self.text.strip_prefix("files:")
     }
 
     /// The location with any password hidden, for a message or a log.

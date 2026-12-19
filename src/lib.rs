@@ -25,6 +25,9 @@ mod listen;
 pub mod location;
 #[cfg(feature = "postgres")]
 mod postgres;
+#[cfg(feature = "records")]
+#[cfg_attr(docsrs, doc(cfg(feature = "records")))]
+pub mod records;
 mod schema;
 mod settings;
 #[cfg(feature = "sqlite")]

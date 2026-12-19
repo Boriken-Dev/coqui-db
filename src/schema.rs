@@ -67,11 +67,11 @@ impl Text {
     }
 
     fn for_dialect(&self, dialect: Dialect) -> Option<&str> {
-        let own = match dialect {
-            Dialect::Sqlite => self.sqlite.as_deref(),
-            Dialect::Postgres => self.postgres.as_deref(),
-        };
-        own.or(self.shared.as_deref())
+        match dialect {
+            Dialect::Sqlite => self.sqlite.as_deref().or(self.shared.as_deref()),
+            Dialect::Postgres => self.postgres.as_deref().or(self.shared.as_deref()),
+            Dialect::Files => None,
+        }
     }
 
     /// The text of each dialect, or a refusal naming `what` when one has none.
@@ -90,11 +90,13 @@ impl Text {
     }
 }
 
-/// The index of a dialect in the pair each part of a schema keeps.
-fn slot(dialect: Dialect) -> usize {
+/// The index of a dialect in the pair each part of a schema keeps; `None` for one that runs no
+/// SQL.
+fn slot(dialect: Dialect) -> Option<usize> {
     match dialect {
-        Dialect::Sqlite => 0,
-        Dialect::Postgres => 1,
+        Dialect::Sqlite => Some(0),
+        Dialect::Postgres => Some(1),
+        Dialect::Files => None,
     }
 }
 
@@ -185,13 +187,15 @@ impl Schema {
     }
 
     /// The statements that make this schema's tables, indexes and views for `dialect`, in
-    /// order, with comments removed.
+    /// order, with comments removed; none for [`Dialect::Files`], which runs no SQL.
     #[must_use]
     pub fn statements(&self, dialect: Dialect) -> Vec<&str> {
-        self.objects[slot(dialect)]
-            .iter()
-            .map(|statement| statement.text.as_str())
-            .collect()
+        slot(dialect).map_or_else(Vec::new, |slot| {
+            self.objects[slot]
+                .iter()
+                .map(|statement| statement.text.as_str())
+                .collect()
+        })
     }
 
     /// Refuses a stored `found` version newer than this schema's, which a build that knows only

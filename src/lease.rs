@@ -170,7 +170,7 @@ mod leases {
             )?;
             let lock = match tx.dialect() {
                 Dialect::Postgres => " FOR UPDATE",
-                Dialect::Sqlite => "",
+                Dialect::Sqlite | Dialect::Files => "",
             };
             let current = self.read(tx, name, lock)?;
             let now = tx.now()?;

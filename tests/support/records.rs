@@ -1,0 +1,1027 @@
+//! The record suite, written once over a [`Maker`] of stores and run on every store kind.
+
+use std::collections::BTreeMap;
+
+use coqui_db::records::{
+    ColumnKind, Filter, Order, RecordSchema, RecordTx, Step, Store, Stored, Table,
+};
+use coqui_db::{Error, ErrorKind, Settings, Value};
+use guatiao::schema::SchemaRef;
+use guatiao::{FromValue, List, Map, MapError, Schema, Timestamp, ToValue};
+
+/// What opens a store, again and again, at one place: each instance of the suite has one.
+pub trait Maker {
+    /// The store at this maker's place, brought up to `schema`.
+    fn store(&self, schema: &RecordSchema) -> coqui_db::Result<Store>;
+    /// The database at this maker's place, for SQL beside the store.
+    fn database(&self) -> coqui_db::Result<coqui_db::Database>;
+}
+
+impl Maker for super::Fixture {
+    fn store(&self, schema: &RecordSchema) -> coqui_db::Result<Store> {
+        Store::open(self.location.clone(), schema, Settings::default())
+    }
+    fn database(&self) -> coqui_db::Result<coqui_db::Database> {
+        coqui_db::Database::builder(self.location.clone()).open()
+    }
+}
+
+fn schema_of<T>(version: i64, tables: &[&Table<T>]) -> RecordSchema {
+    tables
+        .iter()
+        .fold(RecordSchema::builder(version), |schema, table| {
+            schema.table(*table)
+        })
+        .build()
+        .expect("the record schema builds")
+}
+
+fn text(value: &str) -> Value {
+    Value::from(value)
+}
+
+fn at(seconds: i64, nanoseconds: u32) -> Timestamp {
+    Timestamp::from_unix(seconds, nanoseconds).expect("an instant")
+}
+
+/// A record with a field of every column kind, and each again as optional.
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Every {
+    pub key: String,
+    pub int: i64,
+    pub real: f64,
+    pub text: String,
+    pub bytes: guatiao::Bytes,
+    pub flag: bool,
+    pub at: Timestamp,
+    pub maybe_int: Option<i64>,
+    pub maybe_real: Option<f64>,
+    pub maybe_text: Option<String>,
+    pub maybe_bytes: Option<guatiao::Bytes>,
+    pub maybe_flag: Option<bool>,
+    pub maybe_at: Option<Timestamp>,
+}
+
+fn every_table() -> Table<Every> {
+    Table::new::<Every>("every").key(&["key"])
+}
+
+pub fn every_column_type_round_trips(maker: &dyn Maker) {
+    let table = every_table();
+    let kinds: Vec<(ColumnKind, bool)> = table
+        .columns()
+        .iter()
+        .map(|column| (column.kind(), column.is_nullable()))
+        .collect();
+    use ColumnKind::*;
+    assert_eq!(
+        kinds,
+        vec![
+            (Text, false),
+            (Int, false),
+            (Real, false),
+            (Text, false),
+            (Bytes, false),
+            (Bool, false),
+            (Timestamp, false),
+            (Int, true),
+            (Real, true),
+            (Text, true),
+            (Bytes, true),
+            (Bool, true),
+            (Timestamp, true),
+        ]
+    );
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    let full = Every {
+        key: "full".to_owned(),
+        int: i64::MIN,
+        real: -1.5e300,
+        text: "it's \"quoted\" and ünïcode".to_owned(),
+        bytes: guatiao::Bytes(vec![0, 1, 254, 255]),
+        flag: true,
+        at: at(1_766_000_000, 250_000_000),
+        maybe_int: Some(i64::MAX),
+        maybe_real: Some(0.125),
+        maybe_text: Some(String::new()),
+        maybe_bytes: Some(guatiao::Bytes(Vec::new())),
+        maybe_flag: Some(false),
+        maybe_at: Some(at(-86_400, 1_000)),
+    };
+    let empty = Every {
+        key: "empty".to_owned(),
+        int: 0,
+        real: 0.5,
+        text: String::new(),
+        bytes: guatiao::Bytes(vec![7]),
+        flag: false,
+        at: at(0, 0),
+        maybe_int: None,
+        maybe_real: None,
+        maybe_text: None,
+        maybe_bytes: None,
+        maybe_flag: None,
+        maybe_at: None,
+    };
+    let first = store
+        .write(|tx| {
+            let revision = tx.insert(&table, &full)?;
+            assert_eq!(
+                tx.insert(&table, &empty)?,
+                revision,
+                "one revision a transaction"
+            );
+            Ok::<_, Error>(revision)
+        })
+        .unwrap();
+    let read = |key: &str| {
+        store
+            .read(|tx| tx.get(&table, &[text(key)]))
+            .unwrap()
+            .expect("the row is there")
+    };
+    let got = read("full");
+    assert_eq!(got.row, full);
+    assert_eq!(got.key, vec![text("full")]);
+    assert_eq!(got.revision, first);
+    assert_eq!(read("empty").row, empty);
+    // A timestamp is a number of Unix seconds in its column, so the database can compare it.
+    let raw = store
+        .database()
+        .unwrap()
+        .read_one(
+            "SELECT \"at\", \"maybe_at\", \"flag\" FROM every WHERE \"key\" = 'full'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(raw[0].get(0), Some(&Value::Real(1_766_000_000.25)));
+    assert_eq!(raw[0].get(1), Some(&Value::Real(-86_399.999_999)));
+    assert_eq!(raw[0].get(2), Some(&Value::Int(1)));
+    for (column, kinds) in [
+        ("at", ["real", "double precision"]),
+        ("int", ["integer", "bigint"]),
+        ("bytes", ["blob", "bytea"]),
+    ] {
+        let kind = stored_type(&store, "every", column);
+        assert!(kinds.contains(&kind.as_str()), "{column} is {kind}");
+    }
+
+    let changed = Every {
+        int: 42,
+        maybe_text: None,
+        maybe_at: Some(at(1_766_000_001, 999_999_000)),
+        ..full.clone()
+    };
+    let second = store.write(|tx| tx.put(&table, &changed)).unwrap();
+    assert!(second > first);
+    let got = read("full");
+    assert_eq!(got.row, changed);
+    assert_eq!(got.revision, second);
+
+    let conflict = store.write(|tx| tx.insert(&table, &changed)).unwrap_err();
+    assert_eq!(conflict.kind(), ErrorKind::Conflict);
+
+    assert!(
+        store
+            .write(|tx| tx.delete(&table, &[text("full")]))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .write(|tx| tx.delete(&table, &[text("full")]))
+            .unwrap()
+    );
+    assert_eq!(
+        store.read(|tx| tx.get(&table, &[text("full")])).unwrap(),
+        None
+    );
+    let refused = store.read(|tx| tx.put(&table, &changed)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Inner {
+    pub name: String,
+    pub weights: Vec<f64>,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+#[map(tag = "kind")]
+pub enum Shape {
+    Dot,
+    Line { length: i64 },
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub enum Level {
+    Low,
+    High,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Nest {
+    pub key: i64,
+    pub level: Level,
+    pub inner: Inner,
+    pub tags: Vec<String>,
+    pub scores: BTreeMap<String, i64>,
+    pub shape: Shape,
+    pub maybe: Option<Vec<i64>>,
+}
+
+/// The type the database gives column `column` of table `table`, in lower case.
+fn stored_type(store: &Store, table: &str, column: &str) -> String {
+    let database = store.database().expect("a store over a database");
+    let sql = match database.dialect() {
+        coqui_db::Dialect::Postgres => {
+            "SELECT data_type::text FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name::text = $1 AND column_name::text = $2"
+        }
+        _ => "SELECT type FROM pragma_table_info($1) WHERE name = $2",
+    };
+    database
+        .read_one(sql, &[text(table), text(column)])
+        .unwrap()[0]
+        .text(0)
+        .unwrap()
+        .to_ascii_lowercase()
+}
+
+pub fn a_nested_field_is_one_bytes_column(maker: &dyn Maker) {
+    let table = Table::new::<Nest>("nest").key(&["key"]);
+    let kinds: Vec<ColumnKind> = table.columns().iter().map(|c| c.kind()).collect();
+    use ColumnKind::*;
+    assert_eq!(
+        kinds,
+        vec![Int, Text, Nested, Nested, Nested, Nested, Nested]
+    );
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    let nest = Nest {
+        key: 1,
+        level: Level::High,
+        inner: Inner {
+            name: "inner".to_owned(),
+            weights: vec![0.5, -2.25],
+        },
+        tags: vec!["a".to_owned(), "b'c".to_owned()],
+        scores: BTreeMap::from([("x".to_owned(), 1), ("y".to_owned(), -2)]),
+        shape: Shape::Line { length: 9 },
+        maybe: None,
+    };
+    let other = Nest {
+        key: 2,
+        level: Level::Low,
+        shape: Shape::Dot,
+        maybe: Some(vec![]),
+        ..nest.clone()
+    };
+    store
+        .write(|tx| {
+            tx.insert(&table, &nest)?;
+            tx.insert(&table, &other)
+        })
+        .unwrap();
+    for record in [&nest, &other] {
+        let got = store
+            .read(|tx| tx.get(&table, &[Value::Int(record.key)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got.row, record);
+    }
+    for column in ["inner", "tags", "scores", "shape", "maybe"] {
+        let kind = stored_type(&store, "nest", column);
+        assert!(kind == "blob" || kind == "bytea", "{column} is {kind}");
+    }
+    assert_eq!(stored_type(&store, "nest", "level"), "text");
+    let database = store.database().unwrap();
+    let raw = database
+        .read_one(
+            "SELECT \"inner\", \"maybe\" FROM nest WHERE \"key\" = 1",
+            &[],
+        )
+        .unwrap();
+    let bytes = raw[0].bytes(0).unwrap();
+    assert_eq!(
+        guatiao::value::wire::decode(&bytes).unwrap(),
+        nest.inner.to_value().unwrap(),
+        "the column holds the field's wire encoding"
+    );
+    assert_eq!(raw[0].get(1), Some(&Value::Null), "None is an empty column");
+}
+
+pub fn update_if_with_a_stale_revision_is_a_conflict(maker: &dyn Maker) {
+    let table = every_table();
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    let row = Every {
+        key: "k".to_owned(),
+        int: 1,
+        real: 1.0,
+        text: "one".to_owned(),
+        bytes: guatiao::Bytes(vec![1]),
+        flag: false,
+        at: at(10, 0),
+        maybe_int: None,
+        maybe_real: None,
+        maybe_text: None,
+        maybe_bytes: None,
+        maybe_flag: None,
+        maybe_at: None,
+    };
+    let first = store.write(|tx| tx.insert(&table, &row)).unwrap();
+    let two = Every {
+        int: 2,
+        ..row.clone()
+    };
+    let second = store
+        .write(|tx| tx.update_if(&table, &[text("k")], first, &two))
+        .unwrap();
+    assert!(second > first);
+    let three = Every {
+        int: 3,
+        ..row.clone()
+    };
+    store
+        .write(|tx| {
+            let stale = tx
+                .update_if(&table, &[text("k")], first, &three)
+                .unwrap_err();
+            assert_eq!(stale.kind(), ErrorKind::Conflict, "{stale}");
+            // The transaction goes on after the refusal.
+            let elsewhere = Every {
+                key: "none".to_owned(),
+                ..three.clone()
+            };
+            let gone = tx
+                .update_if(&table, &[text("none")], second, &elsewhere)
+                .unwrap_err();
+            assert_eq!(gone.kind(), ErrorKind::Conflict, "{gone}");
+            assert_eq!(tx.get(&table, &[text("k")])?.unwrap().row, two);
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let mismatched = store
+        .write(|tx| tx.update_if(&table, &[text("other")], second, &three))
+        .unwrap_err();
+    assert_eq!(mismatched.kind(), ErrorKind::Usage, "{mismatched}");
+    let got = store
+        .read(|tx| tx.get(&table, &[text("k")]))
+        .unwrap()
+        .unwrap();
+    assert_eq!((got.row, got.revision), (two, second));
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Item {
+    pub key: String,
+    pub n: i64,
+    pub x: Option<f64>,
+    pub name: String,
+    pub flag: bool,
+    pub at: Timestamp,
+    pub blob: guatiao::Bytes,
+    pub extra: Vec<i64>,
+}
+
+fn items() -> Table<Item> {
+    Table::new::<Item>("items")
+        .key(&["key"])
+        .index(&["n"])
+        .index(&["flag", "name"])
+}
+
+fn item(key: &str, n: i64, x: Option<f64>, name: &str, flag: bool, blob: &[u8]) -> Item {
+    Item {
+        key: key.to_owned(),
+        n,
+        x,
+        name: name.to_owned(),
+        flag,
+        at: at(1_000 + 10 * n, 0),
+        blob: guatiao::Bytes(blob.to_vec()),
+        extra: vec![n],
+    }
+}
+
+fn keys(rows: &[Stored<Item>]) -> Vec<String> {
+    rows.iter().map(|row| row.row.key.clone()).collect()
+}
+
+pub fn every_filter_operator_answers_the_same_rows(maker: &dyn Maker) {
+    let table = items();
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    store
+        .write(|tx| {
+            for row in [
+                item("a", 1, Some(0.5), "apple", true, &[1]),
+                item("b", 2, None, "Apricot", false, &[2]),
+                item("c", 3, Some(-1.0), "banana", true, &[1, 2]),
+                item("d", 4, Some(2.5), "ap", false, &[]),
+                item("e", 5, Some(0.5), "cherry 'q'", true, &[255]),
+            ] {
+                tx.insert(&table, &row)?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let cases: Vec<(&str, Filter, &[&str])> = vec![
+        ("eq", Filter::eq("n", 3), &["c"]),
+        ("ne", Filter::ne("n", 3), &["a", "b", "d", "e"]),
+        ("lt", Filter::lt("n", 3), &["a", "b"]),
+        ("le", Filter::le("n", 3), &["a", "b", "c"]),
+        ("gt", Filter::gt("n", 3), &["d", "e"]),
+        ("ge", Filter::ge("n", 3), &["c", "d", "e"]),
+        ("eq real", Filter::eq("x", 0.5), &["a", "e"]),
+        ("ne real skips empty", Filter::ne("x", 0.5), &["c", "d"]),
+        ("lt real by an integer", Filter::lt("x", 0), &["c"]),
+        ("in_list", Filter::in_list("n", [1, 4, 9]), &["a", "d"]),
+        (
+            "in_list empty",
+            Filter::in_list("n", Vec::<i64>::new()),
+            &[],
+        ),
+        (
+            "in_list text",
+            Filter::in_list("name", ["ap", "banana"]),
+            &["c", "d"],
+        ),
+        ("is_null", Filter::is_null("x"), &["b"]),
+        (
+            "prefix keeps case",
+            Filter::prefix("name", "ap"),
+            &["a", "d"],
+        ),
+        (
+            "prefix empty",
+            Filter::prefix("name", ""),
+            &["a", "b", "c", "d", "e"],
+        ),
+        (
+            "prefix with a quote",
+            Filter::prefix("name", "cherry '"),
+            &["e"],
+        ),
+        ("eq bool", Filter::eq("flag", true), &["a", "c", "e"]),
+        (
+            "ge bool",
+            Filter::ge("flag", false),
+            &["a", "b", "c", "d", "e"],
+        ),
+        ("gt timestamp", Filter::gt("at", 1_025.0), &["c", "d", "e"]),
+        (
+            "le timestamp by an integer",
+            Filter::le("at", 1_020),
+            &["a", "b"],
+        ),
+        (
+            "lt text by bytes",
+            Filter::lt("name", "b"),
+            &["a", "b", "d"],
+        ),
+        ("eq bytes", Filter::eq("blob", &[1u8][..]), &["a"]),
+        ("lt bytes", Filter::lt("blob", &[2u8][..]), &["a", "c", "d"]),
+        (
+            "and",
+            Filter::ge("n", 2).and(Filter::eq("flag", true)),
+            &["c", "e"],
+        ),
+        (
+            "or",
+            Filter::eq("n", 1).or(Filter::is_null("x")),
+            &["a", "b"],
+        ),
+        (
+            "and of or",
+            Filter::eq("n", 1)
+                .or(Filter::is_null("x"))
+                .and(Filter::ne("name", "apple")),
+            &["b"],
+        ),
+        (
+            "revision",
+            Filter::ge("revision", 1),
+            &["a", "b", "c", "d", "e"],
+        ),
+        ("all", Filter::all(), &["a", "b", "c", "d", "e"]),
+    ];
+    store
+        .read(|tx| {
+            for (name, filter, expected) in &cases {
+                let found = tx.find(&table, filter, &Order::by_key(), usize::MAX)?;
+                assert_eq!(keys(&found), *expected, "{name}");
+                assert_eq!(tx.count(&table, filter)?, expected.len() as u64, "{name}");
+            }
+            let order = |tx: &mut RecordTx<'_>, order: Order, limit: usize| {
+                tx.find(&table, &Filter::all(), &order, limit)
+                    .map(|rows| keys(&rows))
+            };
+            assert_eq!(order(tx, Order::desc("x"), 9)?, ["d", "a", "e", "c", "b"]);
+            assert_eq!(order(tx, Order::asc("x"), 9)?, ["b", "c", "a", "e", "d"]);
+            assert_eq!(order(tx, Order::asc("x"), 2)?, ["b", "c"]);
+            assert_eq!(
+                order(tx, Order::asc("flag").then_desc("n"), 9)?,
+                ["d", "b", "e", "c", "a"]
+            );
+            assert_eq!(order(tx, Order::asc("name"), 9)?, ["b", "d", "a", "c", "e"]);
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+}
+
+pub fn a_filter_naming_an_unknown_column_is_usage_before_anything_is_sent(maker: &dyn Maker) {
+    let table = items();
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    let database = store.database().expect("a store over a database");
+    let refused: Vec<(&str, Filter, Order)> = vec![
+        ("unknown column", Filter::eq("nope", 1), Order::by_key()),
+        (
+            "unknown inside an and",
+            Filter::eq("n", 1).and(Filter::is_null("nope")),
+            Order::by_key(),
+        ),
+        ("another kind", Filter::eq("n", "one"), Order::by_key()),
+        (
+            "null as a value",
+            Filter::eq("n", Value::Null),
+            Order::by_key(),
+        ),
+        (
+            "a nested column compared",
+            Filter::eq("extra", 1),
+            Order::by_key(),
+        ),
+        (
+            "a prefix of an integer",
+            Filter::prefix("n", "1"),
+            Order::by_key(),
+        ),
+        ("a bool as 2", Filter::eq("flag", 2), Order::by_key()),
+        ("unknown order", Filter::all(), Order::asc("nope")),
+        ("nested order", Filter::all(), Order::desc("extra")),
+    ];
+    for (name, filter, order) in refused {
+        let before = database.stats().statements;
+        let found = store
+            .read(|tx| tx.find(&table, &filter, &order, 10))
+            .unwrap_err();
+        assert_eq!(found.kind(), ErrorKind::Usage, "{name}: {found}");
+        assert_eq!(database.stats().statements, before, "{name}: nothing sent");
+    }
+    let before = database.stats().statements;
+    let counted = store
+        .read(|tx| tx.count(&table, &Filter::lt("nope", 1)))
+        .unwrap_err();
+    assert_eq!(counted.kind(), ErrorKind::Usage);
+    let stranger = Table::new::<Item>("strangers").key(&["key"]);
+    let strange = store
+        .read(|tx| tx.find(&stranger, &Filter::all(), &Order::by_key(), 1))
+        .unwrap_err();
+    assert_eq!(strange.kind(), ErrorKind::Usage);
+    let wrong_key = store
+        .read(|tx| tx.get(&table, &[Value::Int(1)]))
+        .unwrap_err();
+    assert_eq!(wrong_key.kind(), ErrorKind::Usage);
+    assert_eq!(database.stats().statements, before);
+}
+
+/// A record a plug-in describes: the store sees only its schema.
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Note {
+    pub id: i64,
+    pub title: String,
+    pub score: f64,
+    pub tags: Vec<String>,
+    pub due: Option<Timestamp>,
+}
+
+fn note_schema() -> guatiao::Value {
+    Note::schema().expect("a schema")
+}
+
+fn map(entries: Vec<(&str, guatiao::Value)>) -> guatiao::Value {
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.set(key, value);
+    }
+    map.into()
+}
+
+fn list(items: &[&str]) -> guatiao::Value {
+    items.iter().copied().collect::<List>().into()
+}
+
+pub fn a_table_from_a_run_time_schema_round_trips_values(maker: &dyn Maker) {
+    let schema = note_schema();
+    let table = Table::from_schema("notes", SchemaRef::new(&schema).unwrap()).key(&["id"]);
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    let full = map(vec![
+        ("id", 7.into()),
+        ("title", "seven".into()),
+        ("score", guatiao::Value::try_from(1.5).unwrap()),
+        ("tags", list(&["x", "y"])),
+        ("due", "2026-12-19T12:30:00.25Z".into()),
+    ]);
+    let short = map(vec![
+        ("id", 8.into()),
+        ("title", "eight".into()),
+        ("score", guatiao::Value::try_from(-0.25).unwrap()),
+        ("tags", list(&[])),
+    ]);
+    store
+        .write(|tx| {
+            tx.insert(&table, &full)?;
+            tx.insert(&table, &short)
+        })
+        .unwrap();
+    let got = store
+        .read(|tx| tx.get(&table, &[Value::Int(7)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.row, full);
+    assert_eq!(
+        Note::from_value(&got.row).unwrap().due,
+        Some("2026-12-19T12:30:00.25Z".parse().unwrap())
+    );
+    let found = store
+        .read(|tx| tx.find(&table, &Filter::prefix("title", "e"), &Order::by_key(), 9))
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].row, short);
+    assert_eq!(found[0].key, vec![Value::Int(8)]);
+
+    let unknown = map(vec![
+        ("id", 9.into()),
+        ("title", "nine".into()),
+        ("score", 1.into()),
+        ("tags", list(&[])),
+        ("colour", "red".into()),
+    ]);
+    let refused = store.write(|tx| tx.insert(&table, &unknown)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    assert!(refused.to_string().contains("colour"), "{refused}");
+    let lacking = map(vec![("id", 9.into()), ("tags", list(&[]))]);
+    let refused = store.write(|tx| tx.insert(&table, &lacking)).unwrap_err();
+    assert!(refused.to_string().contains("title"), "{refused}");
+    let wrong = map(vec![
+        ("id", 9.into()),
+        ("title", 3.into()),
+        ("score", 1.into()),
+        ("tags", list(&[])),
+    ]);
+    let refused = store.write(|tx| tx.insert(&table, &wrong)).unwrap_err();
+    assert!(refused.to_string().contains("title"), "{refused}");
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub title: String,
+    pub size: i64,
+}
+
+fn layer(title: &str, size: i64) -> guatiao::Value {
+    map(vec![("title", title.into()), ("size", size.into())])
+}
+
+pub fn key_columns_the_caller_names_outside_the_record(maker: &dyn Maker) {
+    let schema = Layer::schema().unwrap();
+    let table = Table::from_schema("layers", SchemaRef::new(&schema).unwrap())
+        .key_column("item", ColumnKind::Text)
+        .key_column("layer", ColumnKind::Text);
+    let names: Vec<&str> = table.key_columns().map(|c| c.name()).collect();
+    assert_eq!(names, ["item", "layer"]);
+    let typed = Table::new::<Layer>("numbered")
+        .key_column("number", ColumnKind::Int)
+        .index(&["size"]);
+    let schema = RecordSchema::builder(1)
+        .table(&table)
+        .table(&typed)
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).expect("the store opens");
+    store
+        .write(|tx| {
+            tx.put_at(&table, &[text("i1"), text("front")], &layer("cover", 3))?;
+            tx.put_at(&table, &[text("i1"), text("back")], &layer("back", 2))?;
+            tx.put_at(&table, &[text("i2"), text("front")], &layer("other", 1))?;
+            tx.insert_at(
+                &typed,
+                &[Value::Int(5)],
+                &Layer {
+                    title: "five".to_owned(),
+                    size: 5,
+                },
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let got = store
+        .read(|tx| tx.get(&table, &[text("i1"), text("back")]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.row, layer("back", 2));
+    assert_eq!(got.key, vec![text("i1"), text("back")]);
+    let found = store
+        .read(|tx| tx.find(&table, &Filter::eq("item", "i1"), &Order::by_key(), 9))
+        .unwrap();
+    let found: Vec<Vec<Value>> = found.into_iter().map(|row| row.key).collect();
+    assert_eq!(
+        found,
+        vec![
+            vec![text("i1"), text("back")],
+            vec![text("i1"), text("front")]
+        ]
+    );
+    store
+        .write(|tx| tx.put_at(&table, &[text("i1"), text("back")], &layer("back", 4)))
+        .unwrap();
+    let typed_row = store
+        .read(|tx| tx.get(&typed, &[Value::Int(5)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(typed_row.row.title, "five");
+    assert_eq!(
+        store
+            .read(|tx| tx.count(&table, &Filter::eq("size", 4)))
+            .unwrap(),
+        1
+    );
+    let unkeyed = store
+        .write(|tx| tx.insert(&table, &layer("x", 1)))
+        .unwrap_err();
+    assert_eq!(unkeyed.kind(), ErrorKind::Usage, "{unkeyed}");
+    let short = store
+        .write(|tx| tx.put_at(&table, &[text("i1")], &layer("x", 1)))
+        .unwrap_err();
+    assert_eq!(short.kind(), ErrorKind::Usage, "{short}");
+    let wrong_kind = store
+        .write(|tx| {
+            tx.put_at(
+                &typed,
+                &[text("5")],
+                &Layer {
+                    title: "x".to_owned(),
+                    size: 1,
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(wrong_kind.kind(), ErrorKind::Usage, "{wrong_kind}");
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct JobV1 {
+    pub key: String,
+    pub n: i64,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct JobV2 {
+    pub key: String,
+    pub n: i64,
+    #[map(default = 7)]
+    pub m: i64,
+    pub note: Option<String>,
+}
+
+pub fn add_column_fills_the_rows_already_there_with_the_default(maker: &dyn Maker) {
+    let v1 = Table::new::<JobV1>("jobs").key(&["key"]);
+    let store = maker.store(&schema_of(1, &[&v1])).expect("version 1 opens");
+    store
+        .write(|tx| {
+            tx.insert(
+                &v1,
+                &JobV1 {
+                    key: "a".to_owned(),
+                    n: 1,
+                },
+            )?;
+            tx.insert(
+                &v1,
+                &JobV1 {
+                    key: "b".to_owned(),
+                    n: 2,
+                },
+            )
+        })
+        .unwrap();
+    drop(store);
+
+    let v2 = Table::new::<JobV2>("jobs").key(&["key"]).index(&["m"]);
+    let no_steps = maker.store(&schema_of(2, &[&v2])).unwrap_err();
+    assert_eq!(no_steps.kind(), ErrorKind::SchemaLacking, "{no_steps}");
+    assert!(no_steps.to_string().contains("column m"), "{no_steps}");
+
+    let schema = RecordSchema::builder(2)
+        .table(&v2)
+        .step(2, Step::add_column("jobs", "m"))
+        .step(2, Step::add_column("jobs", "note"))
+        .step(2, Step::add_index("jobs", &["m"]))
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).expect("version 2 opens");
+    assert_eq!(
+        store.read(|tx| tx.count(&v2, &Filter::eq("m", 7))).unwrap(),
+        2
+    );
+    let a = store
+        .read(|tx| tx.get(&v2, &[text("a")]))
+        .unwrap()
+        .unwrap()
+        .row;
+    assert_eq!(
+        a,
+        JobV2 {
+            key: "a".to_owned(),
+            n: 1,
+            m: 7,
+            note: None
+        }
+    );
+    store
+        .write(|tx| {
+            tx.insert(
+                &v2,
+                &JobV2 {
+                    key: "c".to_owned(),
+                    n: 3,
+                    m: 3,
+                    note: Some("new".to_owned()),
+                },
+            )
+        })
+        .unwrap();
+    drop(store);
+    let again = maker.store(&schema).expect("version 2 opens again");
+    assert_eq!(again.read(|tx| tx.count(&v2, &Filter::all())).unwrap(), 3);
+    drop(again);
+    let older = maker.store(&schema_of(1, &[&v1])).unwrap_err();
+    assert_eq!(older.kind(), ErrorKind::SchemaNewer, "{older}");
+
+    let refused = RecordSchema::builder(3)
+        .table(&Table::new::<JobV1>("jobs").key(&["key"]))
+        .step(3, Step::add_column("jobs", "n"))
+        .build()
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct TaskV1 {
+    pub key: String,
+    pub n: String,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct TaskV2 {
+    pub key: String,
+    pub n: i64,
+}
+
+fn tasks_v1() -> Table<TaskV1> {
+    Table::new::<TaskV1>("tasks").key(&["key"])
+}
+
+fn parse_task(old: guatiao::Value) -> Result<guatiao::Value, MapError> {
+    let old = TaskV1::from_value(&old)?;
+    let n = old
+        .n
+        .trim()
+        .parse()
+        .map_err(|_| MapError::bad_value("a whole number as text").under("n"))?;
+    TaskV2 { key: old.key, n }
+        .to_value()
+        .map_err(|_| MapError::bad_value("a record"))
+}
+
+fn tasks_v2(convert: fn(guatiao::Value) -> Result<guatiao::Value, MapError>) -> RecordSchema {
+    RecordSchema::builder(2)
+        .table(&Table::new::<TaskV2>("tasks").key(&["key"]).index(&["n"]))
+        .step(2, Step::copy(&tasks_v1(), "tasks", convert))
+        .build()
+        .unwrap()
+}
+
+fn put_tasks(maker: &dyn Maker, rows: &[(&str, &str)]) {
+    let table = tasks_v1();
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("version 1 opens");
+    store
+        .write(|tx| {
+            for (key, n) in rows {
+                tx.insert(
+                    &table,
+                    &TaskV1 {
+                        key: (*key).to_owned(),
+                        n: (*n).to_owned(),
+                    },
+                )?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+}
+
+pub fn a_copy_step_converts_every_row(maker: &dyn Maker) {
+    put_tasks(maker, &[("a", "12"), ("b", " -3")]);
+    let store = maker.store(&tasks_v2(parse_task)).expect("version 2 opens");
+    let table = Table::new::<TaskV2>("tasks").key(&["key"]).index(&["n"]);
+    let rows = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::asc("n"), 9))
+        .unwrap();
+    let rows: Vec<(String, i64)> = rows.into_iter().map(|r| (r.row.key, r.row.n)).collect();
+    assert_eq!(rows, [("b".to_owned(), -3), ("a".to_owned(), 12)]);
+    store
+        .write(|tx| {
+            tx.insert(
+                &table,
+                &TaskV2 {
+                    key: "c".to_owned(),
+                    n: 1,
+                },
+            )
+        })
+        .unwrap();
+    drop(store);
+    let again = maker
+        .store(&tasks_v2(parse_task))
+        .expect("the copy ran once");
+    assert_eq!(
+        again.read(|tx| tx.count(&table, &Filter::all())).unwrap(),
+        3
+    );
+}
+
+pub fn a_copy_step_that_cannot_convert_a_row_refuses_and_keeps_it(maker: &dyn Maker) {
+    put_tasks(maker, &[("a", "12"), ("b", "abc")]);
+    let refused = maker.store(&tasks_v2(parse_task)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    let said = refused.to_string();
+    assert!(said.contains("tasks") && said.contains("'n'"), "{said}");
+
+    let refused = maker.store(&tasks_v2(Ok)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    let said = refused.to_string();
+    assert!(said.contains("tasks") && said.contains("field n"), "{said}");
+
+    let table = tasks_v1();
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("version 1 still opens");
+    let rows = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let rows: Vec<(String, String)> = rows.into_iter().map(|r| (r.row.key, r.row.n)).collect();
+    assert_eq!(
+        rows,
+        [
+            ("a".to_owned(), "12".to_owned()),
+            ("b".to_owned(), "abc".to_owned())
+        ]
+    );
+}
+
+pub fn a_table_made_by_someone_else_is_checked_and_left_alone(maker: &dyn Maker) {
+    let database = maker.database().expect("the database opens");
+    database
+        .write(|tx| tx.batch("CREATE TABLE outsider (\"key\" TEXT PRIMARY KEY)"))
+        .unwrap();
+    let table = Table::new::<JobV1>("outsider").key(&["key"]).index(&["n"]);
+    let refused = maker.store(&schema_of(1, &[&table])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    assert!(
+        refused.to_string().contains("column n of table outsider"),
+        "{refused}"
+    );
+    let columns = database
+        .read_one("SELECT * FROM outsider", &[])
+        .expect("the table is still there");
+    assert!(columns.is_empty());
+    let other = Table::new::<JobV1>("insider").key(&["key"]);
+    let store = maker
+        .store(&schema_of(1, &[&other]))
+        .expect("a schema that does not name it opens");
+    assert_eq!(
+        store.read(|tx| tx.count(&other, &Filter::all())).unwrap(),
+        0
+    );
+}
+
+pub fn a_files_location_is_not_opened_as_a_database(maker: &dyn Maker) {
+    let _ = maker;
+    let location = coqui_db::Location::parse("files:/nowhere/records").unwrap();
+    let schema = schema_of(1, &[&every_table()]);
+    let refused = Store::open(location, &schema, Settings::default()).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Unsupported, "{refused}");
+}

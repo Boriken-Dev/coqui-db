@@ -1,0 +1,247 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Which rows a query answers, and in what order: typed conditions over a table's columns.
+
+#![cfg_attr(
+    not(any(feature = "sqlite", feature = "postgres")),
+    allow(dead_code, reason = "only a store reads a filter")
+)]
+
+use super::table::{ColumnKind, Def, REVISION};
+use crate::error::{Error, Result};
+use crate::value::Value;
+
+/// A comparison of a column with a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Node {
+    All,
+    Compare(String, Op, Value),
+    In(String, Vec<Value>),
+    IsNull(String),
+    Prefix(String, String),
+    And(Box<Node>, Box<Node>),
+    Or(Box<Node>, Box<Node>),
+}
+
+/// The rows a query answers: conditions on columns, joined with [`and`](Self::and) and
+/// [`or`](Self::or).
+///
+/// A column is named as the table has it, or `revision` for the revision of a row's last write.
+/// A value is the column's own kind: [`Value::Int`] for an integer, [`Value::Real`] (or an
+/// integer) for a number, [`Value::Text`], [`Value::Bytes`], `true`/`false` as
+/// [`Value::from`] makes them for a boolean, and Unix seconds for a timestamp. A nested column
+/// takes [`is_null`](Self::is_null) only. Text and bytes compare by their bytes, the same on every
+/// store. A condition on a column is false for a row where the column is empty, except
+/// `is_null`.
+///
+/// What a filter names is checked against the table before anything is sent: an unknown
+/// column, a value of another kind and `NULL` as a value are `Usage`.
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct Filter(pub(crate) Node);
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl Filter {
+    /// Every row.
+    pub fn all() -> Self {
+        Self(Node::All)
+    }
+
+    fn compare(column: &str, op: Op, value: Value) -> Self {
+        Self(Node::Compare(column.to_owned(), op, value))
+    }
+
+    /// Rows whose `column` equals `value`.
+    pub fn eq(column: &str, value: impl Into<Value>) -> Self {
+        Self::compare(column, Op::Eq, value.into())
+    }
+
+    /// Rows whose `column` differs from `value`.
+    pub fn ne(column: &str, value: impl Into<Value>) -> Self {
+        Self::compare(column, Op::Ne, value.into())
+    }
+
+    /// Rows whose `column` is less than `value`.
+    pub fn lt(column: &str, value: impl Into<Value>) -> Self {
+        Self::compare(column, Op::Lt, value.into())
+    }
+
+    /// Rows whose `column` is at most `value`.
+    pub fn le(column: &str, value: impl Into<Value>) -> Self {
+        Self::compare(column, Op::Le, value.into())
+    }
+
+    /// Rows whose `column` is greater than `value`.
+    pub fn gt(column: &str, value: impl Into<Value>) -> Self {
+        Self::compare(column, Op::Gt, value.into())
+    }
+
+    /// Rows whose `column` is at least `value`.
+    pub fn ge(column: &str, value: impl Into<Value>) -> Self {
+        Self::compare(column, Op::Ge, value.into())
+    }
+
+    /// Rows whose `column` is one of `values`; none when `values` is empty.
+    pub fn in_list<V: Into<Value>>(column: &str, values: impl IntoIterator<Item = V>) -> Self {
+        Self(Node::In(
+            column.to_owned(),
+            values.into_iter().map(Into::into).collect(),
+        ))
+    }
+
+    /// Rows whose `column` is empty.
+    pub fn is_null(column: &str) -> Self {
+        Self(Node::IsNull(column.to_owned()))
+    }
+
+    /// Rows whose text `column` starts with `prefix`, compared by bytes, case and all.
+    pub fn prefix(column: &str, prefix: &str) -> Self {
+        Self(Node::Prefix(column.to_owned(), prefix.to_owned()))
+    }
+
+    /// Rows this filter and `other` both answer.
+    pub fn and(self, other: Filter) -> Self {
+        Self(Node::And(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// Rows this filter or `other` answers.
+    pub fn or(self, other: Filter) -> Self {
+        Self(Node::Or(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// Refuses a filter `def` cannot answer, before anything is sent.
+    pub(crate) fn check(&self, def: &Def) -> Result<()> {
+        check(&self.0, def)
+    }
+}
+
+/// The kind of the column `name` of `def`, the revision included.
+pub(crate) fn column_kind(def: &Def, name: &str) -> Result<ColumnKind> {
+    if name == REVISION {
+        return Ok(ColumnKind::Int);
+    }
+    def.position(name)
+        .map(|index| def.columns[index].kind())
+        .ok_or_else(|| Error::usage(format!("table {} has no column {name}", def.name)))
+}
+
+fn check(node: &Node, def: &Def) -> Result<()> {
+    match node {
+        Node::All => Ok(()),
+        Node::Compare(column, _, value) => check_value(def, column, value),
+        Node::In(column, values) => {
+            column_kind(def, column)?;
+            values
+                .iter()
+                .try_for_each(|value| check_value(def, column, value))
+        }
+        Node::IsNull(column) => column_kind(def, column).map(|_| ()),
+        Node::Prefix(column, _) => match column_kind(def, column)? {
+            ColumnKind::Text => Ok(()),
+            _ => Err(Error::usage(format!(
+                "table {}: a prefix is of a text column, and {column} is not one",
+                def.name
+            ))),
+        },
+        Node::And(left, right) | Node::Or(left, right) => {
+            check(left, def)?;
+            check(right, def)
+        }
+    }
+}
+
+fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
+    let kind = column_kind(def, column)?;
+    let fits = match (kind, value) {
+        (_, Value::Null) => {
+            return Err(Error::usage(format!(
+                "table {}: compare {column} with a value; an empty column is is_null",
+                def.name
+            )));
+        }
+        (ColumnKind::Int, Value::Int(_))
+        | (ColumnKind::Real | ColumnKind::Timestamp, Value::Int(_) | Value::Real(_))
+        | (ColumnKind::Text, Value::Text(_))
+        | (ColumnKind::Bytes, Value::Bytes(_)) => true,
+        (ColumnKind::Bool, Value::Int(flag)) => *flag == 0 || *flag == 1,
+        _ => false,
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(Error::usage(format!(
+            "table {}: {column} cannot be compared with that value: {}",
+            def.name,
+            match kind {
+                ColumnKind::Nested => "a nested column takes is_null only",
+                _ => "it is of another kind",
+            }
+        )))
+    }
+}
+
+/// The order of the rows a query answers: columns, each ascending or descending, then the key
+/// ascending, so the order is the same every time. An empty column comes first ascending and
+/// last descending.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use]
+pub struct Order(pub(crate) Vec<(String, bool)>);
+
+impl Order {
+    /// By key, ascending.
+    pub fn by_key() -> Self {
+        Self(Vec::new())
+    }
+
+    /// By `column`, ascending.
+    pub fn asc(column: &str) -> Self {
+        Self::by_key().then_asc(column)
+    }
+
+    /// By `column`, descending.
+    pub fn desc(column: &str) -> Self {
+        Self::by_key().then_desc(column)
+    }
+
+    /// Then by `column`, ascending.
+    pub fn then_asc(mut self, column: &str) -> Self {
+        self.0.push((column.to_owned(), false));
+        self
+    }
+
+    /// Then by `column`, descending.
+    pub fn then_desc(mut self, column: &str) -> Self {
+        self.0.push((column.to_owned(), true));
+        self
+    }
+
+    /// Refuses an order `def` cannot sort by, before anything is sent.
+    pub(crate) fn check(&self, def: &Def) -> Result<()> {
+        for (column, _) in &self.0 {
+            if column_kind(def, column)? == ColumnKind::Nested {
+                return Err(Error::usage(format!(
+                    "table {}: nested column {column} has no order",
+                    def.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}

@@ -30,6 +30,9 @@ postgres = ["dep:tokio-postgres", "dep:tokio-rustls", "dep:rustls", "dep:rustls-
 testing = ["postgres", "dep:uuid"]
 # guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings`.
 guatiao = ["dep:guatiao", "guatiao/derive"]
+# `records`: tables of typed records whose columns come from a guatiao schema; the store over a
+# database needs `sqlite` or `postgres` as well.
+records = ["guatiao"]
 
 [dependencies]
 # Every setting is described, so a profile can judge it and a caller can list what departs from its defaults.

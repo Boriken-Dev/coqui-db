@@ -1,0 +1,42 @@
+//! Typed records on every store: the suite in `support/records.rs`, run on SQLite and on
+//! PostgreSQL.
+
+#![cfg(all(feature = "records", any(feature = "sqlite", feature = "testing")))]
+
+mod support;
+
+/// Runs each named test of the suite on SQLite, and on PostgreSQL as an ignored test that fails
+/// when its server is not set.
+macro_rules! on_each_store {
+    ($($name:ident),* $(,)?) => {$(
+        mod $name {
+            #[cfg(feature = "sqlite")]
+            #[test]
+            fn on_sqlite() {
+                crate::support::records::$name(&crate::support::sqlite());
+            }
+
+            #[cfg(feature = "testing")]
+            #[test]
+            #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+            fn on_postgres() {
+                crate::support::records::$name(&crate::support::postgres());
+            }
+        }
+    )*};
+}
+
+on_each_store!(
+    every_column_type_round_trips,
+    a_nested_field_is_one_bytes_column,
+    update_if_with_a_stale_revision_is_a_conflict,
+    every_filter_operator_answers_the_same_rows,
+    a_filter_naming_an_unknown_column_is_usage_before_anything_is_sent,
+    a_table_from_a_run_time_schema_round_trips_values,
+    key_columns_the_caller_names_outside_the_record,
+    add_column_fills_the_rows_already_there_with_the_default,
+    a_copy_step_converts_every_row,
+    a_copy_step_that_cannot_convert_a_row_refuses_and_keeps_it,
+    a_table_made_by_someone_else_is_checked_and_left_alone,
+    a_files_location_is_not_opened_as_a_database,
+);
