@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: `retire` refuses while a table outside the schema has a foreign key to one of its
+  tables, on SQLite as on PostgreSQL; SQLite with foreign keys on deleted the rows that referred to
+  it.
+
 - Records: `delete` and `delete_where` take the table's counter before its rows, as every write
   does, so a removal and a write of one table no longer deadlock on PostgreSQL.
 

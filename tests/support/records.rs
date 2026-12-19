@@ -2507,3 +2507,33 @@ pub fn a_removal_and_a_write_of_one_table_never_deadlock(maker: &dyn Maker) {
         );
     }
 }
+
+pub fn retire_refuses_while_a_table_outside_refers_to_one(maker: &dyn Maker) {
+    let (prov_a, _, prov) = provider_tables();
+    let mut writer = maker.store(&core_schema()).unwrap();
+    writer.attach(&prov).unwrap();
+    writer.write(|tx| tx.insert(&prov_a, &job("a", 1))).unwrap();
+    drop(writer);
+    let store = maker.store(&core_schema()).unwrap();
+    let database = store.database().unwrap();
+    database
+        .write(|tx| {
+            tx.batch(
+                "CREATE TABLE child (\"key\" TEXT PRIMARY KEY \
+                 REFERENCES prov_a (\"key\") ON DELETE CASCADE)",
+            )?;
+            tx.execute("INSERT INTO child (\"key\") VALUES ('a')", &[])
+        })
+        .unwrap();
+
+    let refused = store.retire("prov", Retire::EvenWithRows).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("child"), "{refused}");
+    let tables = table_names(database);
+    assert!(
+        tables.contains("prov_a") && tables.contains("prov_b"),
+        "{tables:?}"
+    );
+    assert_eq!(rows_of(database, "child"), 1, "the child keeps its row");
+    assert_eq!(rows_of(database, "prov_a"), 1);
+}

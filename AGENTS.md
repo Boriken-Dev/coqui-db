@@ -507,9 +507,11 @@ counters, in one transaction; it
 answers each table dropped with the rows it held, by name. `Retire::IfEmpty` refuses (`Usage`,
 naming each table that holds rows, nothing dropped) unless every table is empty;
 `Retire::EvenWithRows` drops them whatever they hold. A schema this store opened or attached is
-`Usage`; a name the database does not know drops nothing. The drop has no `CASCADE`: on PostgreSQL
-a table another schema or plain SQL depends on (a foreign key, a view) fails it and nothing changes;
-SQLite does not check a view. It is never a step.
+`Usage`; a name the database does not know drops nothing. A table outside the schema with a
+foreign key to one of its tables is `Usage`, naming each, and nothing changes, on both databases
+(SQLite with foreign keys on would otherwise delete the rows that refer to it). The drop has no
+`CASCADE`: on PostgreSQL a view on one of its tables fails it and nothing changes; SQLite does not
+check a view. It is never a step.
 
 - A database the schema has never opened is new: its tables are made as declared and no step runs.
   But when the schema says where an existing database starts (`existing(version, tables)`) and the

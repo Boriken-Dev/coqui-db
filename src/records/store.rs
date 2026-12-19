@@ -145,14 +145,16 @@ impl Store {
     /// rows it held, by name. This is never a step: no step drops a row.
     ///
     /// Only the tables the database records as the schema's are touched, whatever their names.
-    /// The drop has no `CASCADE`: on PostgreSQL a table another schema or plain SQL depends on
-    /// (a foreign key, a view) fails it and nothing changes. A name the database does not know
+    /// A table outside the schema with a foreign key to one of them refuses it, on both
+    /// databases. The drop has no `CASCADE`: on PostgreSQL a view on one of them fails it and
+    /// nothing changes. A name the database does not know
     /// drops nothing. Another process with the schema open is not seen: retire a schema none
     /// uses.
     ///
     /// # Errors
     ///
-    /// `Usage` for a schema this store has open or attached, for a table counted for another
+    /// `Usage` for a schema this store has open or attached, for a foreign key to one of its
+    /// tables from a table outside it, for a table counted for another
     /// schema too or spelled by the database in other letter case, and, under
     /// [`Retire::IfEmpty`], for a schema whose tables hold rows, naming each with its count,
     /// nothing dropped; what the database fails with otherwise.

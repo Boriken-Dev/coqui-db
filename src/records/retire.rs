@@ -9,6 +9,7 @@ use super::sql::{Catalog, REVISIONS, VERSION_TABLE, counters, names, quote, spel
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
+use crate::transaction::Transaction;
 use crate::value::Value;
 
 /// Whether [`Store::retire`](super::Store::retire) drops tables that still hold rows.
@@ -77,6 +78,7 @@ pub(super) fn retire(database: &Database, name: &str, rows: Retire) -> Result<Ve
             }
             // Otherwise the counter outlived its table (a step dropped it): nothing to drop.
         }
+        refuse_dependents(tx, name, &present, &spelled)?;
         let mut retired = Vec::new();
         for table in present {
             if tx.dialect() == Dialect::Postgres {
@@ -122,4 +124,52 @@ pub(super) fn retire(database: &Database, name: &str, rows: Retire) -> Result<Ve
         )?;
         Ok(retired)
     })
+}
+
+/// Refuses to drop `dropped` while a table outside them has a foreign key to one: PostgreSQL
+/// refuses the drop itself, and SQLite with foreign keys on would delete the referencing rows.
+fn refuse_dependents(
+    tx: &mut Transaction<'_>,
+    name: &str,
+    dropped: &[String],
+    tables: &[String],
+) -> Result<()> {
+    let is_dropped = |table: &str| dropped.iter().any(|d| d.eq_ignore_ascii_case(table));
+    let mut links: Vec<(String, String)> = Vec::new();
+    if tx.dialect() == Dialect::Postgres {
+        for row in tx.query(
+            "SELECT ch.relname::text, pa.relname::text FROM pg_catalog.pg_constraint c \
+             JOIN pg_catalog.pg_class ch ON ch.oid = c.conrelid \
+             JOIN pg_catalog.pg_class pa ON pa.oid = c.confrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = pa.relnamespace \
+             WHERE c.contype = 'f' AND n.nspname = current_schema()",
+            &[],
+        )? {
+            links.push((row.text(0)?, row.text(1)?));
+        }
+    } else {
+        for child in tables {
+            for row in tx.query(
+                "SELECT \"table\" FROM pragma_foreign_key_list($1)",
+                &[Value::from(child.as_str())],
+            )? {
+                links.push((child.clone(), row.text(0)?));
+            }
+        }
+    }
+    let mut holding: Vec<String> = links
+        .into_iter()
+        .filter(|(child, parent)| is_dropped(parent) && !is_dropped(child))
+        .map(|(child, parent)| format!("{child} refers to {parent}"))
+        .collect();
+    holding.sort();
+    holding.dedup();
+    if holding.is_empty() {
+        return Ok(());
+    }
+    Err(Error::usage(format!(
+        "the record schema {name} is not retired: a table outside it has a foreign key to one of \
+         its tables ({})",
+        holding.join(", ")
+    )))
 }
