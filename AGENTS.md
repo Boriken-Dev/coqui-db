@@ -373,7 +373,7 @@ impl RecordSchemaBuilder {   // #[must_use]
     pub fn table<T>(self, table: &Table<T>) -> Self;
     pub fn step(self, version: i64, step: Step) -> Self;   // 1..=version; run by version, then as given
     pub fn existing(self, version: i64, tables: &[&str]) -> Self;   // where a database made without this crate starts
-    pub fn objects(self, text: Text) -> Self;              // indexes and views in SQL, made where missing at each open
+    pub fn objects(self, text: Text) -> Self;              // indexes and views in SQL, made where missing, remade with a new version
     pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
 }
 pub struct Step;   // Debug, Clone
@@ -467,7 +467,8 @@ within 2^33 seconds of 1970, the years 1698 to 2242), `Text` `TEXT`/`TEXT COLLAT
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
 revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version,
-by its name) and `coqui_db_revisions` (a counter per table, and the schema that owns the table): a
+by its name), `coqui_db_revisions` (a counter per table, and the schema that owns the table) and, once a
+schema declares `objects`, `coqui_db_objects` (a digest of each declared index and view): a
 table, field or key column whose name starts with `coqui_db_` is refused, and a field may be called
 `revision`. Names are quoted as given and compared without case; at most 63 bytes.
 
@@ -605,14 +606,18 @@ tables declare alike.
 index, an index of a kind one store has (PostgreSQL's `USING gin (to_tsvector('simple', body))`),
 a view over the records. `text` (a `Text`, each dialect's own or shared; a dialect with none has
 none of them) holds `CREATE INDEX IF NOT EXISTS`, `CREATE UNIQUE INDEX IF NOT EXISTS`, `CREATE VIEW
-IF NOT EXISTS` (SQLite) or `CREATE OR REPLACE VIEW` statements; any other, a name given twice or a
-table's name is `Usage` at `build`. At each open, after the steps and before the check, the store
-runs each statement whose index or view the database has none of the name of: a changed statement
-keeps the old object until something drops it. A `copy` drops the views standing over `from`
+IF NOT EXISTS` (SQLite) or `CREATE OR REPLACE VIEW` (PostgreSQL) statements; any other, a view form
+the dialect lacks, a name given twice or a table's name is `Usage` at `build`. At each open, after the
+steps and the check, the store runs each statement whose index or view the database lacks and keeps
+a digest of it (spacing outside strings and quoted names aside). An open that moves the schema's
+version makes a changed one again: a changed index is dropped and made, and a changed view and every
+declared view after it are dropped, the last first, and made again. A changed one at the version that
+made it is `SchemaLacking` (a changed object needs a new version), and so is a name the database
+holds that the schema did not make (another table's index, a view of the name). A `copy` drops the views standing over `from`
 (directly or through other views), refusing, like an undeclared index, any view the schema does not
 declare unless `dropping` names it; declared indexes of `from` go with it. The store makes the
-declared ones again once the steps are done. `retire` does not know them: on PostgreSQL a view over
-a retired table refuses the retire.
+declared ones again once the steps are done. `retire` forgets their digests and drops none of them:
+on PostgreSQL a view over a retired table refuses the retire.
 
 Limits:
 

@@ -16,7 +16,7 @@ use super::table::{ColumnKind, Def, Index, REVISION};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
-use crate::lex::{Brackets, shift_parameters};
+use crate::lex::{Brackets, Skipped, shift_parameters, skip};
 use crate::schema::parse::Made;
 use crate::transaction::Transaction;
 use crate::value::{Row, Value};
@@ -25,6 +25,8 @@ use crate::value::{Row, Value};
 pub(crate) const VERSION_TABLE: &str = "coqui_db_schema";
 /// The table holding each record table's revision counter and the schema that owns it.
 pub(crate) const REVISIONS: &str = "coqui_db_revisions";
+/// The table holding a digest of each index and view a record schema declared, by its name.
+pub(crate) const OBJECTS: &str = "coqui_db_objects";
 
 /// What the record layer asks of a transaction, so a record transaction holds any.
 pub(crate) trait Sql {
@@ -709,8 +711,8 @@ impl Migration<'_, '_> {
         }
         refuse_case_twins(tx, schema)?;
         add_counters(tx, schema)?;
-        make_objects(tx, schema)?;
-        check_present(tx, schema)
+        check_present(tx, schema)?;
+        make_objects(tx, schema, adopted || stored < schema.version)
     }
 }
 
@@ -723,24 +725,151 @@ fn refuse_case_twins(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<
     Ok(())
 }
 
-/// Makes each index and view the schema declares that the database has none of the name of.
-fn make_objects(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+/// Makes the indexes and views the schema declares: each one the database lacks, and, when this
+/// open moved the schema's version (`moved`), each whose statement changed since the schema made
+/// it. A changed one at the version that made it, and a name the database holds that the schema
+/// did not make, are `SchemaLacking`: nothing is kept stale or skipped without a word.
+fn make_objects(tx: &mut Transaction<'_>, schema: &RecordSchema, moved: bool) -> Result<()> {
     let statements = schema.objects.of(tx.dialect());
     if statements.is_empty() {
         return Ok(());
     }
-    let indexes = names(tx, &Catalog::Indexes)?;
-    let views = names(tx, &Catalog::Views)?;
-    for statement in statements {
-        let present = match statement.made {
-            Made::Index => &indexes,
-            _ => &views,
-        };
-        if !present.contains(&statement.creates) {
-            tx.batch(&statement.text)?;
+    if !names(tx, &Catalog::Tables)?.contains(OBJECTS) {
+        tx.batch(&format!(
+            "CREATE TABLE {OBJECTS} (schema_name TEXT NOT NULL, name TEXT NOT NULL, \
+             digest TEXT NOT NULL, PRIMARY KEY (schema_name, name))"
+        ))?;
+    }
+    let made: BTreeMap<String, String> = tx
+        .query(
+            &format!("SELECT name, digest FROM {OBJECTS} WHERE schema_name = $1"),
+            &[Value::from(schema.name.as_str())],
+        )?
+        .iter()
+        .map(|row| Ok((row.text(0)?, row.text(1)?)))
+        .collect::<Result<_>>()?;
+    let indexes = spelled(tx, &Catalog::Indexes)?;
+    let views = spelled(tx, &Catalog::Views)?;
+    let held = |name: &str| {
+        indexes
+            .iter()
+            .chain(&views)
+            .find(|held| held.eq_ignore_ascii_case(name))
+            .cloned()
+    };
+    let digests: Vec<String> = statements
+        .iter()
+        .map(|statement| digest(&statement.text))
+        .collect();
+    let mut lacking = Vec::new();
+    let mut changed = Vec::new();
+    for (position, statement) in statements.iter().enumerate() {
+        let name = &statement.creates;
+        if held(name).is_none() {
+            continue;
+        }
+        match made.get(name) {
+            None => lacking.push(format!(
+                "{name}, which the database holds and the schema did not make (drop it, or let \
+                 a copy's dropping name it)"
+            )),
+            Some(digest) if *digest == digests[position] => {}
+            Some(_) if moved => changed.push(position),
+            Some(_) => lacking.push(format!(
+                "{name} as declared, which differs from the one made at this version (a changed \
+                 object needs a new version)"
+            )),
         }
     }
+    if !lacking.is_empty() {
+        return Err(Error::new(
+            ErrorKind::SchemaLacking,
+            format!(
+                "the records do not hold the objects version {} of the schema {} declares: {}",
+                schema.version,
+                schema.name,
+                lacking.join("; ")
+            ),
+        ));
+    }
+    // A declared view may read one declared before it: from the first changed view on, every
+    // view goes, the last first, and each is made again.
+    let first_view = changed
+        .iter()
+        .copied()
+        .find(|position| statements[*position].made == Made::View);
+    let mut gone: Vec<usize> = changed
+        .iter()
+        .copied()
+        .filter(|position| statements[*position].made == Made::Index)
+        .collect();
+    if let Some(first) = first_view {
+        gone.extend(
+            (first..statements.len())
+                .rev()
+                .filter(|position| statements[*position].made == Made::View),
+        );
+    }
+    for position in &gone {
+        let statement = &statements[*position];
+        if let Some(name) = held(&statement.creates) {
+            let kind = match statement.made {
+                Made::Index => "INDEX",
+                _ => "VIEW",
+            };
+            tx.batch(&format!("DROP {kind} IF EXISTS {}", quote(&name)))?;
+        }
+    }
+    for (position, statement) in statements.iter().enumerate() {
+        if held(&statement.creates).is_some() && !gone.contains(&position) {
+            continue;
+        }
+        tx.batch(&statement.text)?;
+        tx.execute(
+            &format!(
+                "INSERT INTO {OBJECTS} (schema_name, name, digest) VALUES ($1, $2, $3) \
+                 ON CONFLICT (schema_name, name) DO UPDATE SET digest = excluded.digest"
+            ),
+            &[
+                Value::from(schema.name.as_str()),
+                Value::from(statement.creates.as_str()),
+                Value::from(digests[position].as_str()),
+            ],
+        )?;
+    }
     Ok(())
+}
+
+/// A digest of an object's statement, its spacing outside strings and quoted names aside.
+fn digest(statement: &str) -> String {
+    let mut text = String::with_capacity(statement.len());
+    let mut index = 0;
+    let mut space = false;
+    while index < statement.len() {
+        if let Some(Skipped::Quoted(end) | Skipped::Comment(end)) =
+            skip(statement, index, Brackets::Plain)
+        {
+            if space && !text.is_empty() {
+                text.push(' ');
+            }
+            space = false;
+            text.push_str(&statement[index..end]);
+            index = end;
+            continue;
+        }
+        let character = statement[index..].chars().next().expect("inside the text");
+        index += character.len_utf8();
+        if character.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !text.is_empty() {
+            text.push(' ');
+        }
+        space = false;
+        text.push(character);
+    }
+    made_name("", &[&text])
 }
 
 /// Makes the tables that keep each schema's version and each table's revision, where missing.
@@ -811,8 +940,8 @@ fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     }
     record(tx, &schema.name, schema.version)?;
     add_counters(tx, schema)?;
-    make_objects(tx, schema)?;
-    check_present(tx, schema)
+    check_present(tx, schema)?;
+    make_objects(tx, schema, true)
 }
 
 /// Gives each declared table of an adopted database the revision column, its rows at 0.

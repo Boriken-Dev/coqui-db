@@ -293,13 +293,16 @@ impl RecordSchemaBuilder {
     /// records.
     ///
     /// `text` holds `CREATE INDEX IF NOT EXISTS`, `CREATE UNIQUE INDEX IF NOT EXISTS`, `CREATE
-    /// VIEW IF NOT EXISTS` or `CREATE OR REPLACE VIEW` statements, separated by `;`, each
-    /// dialect's own or shared ([`Text`]); a dialect with no text has none of them. An object is
-    /// made when the database has nothing of its name, and never compared with what it holds:
-    /// changing one keeps the old until it is dropped (by SQL beside the records, or under a new
-    /// name). A [`copy`](Step::copy) drops the declared views over the tables it remakes, and
-    /// the declared indexes go with the old table; the store makes them again once the steps
-    /// are done.
+    /// VIEW IF NOT EXISTS` (SQLite) or `CREATE OR REPLACE VIEW` (PostgreSQL) statements,
+    /// separated by `;`, each dialect's own or shared ([`Text`]); a dialect with no text has none
+    /// of them, and a view form the dialect lacks is `Usage` at `build`. An object is made when
+    /// the database has nothing of its name, and the store keeps a digest of its statement
+    /// (spacing aside): an open that moves the schema's version makes a changed one again (a
+    /// changed view, and every declared view after it, dropped and made again), and a changed one
+    /// at the version that made it is `SchemaLacking`, as is a name the database holds that the
+    /// schema did not make. A [`copy`](Step::copy) drops the declared views over the tables it
+    /// remakes, and the declared indexes go with the old table; the store makes them again once
+    /// the steps are done.
     pub fn objects(mut self, text: Text) -> Self {
         self.objects.push(text);
         self
@@ -377,6 +380,28 @@ fn objects_of(texts: &[Text], dialect: Dialect, tables: &[Def]) -> Result<Vec<St
         for statement in parse::objects(text).map_err(|error| {
             Error::usage(format!("a record schema's objects for {dialect}: {error}"))
         })? {
+            let words: Vec<String> = statement
+                .text
+                .split_whitespace()
+                .take(4)
+                .map(str::to_ascii_uppercase)
+                .collect();
+            let head: Vec<&str> = words.iter().map(String::as_str).collect();
+            let lacking = match (dialect, head.as_slice()) {
+                (Dialect::Sqlite, ["CREATE", "OR", "REPLACE", ..]) => Some(
+                    "SQLite has no CREATE OR REPLACE VIEW: its text writes CREATE VIEW IF NOT EXISTS",
+                ),
+                (Dialect::Postgres, ["CREATE", "VIEW", "IF", "NOT"]) => Some(
+                    "PostgreSQL has no CREATE VIEW IF NOT EXISTS: its text writes CREATE OR REPLACE VIEW",
+                ),
+                _ => None,
+            };
+            if let Some(lacking) = lacking {
+                return Err(Error::usage(format!(
+                    "a record schema's object {}: {lacking}",
+                    statement.creates
+                )));
+            }
             if statement.made == Made::Table {
                 return Err(Error::usage(format!(
                     "a record schema's objects are indexes and views, and {} is a table: a table                      is declared with Table",

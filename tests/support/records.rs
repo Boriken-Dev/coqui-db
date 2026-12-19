@@ -3643,3 +3643,121 @@ pub fn declared_objects_are_made_at_open_and_outlive_a_copy(maker: &dyn Maker) {
         assert!(refused.to_string().contains(said), "{said}: {refused}");
     }
 }
+
+fn job_objects_as(index: &str, view: &str) -> Text {
+    Text::new()
+        .sqlite(format!(
+            "CREATE INDEX IF NOT EXISTS jobs_n ON jobs ({index}); \
+             CREATE VIEW IF NOT EXISTS job_keys AS {view}"
+        ))
+        .postgres(format!(
+            "CREATE INDEX IF NOT EXISTS jobs_n ON jobs ({index}); \
+             CREATE OR REPLACE VIEW job_keys AS {view}"
+        ))
+}
+
+fn jobs_with(version: i64, objects: &[Text]) -> RecordSchema {
+    objects
+        .iter()
+        .fold(
+            RecordSchema::builder("test", version).table(&jobs_table("jobs")),
+            |schema, objects| schema.objects(objects.clone()),
+        )
+        .build()
+        .unwrap()
+}
+
+/// The columns the index `name` holds, in name order.
+fn index_columns(database: &coqui_db::Database, name: &str) -> Vec<String> {
+    let sql = match database.dialect() {
+        coqui_db::Dialect::Postgres => {
+            "SELECT a.attname::text FROM pg_catalog.pg_index x \
+             JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = ANY (x.indkey) \
+             WHERE n.nspname = current_schema() AND i.relname::text = $1 ORDER BY 1"
+        }
+        _ => "SELECT name FROM pragma_index_info($1) ORDER BY 1",
+    };
+    database
+        .read_one(sql, &[text(name)])
+        .unwrap()
+        .iter()
+        .map(|row| row.text(0).unwrap())
+        .collect()
+}
+
+pub fn a_declared_object_changes_only_with_the_version(maker: &dyn Maker) {
+    let database = maker.database().unwrap();
+    let keys = "SELECT \"key\" FROM jobs";
+    let both = "SELECT \"key\", n FROM jobs";
+    let store = maker
+        .store(&jobs_with(1, &[job_objects_as("n", keys)]))
+        .unwrap();
+    store
+        .write(|tx| tx.insert(&jobs_table("jobs"), &job("a", 1)))
+        .unwrap();
+    drop(store);
+    assert_eq!(index_columns(&database, "jobs_n"), ["n"]);
+
+    // At the version that made them, a changed object is refused, never kept as it was.
+    for (changed, named) in [
+        (job_objects_as("n, \"key\"", keys), "jobs_n"),
+        (job_objects_as("n", both), "job_keys"),
+    ] {
+        let refused = maker.store(&jobs_with(1, &[changed])).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+        assert!(refused.to_string().contains(named), "{named}: {refused}");
+    }
+    maker
+        .store(&jobs_with(
+            1,
+            &[job_objects_as("n", "SELECT  \"key\"\n  FROM jobs")],
+        ))
+        .expect("spacing alone changes nothing");
+
+    // A new version makes the changed ones again, as declared.
+    let changed = [job_objects_as("n, \"key\"", both)];
+    maker
+        .store(&jobs_with(2, &changed))
+        .expect("a new version remakes what changed");
+    assert_eq!(index_columns(&database, "jobs_n"), ["key", "n"]);
+    let rows = database
+        .read_one("SELECT \"key\", n FROM job_keys", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    maker
+        .store(&jobs_with(2, &changed))
+        .expect("the same objects open again");
+
+    // A name the database holds that the schema did not make is refused, not skipped.
+    database
+        .write(|tx| tx.batch("CREATE TABLE side (a INTEGER); CREATE INDEX taken_ix ON side (a)"))
+        .unwrap();
+    let taken = Text::new().shared("CREATE INDEX IF NOT EXISTS taken_ix ON jobs (n)");
+    let refused = maker
+        .store(&jobs_with(3, &[job_objects_as("n, \"key\"", both), taken]))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    assert!(refused.to_string().contains("taken_ix"), "{refused}");
+
+    // A form one database lacks is refused when the schema is built.
+    for (objects, said) in [
+        (
+            Text::new().shared("CREATE OR REPLACE VIEW v AS SELECT 1"),
+            "SQLite",
+        ),
+        (
+            Text::new().shared("CREATE VIEW IF NOT EXISTS v AS SELECT 1"),
+            "PostgreSQL",
+        ),
+    ] {
+        let refused = RecordSchema::builder("test", 1)
+            .table(&jobs_table("jobs"))
+            .objects(objects)
+            .build()
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
+        assert!(refused.to_string().contains(said), "{said}: {refused}");
+    }
+}

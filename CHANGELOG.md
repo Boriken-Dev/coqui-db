@@ -42,7 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Partial indexes, `Table::index_where(columns, &filter)`, and indexes and views declared in SQL
   beside a record schema's tables, `RecordSchemaBuilder::objects(Text)`: made where missing at each
   open, dropped by a copy that remakes a table under them and made again after it. A copy refuses
-  a view over the old table the schema does not declare unless the step's `dropping` names it.
+  a view over the old table the schema does not declare unless the step's `dropping` names it. The
+  store keeps a digest of each (`coqui_db_objects`): an open that moves the version makes a changed
+  one again, and a changed one at the same version, or a name the database holds that the schema did
+  not make, is `SchemaLacking`; a view form a dialect lacks is `Usage` at `build`.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,
