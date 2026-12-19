@@ -465,7 +465,9 @@ a `Timestamp` is truncated to its microsecond when written, the same on every st
 column or inside a nested one (through fields, items, map values, tuple positions and a tagged
 variant's arms; an untagged union's are kept as given), so
 `Timestamp::from_unix(t.seconds(), t.nanoseconds() / 1000 * 1000)` is what reads back, exactly
-within 2^33 seconds of 1970, the years 1698 to 2242), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
+within 2^33 seconds of 1970, the years 1698 to 2242; an instant after
+9999-12-31T23:59:59.999984Z, in a column or nested, is `InvalidData` when written, as the double nearest
+it would read back in the year 10000), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
 revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version,

@@ -8,6 +8,8 @@
 use guatiao::schema::KindRef as Kind;
 use guatiao::{List, Map, Timestamp, TryAsMut, TryAsRef, Value};
 
+use super::row::reads_back;
+
 /// Where a nested value holds instants: a `string` of `format: date-time`, as a guatiao
 /// `Timestamp` describes itself, reached through fields, list items, map values, tuple positions
 /// and the arms of a tagged variant. Inside an untagged union a value is kept as given.
@@ -87,26 +89,31 @@ impl Instants {
         }
     }
 
-    /// Truncates each instant in `value` to its microsecond, as a timestamp column keeps it. A
-    /// value of another shape than the schema says is left as it is.
-    pub(crate) fn truncate(&self, value: &mut Value) {
+    /// Truncates each instant in `value` to its microsecond, as a timestamp column keeps it, or
+    /// answers the first one a timestamp column could not read back. A value of another shape
+    /// than the schema says is left as it is.
+    pub(crate) fn truncate(&self, value: &mut Value) -> Result<(), Timestamp> {
         match self {
             Self::Here => {
                 let at = TryAsRef::<str>::try_as_ref(value)
                     .and_then(|text| text.parse::<Timestamp>().ok());
-                if let Some(at) = at
-                    && at.nanoseconds() % 1000 != 0
-                    && let Ok(truncated) =
-                        Timestamp::from_unix(at.seconds(), at.nanoseconds() / 1000 * 1000)
-                {
-                    *value = Value::from(truncated.to_string());
+                if let Some(at) = at {
+                    if !reads_back(at) {
+                        return Err(at);
+                    }
+                    if at.nanoseconds() % 1000 != 0
+                        && let Ok(truncated) =
+                            Timestamp::from_unix(at.seconds(), at.nanoseconds() / 1000 * 1000)
+                    {
+                        *value = Value::from(truncated.to_string());
+                    }
                 }
             }
             Self::Fields(fields) => {
                 if let Some(map) = TryAsMut::<Map>::try_as_mut(value) {
                     for (key, inner) in fields {
                         if let Some(value) = map.get_mut(key) {
-                            inner.truncate(value);
+                            inner.truncate(value)?;
                         }
                     }
                 }
@@ -114,14 +121,14 @@ impl Instants {
             Self::Items(inner) => {
                 if let Some(list) = TryAsMut::<List>::try_as_mut(value) {
                     for value in list.iter_mut() {
-                        inner.truncate(value);
+                        inner.truncate(value)?;
                     }
                 }
             }
             Self::Values(inner) => {
                 if let Some(map) = TryAsMut::<Map>::try_as_mut(value) {
                     for (_, value) in map.iter_mut() {
-                        inner.truncate(value);
+                        inner.truncate(value)?;
                     }
                 }
             }
@@ -129,7 +136,7 @@ impl Instants {
                 if let Some(list) = TryAsMut::<List>::try_as_mut(value) {
                     for (at, inner) in positions {
                         if let Some(value) = list.get_mut(*at) {
-                            inner.truncate(value);
+                            inner.truncate(value)?;
                         }
                     }
                 }
@@ -140,9 +147,10 @@ impl Instants {
                     .and_then(|tag| TryAsRef::<str>::try_as_ref(tag))
                     .and_then(|chosen| arms.iter().find(|(arm, _)| arm == chosen));
                 if let Some((_, inner)) = chosen {
-                    inner.truncate(value);
+                    inner.truncate(value)?;
                 }
             }
         }
+        Ok(())
     }
 }

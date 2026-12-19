@@ -241,6 +241,20 @@ pub(crate) fn seconds_of(at: Timestamp) -> f64 {
     at.seconds() as f64 + f64::from(at.nanoseconds() / 1000) / 1e6
 }
 
+/// The instants a record keeps, in a timestamp column or nested: past the last, the double
+/// nearest an instant's seconds reads back in the year 10000, which no `Timestamp` holds.
+pub(crate) const INSTANTS: &str = "0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999984Z";
+
+/// Whether the instant a record keeps of `at` reads back: whether it is within [`INSTANTS`].
+pub(crate) fn reads_back(at: Timestamp) -> bool {
+    timestamp_of(seconds_of(at)).is_some()
+}
+
+/// Why `at`, a field `name` holds, is not written.
+pub(crate) fn out_of_range(name: &str, at: Timestamp) -> String {
+    format!("field {name} holds {at}, outside the instants a record keeps, {INSTANTS}")
+}
+
 /// The instant a timestamp column holds, to the nearest microsecond: what a double keeps of the
 /// truncated instant [`seconds_of`] wrote.
 fn timestamp_of(seconds: f64) -> Option<Timestamp> {
@@ -530,7 +544,9 @@ fn cell_of<W: Walk + ?Sized>(
                 let mut sink = TreeSink::new();
                 value.walk(Flat(&mut sink))?;
                 let mut tree = sink.into_value()?;
-                instants.truncate(&mut tree);
+                instants
+                    .truncate(&mut tree)
+                    .map_err(|at| Refusal::Field(out_of_range(name, at)))?;
                 wire::to_bytes(&tree)?
             }
             None => wire::to_bytes_of(value)?,
@@ -570,7 +586,8 @@ fn cell_of<W: Walk + ?Sized>(
         (ColumnKind::Bytes, Scalar::Bytes(bytes)) => Value::Bytes(bytes),
         (ColumnKind::Bool, Scalar::Bool(flag)) => Value::from(flag),
         (ColumnKind::Timestamp, Scalar::Text(text)) => match text.parse::<Timestamp>() {
-            Ok(at) => Value::Real(seconds_of(at)),
+            Ok(at) if reads_back(at) => Value::Real(seconds_of(at)),
+            Ok(at) => return Err(Refusal::Field(out_of_range(name, at))),
             Err(_) => return Err(refused("text that is not a date-time")),
         },
         (_, other) => return Err(refused(other.what())),
@@ -843,5 +860,25 @@ impl Walker for Cell<'_> {
             Self::Bytes(bytes) => build.bytes(bytes),
             Self::Bool(value) => build.bool(value),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_instant_kept_is_the_last_that_reads_back() {
+        let last: Timestamp = INSTANTS.rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(reads_back(last));
+        assert_eq!(
+            timestamp_of(seconds_of(last)).map(|at| at.seconds()),
+            Some(last.seconds())
+        );
+        let next = Timestamp::from_unix(last.seconds(), last.nanoseconds() + 1000).unwrap();
+        assert!(!reads_back(next));
+        let first: Timestamp = INSTANTS.split(' ').next().unwrap().parse().unwrap();
+        assert!(reads_back(first));
+        assert!(Timestamp::from_unix(first.seconds() - 1, 999_999_999).is_err());
     }
 }

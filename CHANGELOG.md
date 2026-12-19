@@ -106,6 +106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   never the next one. One inside a nested field is truncated alike, where it kept its nanoseconds,
   so flattening a field no longer changes the instant it holds.
 
+- A record `Timestamp` after 9999-12-31T23:59:59.999984Z is `InvalidData` when written, naming the
+  range a record keeps, where it was written and then could not be read back.
+
 - A record table's `coqui_db_revision` defaults to 0 whether the table was made, copied or adopted
   (a made or copied one had no default), and a table a copy remade on PostgreSQL has its primary key
   named `<table>_pkey`, as a table made fresh, where it kept the name of the table it was made as.

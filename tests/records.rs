@@ -74,6 +74,7 @@ on_each_store!(
     a_declared_object_changes_only_with_the_version,
     in_select_text_stays_inside_its_parentheses,
     a_nested_timestamp_is_truncated_as_a_column_is,
+    a_timestamp_the_store_cannot_read_back_is_refused,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

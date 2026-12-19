@@ -3911,3 +3911,54 @@ pub fn a_nested_timestamp_is_truncated_as_a_column_is(maker: &dyn Maker) {
         Some(at(1_766_000_005, 123_456_000))
     );
 }
+
+pub fn a_timestamp_the_store_cannot_read_back_is_refused(maker: &dyn Maker) {
+    let table = Table::new::<Stamp>("stamp_edges").key(&["key"]);
+    let store = maker.store(&named("edges", 1, &[&table])).unwrap();
+    // 9999-12-31T23:59:59Z, the last second a timestamp has.
+    let last = 253_402_300_799;
+    for nanoseconds in [999_999_999, 999_985_000] {
+        let refused = store
+            .write(|tx| {
+                tx.insert(
+                    &table,
+                    &Stamp {
+                        key: 1,
+                        at: at(last, nanoseconds),
+                    },
+                )
+            })
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+        assert!(
+            refused.to_string().contains("9999-12-31T23:59:59.999984Z"),
+            "{refused}"
+        );
+    }
+    for (key, written, read) in [
+        (2, at(last, 999_984_000), at(last, 999_969_000)),
+        (3, at(last, 999_969_000), at(last, 999_969_000)),
+        (4, at(-62_167_219_200, 0), at(-62_167_219_200, 0)),
+    ] {
+        store
+            .write(|tx| tx.insert(&table, &Stamp { key, at: written }))
+            .unwrap();
+        let got = store
+            .read(|tx| tx.get(&table, &[Value::Int(key)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.row.at, read, "{written}");
+    }
+
+    // Nested, the same instants are refused, so flattening never meets one it cannot keep.
+    let nested = Table::new::<Stamps>("stamps").key(&["key"]);
+    let store = maker.store(&named("stamps", 1, &[&nested])).unwrap();
+    let mut late = stamps(0);
+    late.list.push(at(last, 999_985_000));
+    let refused = store.write(|tx| tx.insert(&nested, &late)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    assert!(refused.to_string().contains("field list"), "{refused}");
+    late.list.pop();
+    late.list.push(at(last, 999_984_999));
+    store.write(|tx| tx.insert(&nested, &late)).unwrap();
+}

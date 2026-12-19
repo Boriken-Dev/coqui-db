@@ -42,7 +42,9 @@ pub enum ColumnKind {
     /// An instant, kept as Unix seconds truncated to the microsecond on every store, so it reads
     /// back the same from each: a `string` of `format: date-time`, which is how a guatiao
     /// `Timestamp` describes itself. Exact to the microsecond within 2^33 seconds of 1970 (the
-    /// years 1698 to 2242), to a double's precision beyond.
+    /// years 1698 to 2242), to a double's precision beyond. An instant after
+    /// 9999-12-31T23:59:59.999984Z, here or inside a nested field, is `InvalidData` when written:
+    /// the double nearest it would read back in the year 10000.
     Timestamp,
     /// Any other shape (a struct, a list, a map, a union, any value), kept as one column of
     /// bytes in guatiao's wire encoding. An instant inside it, where its schema says so through
