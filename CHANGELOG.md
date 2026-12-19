@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Store::retire` drops a schema's tables, version and counters in one transaction, refusing tables
   that hold rows unless given `Retire::EvenWithRows`, and answers each table dropped with its rows
   (`Retired`); `RecordTx::delete_where` removes the rows a `Filter` answers, moving the table's
-  revision once; `Step::dropping` names what a copy may drop of the old table.
+  revision once, and refuses a filter of no criteria, which `RecordTx::delete_all` is for; `Step::dropping` names what a copy may drop of the old table.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,

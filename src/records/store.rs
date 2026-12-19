@@ -502,11 +502,34 @@ impl<'a> RecordTx<'a> {
     ///
     /// # Errors
     ///
-    /// `Usage`, before anything is sent, for a filter the table cannot answer, and in a read
-    /// transaction.
+    /// `Usage`, before anything is sent, for a filter the table cannot answer, for
+    /// [`Filter::all`] (the filter of no criteria, which [`delete_all`](Self::delete_all) is
+    /// for), and in a read transaction.
     pub fn delete_where<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64> {
         let def = self.def(table)?;
+        if filter.is_all() {
+            return Err(Error::usage(format!(
+                "a delete_where on table {} has no criteria and would remove every row: \
+                 delete_all removes them all",
+                def.name
+            )));
+        }
         filter.check(def)?;
+        self.removing(def, filter)
+    }
+
+    /// Removes every row of `table`, and answers how many; the revision moves as for
+    /// [`delete_where`](Self::delete_where).
+    ///
+    /// # Errors
+    ///
+    /// `Usage` in a read transaction.
+    pub fn delete_all<T>(&mut self, table: &Table<T>) -> Result<u64> {
+        let def = self.def(table)?;
+        self.removing(def, &Filter::all())
+    }
+
+    fn removing(&mut self, def: &Def, filter: &Filter) -> Result<u64> {
         self.sql
             .require_write("a record is removed in a write transaction")?;
         self.hold(def)?;

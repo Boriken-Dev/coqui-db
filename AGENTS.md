@@ -416,6 +416,7 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn update_if<T: Walk>(&mut self, table: &Table<T>, key: &[Value], revision: i64, row: &T) -> Result<i64>;
     pub fn delete<T>(&mut self, table: &Table<T>, key: &[Value]) -> Result<bool>;
     pub fn delete_where<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;   // the rows removed
+    pub fn delete_all<T>(&mut self, table: &Table<T>) -> Result<u64>;   // every row; the rows removed
     pub fn find<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
         -> Result<Vec<Stored<T>>>;
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
@@ -446,7 +447,9 @@ table, field or key column whose name starts with `coqui_db_` is refused, and a 
 A table's revision moves on once per writing transaction, at its first write, and every row the
 transaction writes carries it; a write that ends in `Conflict` may still have moved it. `delete_where`
 removes every row a filter answers (checked as for `find`, `Usage` before anything is sent) and moves
-the revision when it removed any; a keyed table's rows of one item are replaced as a set by a
+the revision when it removed any; a filter of no criteria (`Filter::all()`, which is also
+`Filter::default()`, or one `or`-ed with it) is `Usage`, so criteria that were all left out remove
+nothing, and `delete_all` removes every row; a keyed table's rows of one item are replaced as a set by a
 `delete_where` and the inserts in one transaction. `insert` is
 `Conflict` when the key is there, `update_if` when the row's revision is another or the row is gone;
 both leave the transaction usable. A key part that is a field of the record must equal the record's.

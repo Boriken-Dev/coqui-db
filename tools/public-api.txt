@@ -79,6 +79,7 @@ pub struct coqui_db::records::RecordTx<'a>
 impl<'a> coqui_db::records::RecordTx<'a>
 pub fn coqui_db::records::RecordTx<'a>::count<T>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Filter) -> coqui_db::Result<u64>
 pub fn coqui_db::records::RecordTx<'a>::delete<T>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value]) -> coqui_db::Result<bool>
+pub fn coqui_db::records::RecordTx<'a>::delete_all<T>(&mut self, &coqui_db::records::Table<T>) -> coqui_db::Result<u64>
 pub fn coqui_db::records::RecordTx<'a>::delete_where<T>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Filter) -> coqui_db::Result<u64>
 pub fn coqui_db::records::RecordTx<'a>::find<T: guatiao::value::visit::FromWalk>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Filter, &coqui_db::records::Order, usize) -> coqui_db::Result<alloc::vec::Vec<coqui_db::records::Stored<T>>>
 pub fn coqui_db::records::RecordTx<'a>::get<T: guatiao::value::visit::FromWalk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value]) -> coqui_db::Result<core::option::Option<coqui_db::records::Stored<T>>>

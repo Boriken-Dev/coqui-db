@@ -2004,7 +2004,7 @@ pub fn delete_where_counts_and_moves_the_revision_once(maker: &dyn Maker) {
     assert_eq!(unknown.kind(), ErrorKind::Usage, "{unknown}");
     assert_eq!(database.stats().statements, before, "nothing sent");
     let read_only = store
-        .read(|tx| tx.delete_where(&table, &Filter::all()))
+        .read(|tx| tx.delete_where(&table, &Filter::eq("n", 3)))
         .unwrap_err();
     assert_eq!(read_only.kind(), ErrorKind::Usage, "{read_only}");
     assert_eq!(
@@ -2536,4 +2536,45 @@ pub fn retire_refuses_while_a_table_outside_refers_to_one(maker: &dyn Maker) {
     );
     assert_eq!(rows_of(database, "child"), 1, "the child keeps its row");
     assert_eq!(rows_of(database, "prov_a"), 1);
+}
+
+pub fn delete_where_refuses_no_criteria_and_delete_all_empties(maker: &dyn Maker) {
+    let table = items();
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let database = store.database().unwrap();
+    store
+        .write(|tx| {
+            for n in 1..=3 {
+                tx.insert(&table, &item(&format!("k{n}"), n, None, "x", false, b""))?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let before = counter(database, "items");
+    for empty in [
+        Filter::all(),
+        Filter::default(),
+        Filter::all().and(Filter::all()),
+        Filter::eq("n", 1).or(Filter::all()),
+    ] {
+        let refused = store
+            .write(|tx| tx.delete_where(&table, &empty))
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+        assert!(refused.to_string().contains("delete_all"), "{refused}");
+    }
+    assert_eq!(rows_of(database, "items"), 3, "no filter removed a row");
+    assert_eq!(counter(database, "items"), before);
+
+    let read_only = store.read(|tx| tx.delete_all(&table)).unwrap_err();
+    assert_eq!(read_only.kind(), ErrorKind::Usage, "{read_only}");
+    assert_eq!(store.write(|tx| tx.delete_all(&table)).unwrap(), 3);
+    assert_eq!(rows_of(database, "items"), 0);
+    assert_eq!(counter(database, "items"), before + 1);
+    assert_eq!(store.write(|tx| tx.delete_all(&table)).unwrap(), 0);
+    assert_eq!(
+        counter(database, "items"),
+        before + 1,
+        "nothing removed, nothing moved"
+    );
 }

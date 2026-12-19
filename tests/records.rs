@@ -61,6 +61,7 @@ on_each_store!(
     a_copy_from_a_name_in_other_case_is_refused,
     a_write_whose_statement_failed_does_not_answer_ok,
     retire_refuses_while_a_table_outside_refers_to_one,
+    delete_where_refuses_no_criteria_and_delete_all_empties,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

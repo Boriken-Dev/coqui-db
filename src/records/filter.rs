@@ -131,6 +131,20 @@ impl Filter {
     pub(crate) fn check(&self, def: &Def) -> Result<()> {
         check(&self.0, def)
     }
+
+    /// Whether the filter has no criteria: [`all`](Self::all), alone or joined only with
+    /// itself, or `or`-ed with anything.
+    pub(crate) fn is_all(&self) -> bool {
+        fn all(node: &Node) -> bool {
+            match node {
+                Node::All => true,
+                Node::And(left, right) => all(left) && all(right),
+                Node::Or(left, right) => all(left) || all(right),
+                _ => false,
+            }
+        }
+        all(&self.0)
+    }
 }
 
 /// The kind of the column `name` of `def`, the revision included.
