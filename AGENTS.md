@@ -391,6 +391,7 @@ impl Filter {
     pub fn in_list<V: Into<Value>>(column: &str, values: impl IntoIterator<Item = V>) -> Filter;
     pub fn is_null(column: &str) -> Filter;
     pub fn prefix(column: &str, prefix: &str) -> Filter;           // text, case kept
+    pub fn in_select<V: Into<Value>>(column: &str, select: &str, params: impl IntoIterator<Item = V>) -> Filter;
     pub fn and(self, other: Filter) -> Filter;  pub fn or(self, other: Filter) -> Filter;
 }
 pub struct Order;   // Debug, Clone, PartialEq, Eq, Default (by key)
@@ -510,6 +511,15 @@ Filters and orders name the table's columns or `REVISION` and are checked before
 but `is_null`, `prefix` on a column that is not text. `Bool` compares as 0 and 1; `Real` and
 `Timestamp` take an `Int` too. An empty `in_list` matches nothing. `ne` and the comparisons skip
 empty columns. Ascending puts empty first, descending last; rows tie-break on the key.
+
+`in_select(column, select, params)` is SQL `column IN (select)`: a set of any size, read by the
+database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes
+the stores' parameter limits). `select` is one column of the store's SQL, run as given in the
+filter's transaction (it may read any table, record tables included); its parameters are `$1`…`$n`
+for `params`, each named and none beyond, a `$` inside a string, a quoted name or a comment being
+text (`Usage` otherwise, under either store's reading of the text), and the store numbers them after
+the rest of the filter's, so it combines with `and`, `or` and other `in_select`s. A nested column is
+`Usage`; a mistake in the query itself is the database's error.
 
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
 (serialized by an advisory lock on PostgreSQL). One database holds several schemas side by side, each

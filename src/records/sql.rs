@@ -16,6 +16,7 @@ use super::table::{ColumnKind, Def, REVISION};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
+use crate::lex::{Brackets, shift_parameters};
 use crate::transaction::Transaction;
 use crate::value::{Row, Value};
 
@@ -531,6 +532,16 @@ fn condition(def: &Def, node: &Node, dialect: Dialect, params: &mut Vec<Value>) 
                 Dialect::Postgres => format!("starts_with({}, {at})", quote(column)),
                 _ => format!("substr({}, 1, length({at})) = {at}", quote(column)),
             }
+        }
+        Node::InSelect(column, select, given) => {
+            let brackets = match dialect {
+                Dialect::Postgres => Brackets::Plain,
+                _ => Brackets::Quote,
+            };
+            let by = u64::try_from(params.len()).unwrap_or(u64::MAX);
+            let (select, _) = shift_parameters(select, brackets, by);
+            params.extend(given.iter().cloned());
+            format!("{} IN ({select})", quote(column))
         }
         Node::And(left, right) => format!(
             "({} AND {})",

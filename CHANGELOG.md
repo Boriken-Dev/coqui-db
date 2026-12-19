@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `put_at`, and a copy keeps them; `Column::is_assigned` says which column it is.
 - `Table::flatten` keeps a nested struct field as a column per field (`<column>_<field>`), so
   filters, orders and indexes reach inside it; flattening one a store holds is a copy step.
+- `Filter::in_select` answers the rows whose column is among the values an SQL query selects, its
+  parameters numbered after the filter's own, so a set of any size never crosses as parameters.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,

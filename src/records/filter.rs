@@ -11,6 +11,7 @@
 
 use super::table::{ColumnKind, Def, REVISION};
 use crate::error::{Error, Result};
+use crate::lex::{Brackets, shift_parameters};
 use crate::value::Value;
 
 /// A comparison of a column with a value.
@@ -31,6 +32,7 @@ pub(crate) enum Node {
     In(String, Vec<Value>),
     IsNull(String),
     Prefix(String, String),
+    InSelect(String, String, Vec<Value>),
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
 }
@@ -46,6 +48,8 @@ pub(crate) enum Node {
 /// takes [`is_null`](Self::is_null) only. Text and bytes compare by their bytes, the same on every
 /// store. A condition on a column is false for a row where the column is empty, except
 /// `is_null`.
+///
+/// [`in_select`](Self::in_select) asks SQL which values a column may hold.
 ///
 /// What a filter names is checked against the table before anything is sent: an unknown
 /// column, a value of another kind and `NULL` as a value are `Usage`.
@@ -117,6 +121,27 @@ impl Filter {
         Self(Node::Prefix(column.to_owned(), prefix.to_owned()))
     }
 
+    /// Rows whose `column` is one of the values the query `select` answers: SQL `column IN
+    /// (select)`, so a set of any size is never sent as parameters.
+    ///
+    /// `select` is a query of one column, written as the store's SQL reads it, with `$1`, `$2`
+    /// and on for `params`, each named at least once and none beyond (a `$` inside a string, a
+    /// quoted name or a comment is text). The store numbers them after the filter's own, so the
+    /// filter combines with any other. The text runs as given, in the transaction the filter
+    /// runs in: it may read any table, a record table included, and is never checked beyond its
+    /// parameters, so a mistake in it is the database's error. A nested column is `Usage`.
+    pub fn in_select<V: Into<Value>>(
+        column: &str,
+        select: &str,
+        params: impl IntoIterator<Item = V>,
+    ) -> Self {
+        Self(Node::InSelect(
+            column.to_owned(),
+            select.to_owned(),
+            params.into_iter().map(Into::into).collect(),
+        ))
+    }
+
     /// Rows this filter and `other` both answer.
     pub fn and(self, other: Filter) -> Self {
         Self(Node::And(Box::new(self.0), Box::new(other.0)))
@@ -175,11 +200,45 @@ fn check(node: &Node, def: &Def) -> Result<()> {
                 def.name
             ))),
         },
+        Node::InSelect(column, select, params) => {
+            if column_kind(def, column)? == ColumnKind::Nested {
+                return Err(Error::usage(format!(
+                    "table {}: a nested column takes is_null only, and {column} is one",
+                    def.name
+                )));
+            }
+            // Each store reads the text its own way; it must name its parameters under both.
+            for brackets in [Brackets::Plain, Brackets::Quote] {
+                check_parameters(def, select, params.len(), brackets)?;
+            }
+            Ok(())
+        }
         Node::And(left, right) | Node::Or(left, right) => {
             check(left, def)?;
             check(right, def)
         }
     }
+}
+
+fn check_parameters(def: &Def, select: &str, given: usize, brackets: Brackets) -> Result<()> {
+    let (_, named) = shift_parameters(select, brackets, 0);
+    let given = u64::try_from(given).unwrap_or(u64::MAX);
+    if let Some(number) = named
+        .iter()
+        .find(|number| **number == 0 || **number > given)
+    {
+        return Err(Error::usage(format!(
+            "table {}: an in_select query names ${number}, and {given} parameters are given",
+            def.name
+        )));
+    }
+    if let Some(unnamed) = (1..=given).find(|number| !named.contains(number)) {
+        return Err(Error::usage(format!(
+            "table {}: an in_select query never names ${unnamed}, which is given",
+            def.name
+        )));
+    }
+    Ok(())
 }
 
 fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {

@@ -3207,3 +3207,124 @@ fn flat_index_name(maker: &dyn Maker) -> String {
     };
     database.read_one(sql, &[]).unwrap()[0].text(0).unwrap()
 }
+
+fn job_keys(rows: &[Stored<JobV1>]) -> Vec<&str> {
+    rows.iter().map(|row| row.row.key.as_str()).collect()
+}
+
+/// A table of 75,000 keys made by SQL, more than either store takes as parameters.
+fn wanted_sql(database: &coqui_db::Database) -> &'static str {
+    match database.dialect() {
+        coqui_db::Dialect::Postgres => {
+            "CREATE TABLE wanted AS SELECT 'k' || g AS k, g AS w FROM generate_series(0, 74999) g"
+        }
+        _ => {
+            "CREATE TABLE wanted AS WITH RECURSIVE s(g) AS \
+             (SELECT 0 UNION ALL SELECT g + 1 FROM s WHERE g < 74999) \
+             SELECT 'k' || g AS k, g AS w FROM s"
+        }
+    }
+}
+
+pub fn in_select_asks_sql_for_the_values_and_composes(maker: &dyn Maker) {
+    let jobs = jobs_table("jobs");
+    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    let database = maker.database().unwrap();
+    database
+        .write(|tx| tx.batch(wanted_sql(&database)))
+        .unwrap();
+    store
+        .write(|tx| {
+            for (key, n) in [
+                ("k3", 3),
+                ("k12", 3),
+                ("k70000", 3),
+                ("k74999", 4),
+                ("x", 3),
+            ] {
+                tx.insert(&jobs, &job(key, n))?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let find = |filter: &Filter| {
+        store
+            .read(|tx| tx.find(&jobs, filter, &Order::by_key(), usize::MAX))
+            .unwrap()
+    };
+
+    let every = Filter::in_select("key", "SELECT k FROM wanted", Vec::<Value>::new());
+    assert_eq!(job_keys(&find(&every)), ["k12", "k3", "k70000", "k74999"]);
+    assert_eq!(store.read(|tx| tx.count(&jobs, &every)).unwrap(), 4);
+
+    // The filter's own value is $1 when sent; the query's $1 and $2 follow it.
+    let composed = Filter::eq("n", 3)
+        .and(Filter::in_select(
+            "key",
+            "SELECT k FROM wanted WHERE w >= $1 AND k <> $2 AND k <> '$1'",
+            [Value::Int(5), text("k12")],
+        ))
+        .or(Filter::in_list("key", ["x"]));
+    assert_eq!(job_keys(&find(&composed)), ["k70000", "x"]);
+    let twice = Filter::in_select(
+        "n",
+        "SELECT w FROM wanted WHERE w = $1 OR w = $1 + 1",
+        [Value::Int(3)],
+    )
+    .and(Filter::in_select(
+        "key",
+        "SELECT k FROM wanted WHERE w < $1",
+        [Value::Int(50_000)],
+    ));
+    assert_eq!(job_keys(&find(&twice)), ["k12", "k3"]);
+
+    let removed = store
+        .write(|tx| {
+            tx.delete_where(
+                &jobs,
+                &Filter::in_select("key", "SELECT k FROM wanted WHERE w > $1", [70_000]),
+            )
+        })
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(job_keys(&find(&every)), ["k12", "k3", "k70000"]);
+
+    for (filter, said) in [
+        (
+            Filter::in_select("key", "SELECT k FROM wanted WHERE w = $2", [1]),
+            "names $2",
+        ),
+        (
+            Filter::in_select(
+                "key",
+                "SELECT k FROM wanted WHERE w = $0",
+                Vec::<Value>::new(),
+            ),
+            "names $0",
+        ),
+        (
+            Filter::in_select("key", "SELECT k FROM wanted WHERE k = '$1'", [1]),
+            "never names $1",
+        ),
+        (
+            Filter::in_select("nope", "SELECT k FROM wanted", Vec::<Value>::new()),
+            "no column nope",
+        ),
+    ] {
+        let refused = store.read(|tx| tx.find(&jobs, &filter, &Order::by_key(), 9));
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
+        assert!(refused.to_string().contains(said), "{said}: {refused}");
+    }
+    let nest = Table::new::<Nest>("nests").key(&["key"]);
+    let store = maker.store(&named("nests", 1, &[&nest])).unwrap();
+    let refused = store
+        .read(|tx| {
+            tx.count(
+                &nest,
+                &Filter::in_select("inner", "SELECT 1", Vec::<Value>::new()),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}

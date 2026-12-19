@@ -86,9 +86,70 @@ fn dollar_quoted(sql: &str, at: usize) -> Option<usize> {
     )
 }
 
+/// `sql` with each `$n` parameter written `$(n + by)`, and the numbers it names, in order.
+///
+/// A `$` inside a string, a quoted name or a comment is text, as is one inside a dollar-quoted
+/// body on PostgreSQL (`Brackets::Plain`); SQLite (`Brackets::Quote`) has no dollar quotes. A
+/// number too large for `u64` is named as `u64::MAX`.
+#[cfg(feature = "records")]
+pub(crate) fn shift_parameters(sql: &str, brackets: Brackets, by: u64) -> (String, Vec<u64>) {
+    let mut out = String::with_capacity(sql.len());
+    let mut named = Vec::new();
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    while index < sql.len() {
+        let dollar = bytes[index] == b'$';
+        if let Some(Skipped::Quoted(end) | Skipped::Comment(end)) = skip(sql, index, brackets)
+            && (!dollar || brackets == Brackets::Plain)
+        {
+            out.push_str(&sql[index..end]);
+            index = end;
+        } else if dollar && bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
+            let digits = sql[index + 1..]
+                .find(|character: char| !character.is_ascii_digit())
+                .unwrap_or(sql.len() - index - 1);
+            let number = sql[index + 1..index + 1 + digits]
+                .parse::<u64>()
+                .unwrap_or(u64::MAX);
+            named.push(number);
+            out.push('$');
+            out.push_str(&number.saturating_add(by).to_string());
+            index += 1 + digits;
+        } else {
+            let character = sql[index..].chars().next().expect("inside the text");
+            out.push(character);
+            index += character.len_utf8();
+        }
+    }
+    (out, named)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "records")]
+    #[test]
+    fn parameters_shift_outside_strings_names_and_comments() {
+        let sql = "SELECT id FROM t WHERE a = $1 AND b = '$2' AND \"$3\" = $2 -- $4\n/* $5 */";
+        let (shifted, named) = shift_parameters(sql, Brackets::Plain, 10);
+        assert_eq!(
+            shifted,
+            "SELECT id FROM t WHERE a = $11 AND b = '$2' AND \"$3\" = $12 -- $4\n/* $5 */"
+        );
+        assert_eq!(named, [1, 2]);
+        let (shifted, named) = shift_parameters("$q$ $1 $q$ || $1 [$2]", Brackets::Plain, 1);
+        assert_eq!(
+            (shifted.as_str(), named),
+            ("$q$ $1 $q$ || $2 [$3]", vec![1, 2])
+        );
+        let (shifted, named) = shift_parameters("$q$ $1 $q$ || [$2]", Brackets::Quote, 1);
+        assert_eq!((shifted.as_str(), named), ("$q$ $2 $q$ || [$2]", vec![1]));
+        assert_eq!(
+            shift_parameters("$99999999999999999999", Brackets::Plain, 0).1,
+            [u64::MAX]
+        );
+    }
 
     fn end_of(sql: &str, brackets: Brackets) -> Option<Skipped> {
         skip(sql, 0, brackets)

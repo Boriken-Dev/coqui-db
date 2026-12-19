@@ -52,6 +52,7 @@ pub fn coqui_db::records::Filter::eq(&str, impl core::convert::Into<coqui_db::Va
 pub fn coqui_db::records::Filter::ge(&str, impl core::convert::Into<coqui_db::Value>) -> Self
 pub fn coqui_db::records::Filter::gt(&str, impl core::convert::Into<coqui_db::Value>) -> Self
 pub fn coqui_db::records::Filter::in_list<V: core::convert::Into<coqui_db::Value>>(&str, impl core::iter::traits::collect::IntoIterator<Item = V>) -> Self
+pub fn coqui_db::records::Filter::in_select<V: core::convert::Into<coqui_db::Value>>(&str, &str, impl core::iter::traits::collect::IntoIterator<Item = V>) -> Self
 pub fn coqui_db::records::Filter::is_null(&str) -> Self
 pub fn coqui_db::records::Filter::le(&str, impl core::convert::Into<coqui_db::Value>) -> Self
 pub fn coqui_db::records::Filter::lt(&str, impl core::convert::Into<coqui_db::Value>) -> Self
