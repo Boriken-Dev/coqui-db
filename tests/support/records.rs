@@ -202,6 +202,61 @@ pub fn every_column_type_round_trips(maker: &dyn Maker) {
 }
 
 #[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Stamp {
+    pub key: i64,
+    pub at: Timestamp,
+}
+
+/// The same instants read back the same on every store: each truncated to its microsecond, so
+/// the values below are what both SQLite and PostgreSQL answer.
+pub fn a_timestamp_reads_back_truncated_to_the_microsecond(maker: &dyn Maker) {
+    let table = Table::new::<Stamp>("stamps").key(&["key"]);
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let largest = (1_i64 << 33) - 1;
+    let cases = [
+        (
+            at(1_766_000_000, 123_456_789),
+            at(1_766_000_000, 123_456_000),
+        ),
+        (
+            at(1_766_000_000, 999_999_999),
+            at(1_766_000_000, 999_999_000),
+        ),
+        (at(1_766_000_000, 500), at(1_766_000_000, 0)),
+        (at(-1, 999_999_999), at(-1, 999_999_000)),
+        (at(-(1_i64 << 33) + 1, 1_999), at(-(1_i64 << 33) + 1, 1_000)),
+        (at(largest, 999_999_999), at(largest, 999_999_000)),
+    ];
+    store
+        .write(|tx| {
+            for (key, (written, _)) in (0..).zip(&cases) {
+                tx.insert(&table, &Stamp { key, at: *written })?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    for (key, (written, kept)) in (0..).zip(&cases) {
+        let read = store
+            .read(|tx| tx.get(&table, &[Value::Int(key)]))
+            .unwrap()
+            .unwrap()
+            .row
+            .at;
+        assert_eq!(read, *kept, "{written} reads back as {read}");
+        let again = store
+            .write(|tx| {
+                tx.put(&table, &Stamp { key, at: read })?;
+                tx.get(&table, &[Value::Int(key)])
+            })
+            .unwrap()
+            .unwrap()
+            .row
+            .at;
+        assert_eq!(again, read, "a truncated instant is kept as it is");
+    }
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
 pub struct Inner {
     pub name: String,
     pub weights: Vec<f64>,

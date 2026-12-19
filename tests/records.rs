@@ -28,6 +28,7 @@ macro_rules! on_each_store {
 
 on_each_store!(
     every_column_type_round_trips,
+    a_timestamp_reads_back_truncated_to_the_microsecond,
     a_nested_field_is_one_bytes_column,
     update_if_with_a_stale_revision_is_a_conflict,
     every_filter_operator_answers_the_same_rows,

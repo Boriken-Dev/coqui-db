@@ -196,13 +196,15 @@ fn kind_name(kind: ColumnKind) -> &'static str {
     }
 }
 
-/// Unix seconds as a real number, as a timestamp column keeps them.
+/// Unix seconds as a real number, as a timestamp column keeps them: the instant truncated to its
+/// microsecond, so every store reads back the same instant. A double holds a whole microsecond
+/// exactly enough to be read back within 2^33 seconds of 1970.
 pub(crate) fn seconds_of(at: Timestamp) -> f64 {
-    at.seconds() as f64 + f64::from(at.nanoseconds()) / 1e9
+    at.seconds() as f64 + f64::from(at.nanoseconds() / 1000) / 1e6
 }
 
-/// The instant a timestamp column holds, to the microsecond: what a double keeps of an instant
-/// in the years a timestamp spans.
+/// The instant a timestamp column holds, to the nearest microsecond: what a double keeps of the
+/// truncated instant [`seconds_of`] wrote.
 fn timestamp_of(seconds: f64) -> Option<Timestamp> {
     let whole = seconds.floor();
     let mut micros = ((seconds - whole) * 1e6).round();

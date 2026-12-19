@@ -437,8 +437,10 @@ value) `Nested`: one column of bytes holding guatiao's wire encoding of the fiel
 nullable when the field is nullable, or neither required nor defaulted; a field left out is written
 as its default. The schema's root is an object with properties.
 
-On SQL: `Int` is `INTEGER`/`BIGINT`, `Real` and `Timestamp` `REAL`/`DOUBLE PRECISION` (Unix seconds,
-read back to the microsecond), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
+On SQL: `Int` is `INTEGER`/`BIGINT`, `Real` and `Timestamp` `REAL`/`DOUBLE PRECISION` (Unix seconds;
+a `Timestamp` is truncated to its microsecond when written, the same on every store, so
+`Timestamp::from_unix(t.seconds(), t.nanoseconds() / 1000 * 1000)` is what reads back, exactly
+within 2^33 seconds of 1970, the years 1698 to 2242), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
 revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version,

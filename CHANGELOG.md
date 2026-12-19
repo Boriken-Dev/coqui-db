@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from a table in the database is refused; on SQLite a schema could take another's table by
   spelling it in other case, then `retire` or a copy dropped it.
 
+- A record `Timestamp` is truncated to its microsecond when written, on every store, where its
+  nanoseconds were rounded to the nearest microsecond: an instant reads back as its microsecond,
+  never the next one.
+
 - A record table's `coqui_db_revision` defaults to 0 whether the table was made, copied or adopted
   (a made or copied one had no default), and a table a copy remade on PostgreSQL has its primary key
   named `<table>_pkey`, as a table made fresh, where it kept the name of the table it was made as.
