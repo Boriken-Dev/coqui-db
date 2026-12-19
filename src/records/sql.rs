@@ -498,9 +498,19 @@ impl Migration<'_, '_> {
         if adopted {
             add_revision_columns(tx, schema)?;
         }
+        refuse_case_twins(tx, schema)?;
         add_counters(tx, schema)?;
         check_present(tx, schema)
     }
+}
+
+/// Refuses a declared table whose name differs only by letter case from a table in the
+/// database, once the steps have run (a copy may change a name's case).
+fn refuse_case_twins(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    for def in &schema.tables {
+        refuse_case_twin(tx, &def.name)?;
+    }
+    Ok(())
 }
 
 /// Makes the tables that keep each schema's version and each table's revision, where missing.
@@ -558,6 +568,7 @@ fn record(tx: &mut Transaction<'_>, name: &str, version: i64) -> Result<()> {
 
 fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     let dialect = tx.dialect();
+    refuse_case_twins(tx, schema)?;
     let tables = names(tx, &Catalog::Tables)?;
     let indexes = names(tx, &Catalog::Indexes)?;
     // A table already there under a declared name was made by someone else: it is checked
@@ -594,28 +605,32 @@ fn add_revision_columns(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Resu
 /// Gives each table its revision counter, owned by the schema, where it has none; refuses a
 /// table another schema owns.
 fn add_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
-    let owners: BTreeMap<String, String> = tx
-        .query(&format!("SELECT tbl, owner FROM {REVISIONS}"), &[])?
-        .iter()
-        .map(|row| Ok((row.text(0)?, row.text(1)?)))
-        .collect::<Result<_>>()?;
     for def in &schema.tables {
-        match owners.get(&def.name) {
-            Some(owner) if *owner != schema.name => {
-                return Err(Error::usage(format!(
-                    "table {} belongs to the record schema {owner}, and the schema {} declares \
-                     it too: a table belongs to one schema",
-                    def.name, schema.name
-                )));
-            }
-            Some(_) => {}
-            None => add_counter(tx, &def.name, &schema.name)?,
-        }
+        add_counter(tx, &def.name, &schema.name)?;
     }
     Ok(())
 }
 
+/// Every table's counter: its name as counted, and the schema that owns it.
+pub(super) fn counters(tx: &mut Transaction<'_>) -> Result<Vec<(String, String)>> {
+    tx.query(&format!("SELECT tbl, owner FROM {REVISIONS}"), &[])?
+        .iter()
+        .map(|row| Ok((row.text(0)?, row.text(1)?)))
+        .collect()
+}
+
+/// Gives `table` its counter, owned by `owner`, where it has none; refuses a table another
+/// schema owns. Names compare without letter case, as SQLite compares them, on every database.
 pub(super) fn add_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) -> Result<()> {
+    if let Some(other) = owner_of(tx, table)? {
+        if other != owner {
+            return Err(Error::usage(format!(
+                "table {table} belongs to the record schema {other}, and the schema {owner} \
+                 declares it too: a table belongs to one schema"
+            )));
+        }
+        return Ok(());
+    }
     tx.execute(
         &format!(
             "INSERT INTO {REVISIONS} (tbl, owner, revision) VALUES ($1, $2, 0) \
@@ -627,6 +642,29 @@ pub(super) fn add_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) ->
 }
 
 pub(super) fn names(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<BTreeSet<String>> {
+    Ok(spelled(tx, catalog)?
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect())
+}
+
+/// Refuses `table` when the database holds a table of that name in other letter case: SQLite
+/// takes the two for one table and PostgreSQL for two, so a name is used one way only.
+pub(super) fn refuse_case_twin(tx: &mut Transaction<'_>, table: &str) -> Result<()> {
+    match spelled(tx, &Catalog::Tables)?
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(table) && name != table)
+    {
+        Some(twin) => Err(Error::usage(format!(
+            "table {table} differs only by letter case from table {twin} in the database: name \
+             a table one way"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The names a catalog holds, as the database spells them.
+pub(super) fn spelled(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<Vec<String>> {
     let sql = match (tx.dialect(), catalog) {
         (Dialect::Postgres, Catalog::Tables) => {
             "SELECT c.relname::text FROM pg_catalog.pg_class c \
@@ -641,10 +679,7 @@ pub(super) fn names(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<BTree
         (_, Catalog::Tables) => "SELECT name FROM sqlite_master WHERE type = 'table'",
         (_, Catalog::Indexes) => "SELECT name FROM sqlite_master WHERE type = 'index'",
     };
-    tx.query(sql, &[])?
-        .iter()
-        .map(|row| row.text(0).map(|name| name.to_ascii_lowercase()))
-        .collect()
+    tx.query(sql, &[])?.iter().map(|row| row.text(0)).collect()
 }
 
 /// A column as the database keeps it.
@@ -838,14 +873,12 @@ fn refuse_others(tx: &mut Transaction<'_>, schema: &RecordSchema, step: &Step) -
     Ok(())
 }
 
-/// The schema that owns `table`, if one does.
-fn owner_of(tx: &mut Transaction<'_>, table: &str) -> Result<Option<String>> {
-    tx.query_opt(
-        &format!("SELECT owner FROM {REVISIONS} WHERE tbl = $1"),
-        &[Value::from(table)],
-    )?
-    .map(|row| row.text(0))
-    .transpose()
+/// The schema that owns `table`, its name compared without letter case, if one does.
+pub(super) fn owner_of(tx: &mut Transaction<'_>, table: &str) -> Result<Option<String>> {
+    Ok(counters(tx)?
+        .into_iter()
+        .find(|(counted, _)| counted.eq_ignore_ascii_case(table))
+        .map(|(_, owner)| owner))
 }
 
 /// Adds column `index` of `def`, the rows already there taking its default.

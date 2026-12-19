@@ -66,6 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: table names compare without letter case in every check of ownership, step, copy and
+  `retire`, on both databases, and a declared name or a copy's source that differs only by case
+  from a table in the database is refused; on SQLite a schema could take another's table by
+  spelling it in other case, then `retire` or a copy dropped it.
+
 - A record table's `coqui_db_revision` defaults to 0 whether the table was made, copied or adopted
   (a made or copied one had no default), and a table a copy remade on PostgreSQL has its primary key
   named `<table>_pkey`, as a table made fresh, where it kept the name of the table it was made as.

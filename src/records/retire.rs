@@ -5,7 +5,7 @@
 //! Retiring a record schema: its tables dropped and its bookkeeping removed, as an explicit act
 //! and never as a step.
 
-use super::sql::{Catalog, REVISIONS, VERSION_TABLE, names, quote};
+use super::sql::{Catalog, REVISIONS, VERSION_TABLE, counters, names, quote, spelled};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
@@ -44,21 +44,41 @@ pub(super) fn retire(database: &Database, name: &str, rows: Retire) -> Result<Ve
         if !tables.contains(VERSION_TABLE) || !tables.contains(REVISIONS) {
             return Ok(Vec::new());
         }
-        let owned: Vec<String> = tx
-            .query(
-                &format!("SELECT tbl FROM {REVISIONS} WHERE owner = $1 ORDER BY tbl"),
-                &[Value::from(name)],
-            )?
-            .iter()
-            .map(|row| row.text(0))
-            .collect::<Result<_>>()?;
+        let counted = counters(tx)?;
+        let mut owned: Vec<String> = Vec::new();
+        for (table, owner) in &counted {
+            if owner != name {
+                continue;
+            }
+            // Names compare without letter case, as SQLite compares them: a table counted for
+            // another schema in other case is that schema's on SQLite, so nothing is dropped.
+            if let Some((_, other)) = counted
+                .iter()
+                .find(|(twin, by)| by != name && twin.eq_ignore_ascii_case(table))
+            {
+                return Err(Error::usage(format!(
+                    "the record schema {name} is not retired: its table {table} is also counted \
+                     for the record schema {other}, in other letter case"
+                )));
+            }
+            owned.push(table.clone());
+        }
+        owned.sort();
+        let spelled = spelled(tx, &Catalog::Tables)?;
+        let mut present = Vec::new();
+        for table in owned {
+            if spelled.contains(&table) {
+                present.push(table);
+            } else if let Some(twin) = spelled.iter().find(|t| t.eq_ignore_ascii_case(&table)) {
+                return Err(Error::usage(format!(
+                    "the record schema {name} is not retired: it counts table {table}, and the \
+                     database holds {twin}, which differs only by letter case"
+                )));
+            }
+            // Otherwise the counter outlived its table (a step dropped it): nothing to drop.
+        }
         let mut retired = Vec::new();
-        // A counter may outlive its table (a step dropped it): only a table that is there is
-        // counted and dropped.
-        for table in owned
-            .into_iter()
-            .filter(|table| tables.contains(&table.to_ascii_lowercase()))
-        {
+        for table in present {
             if tx.dialect() == Dialect::Postgres {
                 // No writer adds a row between the count and the drop.
                 tx.batch(&format!(

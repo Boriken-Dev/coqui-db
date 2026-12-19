@@ -468,7 +468,10 @@ empty columns. Ascending puts empty first, descending last; rows tie-break on th
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
 (serialized by an advisory lock on PostgreSQL). One database holds several schemas side by side, each
 with its own version under its name; a table belongs to the schema that made or adopted it, and
-another schema declaring it is `Usage`.
+another schema declaring it is `Usage`. Table names compare without letter case wherever the store
+compares them (owners, steps, copies, `retire`), as SQLite compares them, on both databases: a
+declared table, or a copy's `from`, whose name differs only by case from a table in the database is
+`Usage` and changes nothing.
 
 `attach` brings another schema up to date on the store's database as `with_database` does, and makes
 its tables usable from the store's transactions, so one `write` changes tables of several schemas
@@ -494,7 +497,9 @@ transaction: each moves a table's revision at its own first write to the table. 
 work again on `Contended`; that is `Store::write`'s.
 
 `retire(name, rows)` drops every table the database records as the schema `name`'s (by its counters'
-owner, never by name), with its rows, and removes its version and counters, in one transaction; it
+owner, never by name; a counted name another schema also counts, or one the database spells in
+other letter case, is `Usage` and nothing is dropped), with its rows, and removes its version and
+counters, in one transaction; it
 answers each table dropped with the rows it held, by name. `Retire::IfEmpty` refuses (`Usage`,
 naming each table that holds rows, nothing dropped) unless every table is empty;
 `Retire::EvenWithRows` drops them whatever they hold. A schema this store opened or attached is
@@ -539,8 +544,8 @@ Limits:
   (15 s by default), then fails `TimedOut`.
 - A write that ends in `Conflict` may still move the table's counter, so a reader of changes takes
   the counter, not the highest row revision, as its cursor.
-- Table names: a schema's own tables are found by their exact name, the database's catalog without
-  case, so declare a name as the database spells it.
+- Table names: declare a name as the database spells it; one that differs from it only by letter
+  case is refused rather than taken for it.
 - `COLLATE "C"` is on the tables the store makes; an adopted table needs it already (on PostgreSQL).
 - Keys are `&[Value]`, checked when used, not by the compiler.
 - A column's default text with a NUL cannot be added to existing rows on SQLite.

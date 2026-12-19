@@ -152,9 +152,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// `Usage` for a schema this store has open or attached, and, under [`Retire::IfEmpty`], for
-    /// a schema whose tables hold rows, naming each with its count, nothing dropped; what the
-    /// database fails with otherwise.
+    /// `Usage` for a schema this store has open or attached, for a table counted for another
+    /// schema too or spelled by the database in other letter case, and, under
+    /// [`Retire::IfEmpty`], for a schema whose tables hold rows, naming each with its count,
+    /// nothing dropped; what the database fails with otherwise.
     pub fn retire(&self, name: &str, rows: Retire) -> Result<Vec<Retired>> {
         if self.schemas.iter().any(|open| open.name == name) {
             return Err(Error::usage(format!(

@@ -2212,3 +2212,116 @@ pub fn a_copy_refuses_to_drop_what_the_old_table_held(maker: &dyn Maker) {
         .unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
 }
+
+/// The rows of `table`, counted by SQL.
+fn rows_of(database: &coqui_db::Database, table: &str) -> i64 {
+    number(database, &format!("SELECT count(*) FROM \"{table}\""), &[])
+}
+
+pub fn a_name_in_other_case_is_not_another_table(maker: &dyn Maker) {
+    let core_jobs = jobs_table("Jobs");
+    let store = maker
+        .store(&named("core", 1, &[&core_jobs]))
+        .expect("core opens");
+    store
+        .write(|tx| tx.insert(&core_jobs, &job("a", 1)))
+        .unwrap();
+    let database = store.database().unwrap();
+
+    let prov = named("prov", 1, &[&jobs_table("jobs")]);
+    let refused = maker.store(&prov).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("Jobs"), "{refused}");
+    let mut bystander = maker
+        .store(&named("bystander", 1, &[&jobs_table("bystander_jobs")]))
+        .unwrap();
+    let refused = bystander.attach(&prov).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+
+    assert_eq!(
+        number(
+            database,
+            "SELECT count(*) FROM coqui_db_revisions WHERE owner = 'prov'",
+            &[]
+        ),
+        0,
+        "prov counts no table"
+    );
+    assert_eq!(
+        store
+            .read(|tx| tx.count(&core_jobs, &Filter::all()))
+            .unwrap(),
+        1,
+        "core keeps its row"
+    );
+}
+
+pub fn retire_never_drops_a_table_counted_for_another_schema_in_other_case(maker: &dyn Maker) {
+    let core_jobs = jobs_table("Jobs");
+    let store = maker
+        .store(&named("core", 1, &[&core_jobs]))
+        .expect("core opens");
+    store
+        .write(|tx| tx.insert(&core_jobs, &job("a", 1)))
+        .unwrap();
+    let database = store.database().unwrap();
+    // What an earlier release let a second schema record beside core's table.
+    database
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO coqui_db_revisions (tbl, owner, revision) VALUES ('jobs', 'prov', 0)",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO coqui_db_schema (name, version) VALUES ('prov', 1)",
+                &[],
+            )
+        })
+        .unwrap();
+
+    for rows in [Retire::IfEmpty, Retire::EvenWithRows] {
+        let refused = store.retire("prov", rows).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    }
+    assert!(table_names(database).contains("jobs"));
+    assert_eq!(rows_of(database, "Jobs"), 1, "core's table keeps its row");
+    assert_eq!(
+        store
+            .read(|tx| tx.count(&core_jobs, &Filter::all()))
+            .unwrap(),
+        1
+    );
+}
+
+pub fn a_copy_from_a_name_in_other_case_is_refused(maker: &dyn Maker) {
+    let core_tasks = jobs_table("core_tasks");
+    let store = maker
+        .store(&named("core", 1, &[&core_tasks]))
+        .expect("core opens");
+    store
+        .write(|tx| tx.insert(&core_tasks, &job("a", 1)))
+        .unwrap();
+    let database = store.database().unwrap();
+
+    let thief = RecordSchema::builder("thief", 2)
+        .existing(1, &["CORE_TASKS"])
+        .table(&jobs_table("thief_tasks"))
+        .step(2, Step::copy(&jobs_table("CORE_TASKS"), "thief_tasks", Ok))
+        .build()
+        .unwrap();
+    let refused = maker.store(&thief).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+
+    let tables = table_names(database);
+    assert!(tables.contains("core_tasks"), "{tables:?}");
+    assert!(!tables.contains("thief_tasks"), "{tables:?}");
+    assert_eq!(rows_of(database, "core_tasks"), 1, "core keeps its row");
+    assert_eq!(
+        number(
+            database,
+            "SELECT count(*) FROM coqui_db_schema WHERE name = 'thief'",
+            &[]
+        ),
+        0
+    );
+}

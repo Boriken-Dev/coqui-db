@@ -7,8 +7,8 @@
 
 use super::row::{self, KeyGiven};
 use super::sql::{
-    Catalog, REVISIONS, add_counter, bump, create_indexes, create_table, insert, made_name, names,
-    quote,
+    Catalog, REVISIONS, add_counter, bump, counters, create_indexes, create_table, insert,
+    made_name, names, quote, refuse_case_twin,
 };
 use super::table::Def;
 use crate::dialect::Dialect;
@@ -46,6 +46,7 @@ pub(super) fn copy(
             ),
         ));
     }
+    refuse_case_twin(tx, &from.name)?;
     refuse_losses(tx, from, into, dropping)?;
     let in_place = from.name.eq_ignore_ascii_case(&into.name)
         || !tables.contains(&into.name.to_ascii_lowercase());
@@ -91,11 +92,16 @@ pub(super) fn copy(
         }
     }
     tx.batch(&format!("DROP TABLE {}", quote(&from.name)))?;
-    if from.name != into.name {
-        tx.execute(
-            &format!("DELETE FROM {REVISIONS} WHERE tbl = $1 AND owner = $2"),
-            &[Value::from(from.name.as_str()), Value::from(owner)],
-        )?;
+    if !from.name.eq_ignore_ascii_case(&into.name) {
+        for (counted, _) in counters(tx)?
+            .into_iter()
+            .filter(|(counted, by)| counted.eq_ignore_ascii_case(&from.name) && by == owner)
+        {
+            tx.execute(
+                &format!("DELETE FROM {REVISIONS} WHERE tbl = $1"),
+                &[Value::from(counted.as_str())],
+            )?;
+        }
     }
     if in_place {
         tx.batch(&format!(
