@@ -34,6 +34,8 @@ on_each_store!(
     a_flattened_field_is_a_column_per_field,
     turning_flatten_on_and_off_is_a_copy_step,
     in_select_asks_sql_for_the_values_and_composes,
+    a_partial_index_holds_the_rows_its_filter_answers,
+    declared_objects_are_made_at_open_and_outlive_a_copy,
     a_nested_field_is_one_bytes_column,
     update_if_with_a_stale_revision_is_a_conflict,
     every_filter_operator_answers_the_same_rows,

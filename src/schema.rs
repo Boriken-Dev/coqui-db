@@ -66,7 +66,7 @@ impl Text {
         }
     }
 
-    fn for_dialect(&self, dialect: Dialect) -> Option<&str> {
+    pub(crate) fn for_dialect(&self, dialect: Dialect) -> Option<&str> {
         match dialect {
             Dialect::Sqlite => self.sqlite.as_deref().or(self.shared.as_deref()),
             Dialect::Postgres => self.postgres.as_deref().or(self.shared.as_deref()),

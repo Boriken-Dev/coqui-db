@@ -12,11 +12,12 @@ use super::copy;
 use super::filter::{Filter, Node, Op, Order, column_kind};
 use super::row;
 use super::schema::{RecordSchema, Step, StepKind};
-use super::table::{ColumnKind, Def, REVISION};
+use super::table::{ColumnKind, Def, Index, REVISION};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::lex::{Brackets, shift_parameters};
+use crate::schema::parse::Made;
 use crate::transaction::Transaction;
 use crate::value::{Row, Value};
 
@@ -100,10 +101,29 @@ pub(super) fn made_name(prefix: &str, parts: &[&str]) -> String {
     format!("{prefix}{hash:016x}")
 }
 
-fn index_name(def: &Def, index: &[usize]) -> String {
+/// The name of `index` of `def`. A partial index's name holds its rows' condition, as SQLite
+/// writes it, so a changed condition is another index.
+pub(super) fn index_name(def: &Def, index: &Index) -> String {
     let mut parts = vec![def.name.as_str()];
-    parts.extend(index.iter().map(|column| def.columns[*column].name()));
+    parts.extend(
+        index
+            .columns
+            .iter()
+            .map(|column| def.columns[*column].name()),
+    );
+    let only = index
+        .only
+        .as_ref()
+        .map(|only| written(def, only, Dialect::Sqlite));
+    if let Some(only) = &only {
+        parts.extend(["where", only]);
+    }
     made_name("coqui_ix_", &parts)
+}
+
+/// `node` as SQL with its values written in place, as an index's condition holds them.
+pub(super) fn written(def: &Def, node: &Node, dialect: Dialect) -> String {
+    render(def, node, dialect, &mut Place::Written)
 }
 
 pub(super) fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
@@ -164,11 +184,15 @@ pub(super) fn create_indexes(
             continue;
         }
         let columns: Vec<String> = index
+            .columns
             .iter()
             .map(|column| quote(def.columns[*column].name()))
             .collect();
+        let only = index.only.as_ref().map_or_else(String::new, |only| {
+            format!(" WHERE {}", written(def, only, tx.dialect()))
+        });
         tx.batch(&format!(
-            "CREATE INDEX IF NOT EXISTS {} ON {} ({})",
+            "CREATE INDEX IF NOT EXISTS {} ON {} ({}){only}",
             quote(&name),
             quote(&def.name),
             columns.join(", ")
@@ -496,17 +520,58 @@ pub(crate) fn count(sql: &mut dyn Sql, def: &Def, filter: &Filter) -> Result<u64
 
 /// A checked filter as SQL, its values pushed onto `params`.
 fn condition(def: &Def, node: &Node, dialect: Dialect, params: &mut Vec<Value>) -> String {
-    let mut place = |value: &Value, column: &str| {
-        let real = matches!(
-            column_kind(def, column),
-            Ok(ColumnKind::Real | ColumnKind::Timestamp)
-        );
-        params.push(match value {
-            Value::Int(number) if real => Value::Real(*number as f64),
+    render(def, node, dialect, &mut Place::Sent(params))
+}
+
+/// Where a filter's values go: sent as parameters, or written into the text.
+enum Place<'a> {
+    Sent(&'a mut Vec<Value>),
+    Written,
+}
+
+impl Place<'_> {
+    /// The text that stands for `value` of a column of kind `kind`.
+    fn put(&mut self, value: &Value, kind: ColumnKind, dialect: Dialect) -> String {
+        let value = match value {
+            Value::Int(number) if matches!(kind, ColumnKind::Real | ColumnKind::Timestamp) => {
+                Value::Real(*number as f64)
+            }
             other => other.clone(),
-        });
-        format!("${}", params.len())
-    };
+        };
+        match self {
+            Place::Sent(params) => {
+                params.push(value);
+                format!("${}", params.len())
+            }
+            Place::Written => literal(&value, kind, dialect),
+        }
+    }
+}
+
+/// `value` written as SQL. A number that is not finite was refused when the index was declared.
+fn literal(value: &Value, kind: ColumnKind, dialect: Dialect) -> String {
+    let postgres = dialect == Dialect::Postgres;
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Int(flag) if kind == ColumnKind::Bool && postgres => {
+            if *flag == 0 { "FALSE" } else { "TRUE" }.to_owned()
+        }
+        Value::Int(number) => number.to_string(),
+        Value::Real(number) => format!("{number:?}"),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Bytes(bytes) => {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            if postgres {
+                format!("'\\x{hex}'::bytea")
+            } else {
+                format!("X'{hex}'")
+            }
+        }
+    }
+}
+
+fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>) -> String {
+    let kind = |column: &str| column_kind(def, column).unwrap_or(ColumnKind::Nested);
     match node {
         Node::All => "1 = 1".to_owned(),
         Node::Compare(column, op, value) => {
@@ -518,16 +583,23 @@ fn condition(def: &Def, node: &Node, dialect: Dialect, params: &mut Vec<Value>) 
                 Op::Gt => ">",
                 Op::Ge => ">=",
             };
-            format!("{} {op} {}", quote(column), place(value, column))
+            format!(
+                "{} {op} {}",
+                quote(column),
+                place.put(value, kind(column), dialect)
+            )
         }
         Node::In(_, values) if values.is_empty() => "1 = 0".to_owned(),
         Node::In(column, values) => {
-            let places: Vec<String> = values.iter().map(|value| place(value, column)).collect();
+            let places: Vec<String> = values
+                .iter()
+                .map(|value| place.put(value, kind(column), dialect))
+                .collect();
             format!("{} IN ({})", quote(column), places.join(", "))
         }
         Node::IsNull(column) => format!("{} IS NULL", quote(column)),
         Node::Prefix(column, prefix) => {
-            let at = place(&Value::from(prefix.as_str()), column);
+            let at = place.put(&Value::from(prefix.as_str()), ColumnKind::Text, dialect);
             match dialect {
                 Dialect::Postgres => format!("starts_with({}, {at})", quote(column)),
                 _ => format!("substr({}, 1, length({at})) = {at}", quote(column)),
@@ -538,6 +610,10 @@ fn condition(def: &Def, node: &Node, dialect: Dialect, params: &mut Vec<Value>) 
                 Dialect::Postgres => Brackets::Plain,
                 _ => Brackets::Quote,
             };
+            // Refused in an index, the one place values are written.
+            let Place::Sent(params) = place else {
+                return "1 = 0".to_owned();
+            };
             let by = u64::try_from(params.len()).unwrap_or(u64::MAX);
             let (select, _) = shift_parameters(select, brackets, by);
             params.extend(given.iter().cloned());
@@ -545,13 +621,13 @@ fn condition(def: &Def, node: &Node, dialect: Dialect, params: &mut Vec<Value>) 
         }
         Node::And(left, right) => format!(
             "({} AND {})",
-            condition(def, left, dialect, params),
-            condition(def, right, dialect, params)
+            render(def, left, dialect, place),
+            render(def, right, dialect, place)
         ),
         Node::Or(left, right) => format!(
             "({} OR {})",
-            condition(def, left, dialect, params),
-            condition(def, right, dialect, params)
+            render(def, left, dialect, place),
+            render(def, right, dialect, place)
         ),
     }
 }
@@ -576,6 +652,8 @@ pub(super) enum Catalog {
     Indexes,
     /// PostgreSQL's sequences; SQLite has none.
     Sequences,
+    /// Views, PostgreSQL's materialized ones included.
+    Views,
 }
 
 impl Migration<'_, '_> {
@@ -631,6 +709,7 @@ impl Migration<'_, '_> {
         }
         refuse_case_twins(tx, schema)?;
         add_counters(tx, schema)?;
+        make_objects(tx, schema)?;
         check_present(tx, schema)
     }
 }
@@ -640,6 +719,26 @@ impl Migration<'_, '_> {
 fn refuse_case_twins(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     for def in &schema.tables {
         refuse_case_twin(tx, &def.name)?;
+    }
+    Ok(())
+}
+
+/// Makes each index and view the schema declares that the database has none of the name of.
+fn make_objects(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    let statements = schema.objects.of(tx.dialect());
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let indexes = names(tx, &Catalog::Indexes)?;
+    let views = names(tx, &Catalog::Views)?;
+    for statement in statements {
+        let present = match statement.made {
+            Made::Index => &indexes,
+            _ => &views,
+        };
+        if !present.contains(&statement.creates) {
+            tx.batch(&statement.text)?;
+        }
     }
     Ok(())
 }
@@ -712,6 +811,7 @@ fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     }
     record(tx, &schema.name, schema.version)?;
     add_counters(tx, schema)?;
+    make_objects(tx, schema)?;
     check_present(tx, schema)
 }
 
@@ -812,6 +912,12 @@ pub(super) fn spelled(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<Vec
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = current_schema() AND c.relkind = 'S'"
         }
+        (Dialect::Postgres, Catalog::Views) => {
+            "SELECT c.relname::text FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = current_schema() AND c.relkind IN ('v', 'm')"
+        }
+        (_, Catalog::Views) => "SELECT name FROM sqlite_master WHERE type = 'view'",
         (_, Catalog::Sequences) => "SELECT name FROM sqlite_master WHERE 0 = 1",
         (_, Catalog::Tables) => "SELECT name FROM sqlite_master WHERE type = 'table'",
         (_, Catalog::Indexes) => "SELECT name FROM sqlite_master WHERE type = 'index'",
@@ -984,6 +1090,7 @@ fn run_step(
             &schema.name,
             convert.as_ref(),
             dropping,
+            schema.objects.of(dialect),
         ),
         StepKind::Refused(reason) => Err(Error::usage(reason.clone())),
     }
@@ -1143,9 +1250,16 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
         }
         for index in &def.indexes {
             if !indexes.contains(&index_name(def, index)) {
-                let names: Vec<&str> = index.iter().map(|c| def.columns[*c].name()).collect();
+                let names: Vec<&str> = index
+                    .columns
+                    .iter()
+                    .map(|c| def.columns[*c].name())
+                    .collect();
+                let only = index.only.as_ref().map_or_else(String::new, |only| {
+                    format!(" where {}", written(def, only, dialect))
+                });
                 lacking.push(format!(
-                    "the index on {} of table {}",
+                    "the index on {}{only} of table {}",
                     names.join(", "),
                     def.name
                 ));

@@ -6,7 +6,7 @@ use coqui_db::records::{
     Assigned, ColumnKind, Filter, Order, REVISION, RecordSchema, RecordTx, Retire, Step, Store,
     Stored, Table,
 };
-use coqui_db::{Error, ErrorKind, Settings, Value};
+use coqui_db::{Error, ErrorKind, Settings, Text, Value};
 use guatiao::schema::SchemaRef;
 use guatiao::{FromValue, List, Map, MapError, Schema, Timestamp, ToValue};
 
@@ -3327,4 +3327,319 @@ pub fn in_select_asks_sql_for_the_values_and_composes(maker: &dyn Maker) {
         })
         .unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}
+
+/// The indexes of `table` that hold some rows only, as `(name, definition)`.
+fn partial_indexes(database: &coqui_db::Database, table: &str) -> Vec<(String, String)> {
+    let sql = match database.dialect() {
+        coqui_db::Dialect::Postgres => {
+            // pg_get_indexdef only of this schema's rows: another test's table may be going.
+            "SELECT i.relname::text, pg_get_indexdef(i.oid) FROM pg_catalog.pg_index x \
+             JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid \
+             JOIN pg_catalog.pg_class t ON t.oid = x.indrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = current_schema() AND t.relname::text = $1 \
+             AND x.indpred IS NOT NULL ORDER BY 1"
+        }
+        _ => {
+            "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = $1 \
+             AND sql LIKE '% WHERE %' ORDER BY 1"
+        }
+    };
+    database
+        .read_one(sql, &[text(table)])
+        .unwrap()
+        .iter()
+        .map(|row| (row.text(0).unwrap(), row.text(1).unwrap()))
+        .collect()
+}
+
+/// The plan the database makes for `query`, as one text; PostgreSQL is told to avoid reading a
+/// whole table, which a table this small would otherwise be.
+fn plan(database: &coqui_db::Database, query: &str) -> String {
+    database
+        .write(|tx| {
+            let lines = match tx.dialect() {
+                coqui_db::Dialect::Postgres => {
+                    tx.batch("SET LOCAL enable_seqscan = off")?;
+                    tx.query(&format!("EXPLAIN {query}"), &[])?
+                        .iter()
+                        .map(|row| row.text(0))
+                        .collect::<coqui_db::Result<Vec<String>>>()?
+                }
+                _ => tx
+                    .query(&format!("EXPLAIN QUERY PLAN {query}"), &[])?
+                    .iter()
+                    .map(|row| row.text(3))
+                    .collect::<coqui_db::Result<Vec<String>>>()?,
+            };
+            Ok::<_, Error>(lines.join("\n"))
+        })
+        .unwrap()
+}
+
+fn partial_items(only: &Filter) -> Table<Item> {
+    Table::new::<Item>("items")
+        .key(&["key"])
+        .index_where(&["n"], only)
+        .index_where(
+            &["name"],
+            &Filter::prefix("name", "it's")
+                .and(Filter::gt("x", 1))
+                .or(Filter::eq("blob", &[1u8, 0xff][..]).and(Filter::lt("at", -2.5))),
+        )
+}
+
+pub fn a_partial_index_holds_the_rows_its_filter_answers(maker: &dyn Maker) {
+    let table = partial_items(&Filter::eq("flag", false));
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let database = maker.database().unwrap();
+    let partial = partial_indexes(&database, "items");
+    assert_eq!(partial.len(), 2, "{partial:?}");
+    let (on_n, definition) = partial
+        .iter()
+        .find(|(_, definition)| definition.contains("flag"))
+        .cloned()
+        .expect("the index on n");
+    assert!(definition.contains("WHERE"), "{definition}");
+    store
+        .write(|tx| {
+            for (key, n, flag) in [("a", 1, false), ("b", 7, false), ("c", 9, true)] {
+                tx.insert(&table, &item(key, n, Some(2.0), "it's", flag, &[1]))?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let found = store
+        .read(|tx| {
+            tx.find(
+                &table,
+                &Filter::eq("flag", false).and(Filter::gt("n", 5)),
+                &Order::by_key(),
+                9,
+            )
+        })
+        .unwrap();
+    assert_eq!(keys(&found), ["b"]);
+    let flag = match database.dialect() {
+        coqui_db::Dialect::Postgres => "FALSE",
+        _ => "0",
+    };
+    let plan = plan(
+        &database,
+        &format!("SELECT \"key\" FROM items WHERE \"flag\" = {flag} AND \"n\" > 5"),
+    );
+    assert!(plan.contains(&on_n), "the plan uses {on_n}: {plan}");
+    drop(store);
+    maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the same schema opens again");
+
+    let other = partial_items(&Filter::eq("flag", true));
+    let refused = maker.store(&schema_of(2, &[&other])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    assert!(refused.to_string().contains("where"), "{refused}");
+    let added = RecordSchema::builder("test", 2)
+        .table(&other)
+        .step(2, Step::add_index("items", &["n"]))
+        .build()
+        .unwrap();
+    maker.store(&added).expect("a step adds the changed index");
+    assert_eq!(partial_indexes(&database, "items").len(), 3);
+
+    // A copy carries the indexes both tables declare, and refuses to lose the one only the
+    // old table had.
+    let carried = RecordSchema::builder("test", 3)
+        .table(&other)
+        .step(3, Step::copy(&other, "items", Ok))
+        .build()
+        .unwrap();
+    let refused = maker.store(&carried).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains(&on_n), "{refused}");
+    let carried = RecordSchema::builder("test", 3)
+        .table(&other)
+        .step(3, Step::copy(&other, "items", Ok).dropping(&[&on_n]))
+        .build()
+        .unwrap();
+    let store = maker
+        .store(&carried)
+        .expect("the copy carries the declared indexes");
+    assert_eq!(partial_indexes(&database, "items").len(), 2);
+    assert_eq!(
+        store
+            .read(|tx| tx.count(&other, &Filter::eq("flag", true)))
+            .unwrap(),
+        1
+    );
+
+    for (only, said) in [
+        (
+            Filter::in_select("n", "SELECT 1", Vec::<Value>::new()),
+            "in_select",
+        ),
+        (Filter::gt("x", f64::NAN), "NaN"),
+        (Filter::eq("nope", 1), "nope"),
+        (Filter::eq("name", "a\0b"), "NUL"),
+    ] {
+        let refused = RecordSchema::builder("test", 1)
+            .table(&Table::new::<Item>("items").index_where(&["n"], &only))
+            .build()
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
+        assert!(refused.to_string().contains(said), "{said}: {refused}");
+    }
+}
+
+fn job_objects() -> Text {
+    Text::new()
+        .sqlite(
+            "CREATE VIEW IF NOT EXISTS big_jobs AS SELECT \"key\", n FROM jobs WHERE n > 1; \
+             CREATE VIEW IF NOT EXISTS big_job_keys AS SELECT \"key\" FROM big_jobs",
+        )
+        .postgres(
+            "CREATE OR REPLACE VIEW big_jobs AS SELECT \"key\", n FROM jobs WHERE n > 1; \
+             CREATE OR REPLACE VIEW big_job_keys AS SELECT \"key\" FROM big_jobs; \
+             CREATE INDEX IF NOT EXISTS jobs_key_words ON jobs \
+             USING gin (to_tsvector('simple', \"key\"))",
+        )
+}
+
+fn big_job_keys(database: &coqui_db::Database) -> Vec<String> {
+    database
+        .read_one("SELECT \"key\" FROM big_job_keys ORDER BY 1", &[])
+        .unwrap()
+        .iter()
+        .map(|row| row.text(0).unwrap())
+        .collect()
+}
+
+/// Whether the GIN index on the jobs' words is there and a search of them uses it.
+fn words_index_used(database: &coqui_db::Database) -> bool {
+    let plan = plan(
+        database,
+        "SELECT \"key\" FROM jobs WHERE to_tsvector('simple', \"key\") @@ to_tsquery('simple', 'b')",
+    );
+    plan.contains("jobs_key_words")
+}
+
+pub fn declared_objects_are_made_at_open_and_outlive_a_copy(maker: &dyn Maker) {
+    let database = maker.database().unwrap();
+    let postgres = database.dialect() == coqui_db::Dialect::Postgres;
+    let v1 = jobs_table("jobs");
+    let schema = RecordSchema::builder("test", 1)
+        .table(&v1)
+        .objects(job_objects())
+        .build()
+        .unwrap();
+    let store = maker
+        .store(&schema)
+        .expect("the objects are made with the tables");
+    store
+        .write(|tx| {
+            for (key, n) in [("a", 1), ("b", 2), ("c", 3)] {
+                tx.insert(&v1, &job(key, n))?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    assert_eq!(big_job_keys(&database), ["b", "c"]);
+    if postgres {
+        assert!(words_index_used(&database), "the GIN index serves a search");
+    }
+    drop(store);
+
+    // A copy remakes the table under the views and its index; the store makes them again.
+    let v2 = Table::new::<JobV2>("jobs").key(&["key"]);
+    let schema = RecordSchema::builder("test", 2)
+        .table(&v2)
+        .objects(job_objects())
+        .step(2, Step::copy(&v1, "jobs", Ok))
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).expect("the copy outlives the objects");
+    assert_eq!(big_job_keys(&database), ["b", "c"]);
+    if postgres {
+        assert!(words_index_used(&database), "the GIN index is made again");
+    }
+    store
+        .write(|tx| {
+            tx.insert(
+                &v2,
+                &JobV2 {
+                    key: "d".to_owned(),
+                    n: 4,
+                    m: 0,
+                    note: None,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(big_job_keys(&database), ["b", "c", "d"]);
+    drop(store);
+
+    // A view the schema does not declare stops a copy until the step lets it go.
+    database
+        .write(|tx| tx.batch("CREATE VIEW stray AS SELECT \"key\" FROM jobs"))
+        .unwrap();
+    let again = |dropping: &[&str]| {
+        RecordSchema::builder("test", 3)
+            .table(&v2)
+            .objects(job_objects())
+            .step(3, Step::copy(&v2, "jobs", Ok).dropping(dropping))
+            .build()
+            .unwrap()
+    };
+    let refused = maker.store(&again(&[])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("view stray"), "{refused}");
+    assert!(!refused.to_string().contains("big_jobs"), "{refused}");
+    maker
+        .store(&again(&["stray"]))
+        .expect("the copy drops the view it names");
+    let views = database
+        .read_one(
+            match database.dialect() {
+                coqui_db::Dialect::Postgres => {
+                    "SELECT c.relname::text FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = current_schema() AND c.relkind = 'v' ORDER BY 1"
+                }
+                _ => "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY 1",
+            },
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.text(0).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(views, ["big_job_keys", "big_jobs"]);
+    assert_eq!(big_job_keys(&database), ["b", "c", "d"]);
+
+    for (objects, said) in [
+        (
+            Text::new().shared("CREATE TABLE IF NOT EXISTS side (a INTEGER)"),
+            "is a table",
+        ),
+        (Text::new().shared("DROP VIEW stray"), "repeatable"),
+        (
+            Text::new().shared(
+                "CREATE INDEX IF NOT EXISTS twice ON jobs (n); \
+                 CREATE INDEX IF NOT EXISTS twice ON jobs (n)",
+            ),
+            "twice",
+        ),
+        (
+            Text::new().shared("CREATE VIEW IF NOT EXISTS jobs AS SELECT 1"),
+            "as a table",
+        ),
+    ] {
+        let refused = RecordSchema::builder("test", 1)
+            .table(&v1)
+            .objects(objects)
+            .build()
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
+        assert!(refused.to_string().contains(said), "{said}: {refused}");
+    }
 }

@@ -5,14 +5,18 @@
 //! The copy step on SQLite and PostgreSQL: a table's rows moved through a converter into the
 //! table as now declared, refusing to drop what the old table held beyond its columns.
 
+use alloc::collections::BTreeMap;
+
 use super::row::{self, KeyGiven};
 use super::sql::{
     Catalog, REVISIONS, add_counter, assign_past, bump, counters, create_indexes, create_table,
-    insert, last_assigned, made_name, names, quote, refuse_case_twin,
+    index_name, insert, last_assigned, made_name, names, quote, refuse_case_twin, written,
 };
-use super::table::Def;
+use super::table::{Def, Index};
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
+use crate::lex::{Brackets, Skipped, skip};
+use crate::schema::parse::Statement;
 use crate::transaction::Transaction;
 use crate::value::Value;
 
@@ -25,7 +29,13 @@ pub(super) type Converter<'a> = &'a (
 
 /// Moves every row of `from` into `into` through `convert`, then drops `from`; refuses, before
 /// anything is changed, when `from` holds an index, a UNIQUE constraint or a generated column
-/// that `into` does not declare and `dropping` does not name.
+/// that `into` does not declare, or a view stands over it that `objects` does not declare, and
+/// `dropping` does not name it. The views over `from` are dropped first; what `objects`
+/// declares is made again once the steps are done.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one step's parts, each read once"
+)]
 pub(super) fn copy(
     tx: &mut Transaction<'_>,
     from: &Def,
@@ -34,6 +44,7 @@ pub(super) fn copy(
     owner: &str,
     convert: Converter<'_>,
     dropping: &[String],
+    objects: &[Statement],
 ) -> Result<()> {
     let dialect = tx.dialect();
     let tables = names(tx, &Catalog::Tables)?;
@@ -47,7 +58,9 @@ pub(super) fn copy(
         ));
     }
     refuse_case_twin(tx, &from.name)?;
-    refuse_losses(tx, from, into, dropping)?;
+    let views = views_over(tx, &from.name)?;
+    refuse_losses(tx, from, into, dropping, objects, &views)?;
+    drop_views(tx, views)?;
     let in_place = from.name.eq_ignore_ascii_case(&into.name)
         || !tables.contains(&into.name.to_ascii_lowercase());
     let target = if in_place {
@@ -227,25 +240,48 @@ fn refuse_losses(
     from: &Def,
     into: &Def,
     dropping: &[String],
+    objects: &[Statement],
+    views: &BTreeMap<String, View>,
 ) -> Result<()> {
-    let declared: Vec<Vec<String>> = into
+    let dialect = tx.dialect();
+    let like = |def: &Def, index: &Index| -> (Vec<String>, Option<String>) {
+        let columns = index
+            .columns
+            .iter()
+            .map(|column| def.columns[*column].name().to_ascii_lowercase())
+            .collect();
+        let only = index.only.as_ref().map(|only| written(def, only, dialect));
+        (columns, only)
+    };
+    let declared: Vec<(Vec<String>, Option<String>)> =
+        into.indexes.iter().map(|index| like(into, index)).collect();
+    // An index `from` declares, which `into` declares as well: gone with the old table and made
+    // on the new one.
+    let carried: Vec<String> = from
         .indexes
         .iter()
-        .map(|index| {
-            index
-                .iter()
-                .map(|column| into.columns[*column].name().to_ascii_lowercase())
-                .collect()
-        })
+        .filter(|index| declared.contains(&like(from, index)))
+        .map(|index| index_name(from, index))
         .collect();
-    let lost: Vec<String> = extras(tx, &from.name)?
+    let made_again = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        carried.contains(&name) || objects.iter().any(|object| object.creates == name)
+    };
+    let mut found = extras(tx, &from.name)?;
+    found.extend(views.iter().map(|(name, view)| Extra {
+        what: view.what,
+        name: name.clone(),
+        columns: None,
+    }));
+    let lost: Vec<String> = found
         .into_iter()
         .filter(|extra| {
             !extra
                 .columns
                 .as_ref()
-                .is_some_and(|columns| declared.contains(columns))
+                .is_some_and(|columns| declared.contains(&(columns.clone(), None)))
         })
+        .filter(|extra| !made_again(&extra.name))
         .filter(|extra| !dropping.iter().any(|name| name == &extra.name))
         .map(|extra| format!("{} {}", extra.what, extra.name))
         .collect();
@@ -253,12 +289,162 @@ fn refuse_losses(
         return Ok(());
     }
     Err(Error::usage(format!(
-        "a copy of table {} into table {} would drop its {}: declare the index on the new \
-         table, or name what may go in the step's dropping",
+        "a copy of table {} into table {} would drop its {}: declare it (an index on the new \
+         table, a view in the schema's objects), or name what may go in the step's dropping",
         from.name,
         into.name,
         lost.join(", ")
     )))
+}
+
+/// A view that stands over a table, or over such a view.
+struct View {
+    /// What it is, as a message names it.
+    what: &'static str,
+    /// The views that stand over it in turn, in lower case.
+    over_it: Vec<String>,
+}
+
+/// Every view that stands over `table`, directly or through another view, by its name as the
+/// database writes it.
+fn views_over(tx: &mut Transaction<'_>, table: &str) -> Result<BTreeMap<String, View>> {
+    let mut found: BTreeMap<String, View> = BTreeMap::new();
+    let mut pending = vec![table.to_owned()];
+    let listed = if tx.dialect() == Dialect::Postgres {
+        None
+    } else {
+        let views = tx.query(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'view'",
+            &[],
+        )?;
+        Some(
+            views
+                .iter()
+                .map(|view| Ok((view.text(0)?, names_in(&view.text(1)?))))
+                .collect::<Result<Vec<(String, Vec<String>)>>>()?,
+        )
+    };
+    while let Some(over) = pending.pop() {
+        let direct: Vec<(String, &'static str)> = match &listed {
+            Some(views) => views
+                .iter()
+                .filter(|(name, read)| {
+                    !name.eq_ignore_ascii_case(&over) && read.contains(&over.to_ascii_lowercase())
+                })
+                .map(|(name, _)| (name.clone(), "view"))
+                .collect(),
+            None => tx
+                .query(
+                    "SELECT DISTINCT v.relname::text, v.relkind::text \
+                     FROM pg_catalog.pg_depend d \
+                     JOIN pg_catalog.pg_rewrite r ON r.oid = d.objid \
+                     JOIN pg_catalog.pg_class v ON v.oid = r.ev_class \
+                     JOIN pg_catalog.pg_namespace vn ON vn.oid = v.relnamespace \
+                     JOIN pg_catalog.pg_class t ON t.oid = d.refobjid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+                     WHERE d.classid = 'pg_catalog.pg_rewrite'::regclass \
+                     AND d.refclassid = 'pg_catalog.pg_class'::regclass \
+                     AND n.nspname = current_schema() AND vn.nspname = current_schema() \
+                     AND t.relname::text = $1 AND v.oid <> t.oid",
+                    &[Value::from(over.as_str())],
+                )?
+                .iter()
+                .map(|view| {
+                    let what = if view.text(1)? == "m" {
+                        "materialized view"
+                    } else {
+                        "view"
+                    };
+                    Ok((view.text(0)?, what))
+                })
+                .collect::<Result<_>>()?,
+        };
+        let names: Vec<String> = direct
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        if let Some(view) = found
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&over))
+        {
+            view.1.over_it = names;
+        }
+        for (name, what) in direct {
+            if let alloc::collections::btree_map::Entry::Vacant(entry) = found.entry(name) {
+                pending.push(entry.key().clone());
+                entry.insert(View {
+                    what,
+                    over_it: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The names SQL text reads, in lower case: its words and quoted names, its strings and
+/// comments aside. More than the tables it reads, never fewer.
+fn names_in(sql: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let bytes = sql.as_bytes();
+    let mut index = 0;
+    while index < sql.len() {
+        let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+        match skip(sql, index, Brackets::Quote) {
+            Some(Skipped::Quoted(end)) if bytes[index] != b'$' => {
+                let quote = bytes[index];
+                if quote != b'\'' && end >= index + 2 {
+                    let inner = &sql[index + 1..end - 1];
+                    let name = match quote {
+                        b'"' => inner.replace("\"\"", "\""),
+                        b'`' => inner.replace("``", "`"),
+                        _ => inner.to_owned(),
+                    };
+                    found.push(name.to_ascii_lowercase());
+                }
+                index = end;
+            }
+            Some(Skipped::Comment(end)) => index = end,
+            _ if word(bytes[index]) => {
+                let end = sql[index..]
+                    .bytes()
+                    .position(|byte| !word(byte))
+                    .map_or(sql.len(), |length| index + length);
+                found.push(sql[index..end].to_ascii_lowercase());
+                index = end;
+            }
+            _ => {
+                index += sql[index..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    found
+}
+
+/// Drops `views`, each after every view that stands over it.
+fn drop_views(tx: &mut Transaction<'_>, mut views: BTreeMap<String, View>) -> Result<()> {
+    while !views.is_empty() {
+        let next = views
+            .iter()
+            .find(|(_, view)| {
+                view.over_it
+                    .iter()
+                    .all(|over| !views.keys().any(|name| name.eq_ignore_ascii_case(over)))
+            })
+            .map(|(name, _)| name.clone());
+        // Views never stand over one another in a ring; were one found, the database refuses.
+        let name = next.unwrap_or_else(|| views.keys().next().cloned().unwrap_or_default());
+        let Some(view) = views.remove(&name) else {
+            break;
+        };
+        let kind = if view.what == "materialized view" {
+            "MATERIALIZED VIEW"
+        } else {
+            "VIEW"
+        };
+        tx.batch(&format!("DROP {kind} IF EXISTS {}", quote(&name)))?;
+    }
+    Ok(())
 }
 
 /// The indexes, UNIQUE constraints and generated columns of `table`, its key aside.

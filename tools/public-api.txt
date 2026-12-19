@@ -78,6 +78,7 @@ pub struct coqui_db::records::RecordSchemaBuilder
 impl coqui_db::records::RecordSchemaBuilder
 pub fn coqui_db::records::RecordSchemaBuilder::build(self) -> coqui_db::Result<coqui_db::records::RecordSchema>
 pub fn coqui_db::records::RecordSchemaBuilder::existing(self, i64, &[&str]) -> Self
+pub fn coqui_db::records::RecordSchemaBuilder::objects(self, coqui_db::Text) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::step(self, i64, coqui_db::records::Step) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::table<T>(self, &coqui_db::records::Table<T>) -> Self
 pub struct coqui_db::records::RecordTx<'a>
@@ -134,6 +135,7 @@ pub fn coqui_db::records::Table<T>::assigned_key(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::columns(&self) -> &[coqui_db::records::Column]
 pub fn coqui_db::records::Table<T>::flatten(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::index(self, &[&str]) -> Self
+pub fn coqui_db::records::Table<T>::index_where(self, &[&str], &coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Table<T>::key(self, &[&str]) -> Self
 pub fn coqui_db::records::Table<T>::key_column(self, &str, coqui_db::records::ColumnKind) -> Self
 pub fn coqui_db::records::Table<T>::key_columns(&self) -> impl core::iter::traits::iterator::Iterator<Item = &coqui_db::records::Column>

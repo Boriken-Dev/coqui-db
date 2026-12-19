@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   filters, orders and indexes reach inside it; flattening one a store holds is a copy step.
 - `Filter::in_select` answers the rows whose column is among the values an SQL query selects, its
   parameters numbered after the filter's own, so a set of any size never crosses as parameters.
+- Partial indexes, `Table::index_where(columns, &filter)`, and indexes and views declared in SQL
+  beside a record schema's tables, `RecordSchemaBuilder::objects(Text)`: made where missing at each
+  open, dropped by a copy that remakes a table under them and made again after it. A copy refuses
+  a view over the old table the schema does not declare unless the step's `dropping` names it.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,

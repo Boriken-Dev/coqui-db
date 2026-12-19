@@ -9,8 +9,10 @@ use core::marker::PhantomData;
 
 use guatiao::schema::{FieldRef, KindRef as Kind, SchemaRef};
 
+use super::filter::{Filter, Node};
 use super::flat::{self, Group};
 use crate::error::{Error, Result};
+use crate::value::Value;
 
 /// The longest name a column, table or index may have: PostgreSQL cuts longer ones short.
 const LONGEST_NAME: usize = 63;
@@ -158,7 +160,7 @@ pub(crate) struct Def {
     pub(crate) columns: Vec<Column>,
     /// The key, as positions in `columns`, in the order it was named.
     pub(crate) key: Vec<usize>,
-    pub(crate) indexes: Vec<Vec<usize>>,
+    pub(crate) indexes: Vec<Index>,
     /// The flattened fields, each after the one that holds it.
     pub(crate) groups: Vec<Group>,
 }
@@ -185,6 +187,14 @@ impl Def {
     pub(crate) fn assigned(&self) -> Option<usize> {
         self.columns.iter().position(|column| column.assigned)
     }
+}
+
+/// An index of a table: its columns, as positions in [`Def::columns`], and for a partial one the
+/// rows it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Index {
+    pub(crate) columns: Vec<usize>,
+    pub(crate) only: Option<Node>,
 }
 
 /// A table of records of type `T`: its name, its key and its indexes, with the columns `T`'s
@@ -370,7 +380,7 @@ impl<T> Table<T> {
             }
         }
         for index in &mut self.def.indexes {
-            for column in index {
+            for column in &mut index.columns {
                 if *column >= at {
                     *column += 1;
                 }
@@ -423,7 +433,40 @@ impl<T> Table<T> {
     }
 
     /// An index on `columns`, in order. A nested column cannot be indexed.
-    pub fn index(mut self, columns: &[&str]) -> Self {
+    pub fn index(self, columns: &[&str]) -> Self {
+        self.add_index(columns, None)
+    }
+
+    /// An index on `columns` of only the rows `only` answers: a partial index, smaller than a
+    /// whole one, which a query whose conditions include `only`'s can use.
+    ///
+    /// `only` is a filter of this table as [`Filter`] describes it, written into the index as
+    /// SQL with its values in place (a number that is not finite is refused);
+    /// [`Filter::in_select`] is refused. Each store reads it its own way, so a query uses the
+    /// index when its own conditions name the same columns and values (SQLite asks that they
+    /// appear in the query as they do in `only`). The index's name holds a hash of `only`:
+    /// changing it makes another index, for a step to add.
+    pub fn index_where(self, columns: &[&str], only: &Filter) -> Self {
+        let only = match &only.0 {
+            Node::All => None,
+            node => Some(node.clone()),
+        };
+        if let Some(node) = &only {
+            let refused = Filter(node.clone())
+                .check(&self.def)
+                .err()
+                .map(|error| error.to_string())
+                .or_else(|| fixed(node).err());
+            if let Some(reason) = refused {
+                let mut table = self;
+                table.fail(format!("a partial index: {reason}"));
+                return table;
+            }
+        }
+        self.add_index(columns, only)
+    }
+
+    fn add_index(mut self, columns: &[&str], only: Option<Node>) -> Self {
         let mut positions = Vec::with_capacity(columns.len());
         for name in columns {
             match self.def.position(name) {
@@ -434,10 +477,14 @@ impl<T> Table<T> {
                 None => self.fail(format!("an index names column {name}, which it lacks")),
             }
         }
-        if positions.is_empty() {
+        let index = Index {
+            columns: positions,
+            only,
+        };
+        if index.columns.is_empty() {
             self.fail("an index needs a column".to_owned());
-        } else if !self.def.indexes.contains(&positions) {
-            self.def.indexes.push(positions);
+        } else if !self.def.indexes.contains(&index) {
+            self.def.indexes.push(index);
         }
         self
     }
@@ -490,6 +537,30 @@ fn check_name(what: &str, name: &str) -> core::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Refuses what a partial index cannot hold: a query, and a value SQL cannot write.
+fn fixed(node: &Node) -> core::result::Result<(), String> {
+    let writable = |value: &Value| match value {
+        Value::Real(number) if !number.is_finite() => {
+            Err(format!("{number} is not a number SQL can write"))
+        }
+        Value::Text(text) if text.contains('\0') => {
+            Err("a text holding NUL cannot be written into an index".to_owned())
+        }
+        _ => Ok(()),
+    };
+    match node {
+        Node::InSelect(..) => Err("an in_select filter is refused".to_owned()),
+        Node::Compare(_, _, value) => writable(value),
+        Node::In(_, values) => values.iter().try_for_each(writable),
+        Node::Prefix(_, prefix) => writable(&Value::from(prefix.as_str())),
+        Node::And(left, right) | Node::Or(left, right) => {
+            fixed(left)?;
+            fixed(right)
+        }
+        Node::All | Node::IsNull(_) => Ok(()),
+    }
 }
 
 pub(crate) fn check_column(name: &str) -> core::result::Result<(), String> {

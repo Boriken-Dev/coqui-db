@@ -350,6 +350,7 @@ impl<T> Table<T> {
     pub fn assigned_key(self, name: &str) -> Self;                 // the whole key: an Int outside the record the database assigns
     pub fn flatten(self, column: &str) -> Self;                    // a nested map of fixed fields as <column>_<field> columns
     pub fn index(self, columns: &[&str]) -> Self;
+    pub fn index_where(self, columns: &[&str], only: &Filter) -> Self;   // a partial index of the rows `only` answers
     pub fn name(&self) -> &str;
     pub fn columns(&self) -> &[Column];
     pub fn key_columns(&self) -> impl Iterator<Item = &Column>;
@@ -372,6 +373,7 @@ impl RecordSchemaBuilder {   // #[must_use]
     pub fn table<T>(self, table: &Table<T>) -> Self;
     pub fn step(self, version: i64, step: Step) -> Self;   // 1..=version; run by version, then as given
     pub fn existing(self, version: i64, tables: &[&str]) -> Self;   // where a database made without this crate starts
+    pub fn objects(self, text: Text) -> Self;              // indexes and views in SQL, made where missing at each open
     pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
 }
 pub struct Step;   // Debug, Clone
@@ -589,13 +591,38 @@ ignored). `dropping` on another step refuses the schema at `build`. A copy into 
 `from`'s counter.
 A `files:` location is `Unsupported` here.
 
+**Partial indexes.** `index_where(columns, only)` indexes only the rows the filter `only` answers.
+The filter is checked against the table at `build` like any (`Usage`), and written into the index
+with its values in place, so `in_select`, a number that is not finite and text holding NUL are
+refused. A query uses it when its conditions imply `only`'s: PostgreSQL proves it from the
+values sent; SQLite asks that the same term appear in the query (`flag = 0` for
+`Filter::eq("flag", false)`). The index's name hashes its columns and `only`, so changing the
+filter makes another index: the store is `SchemaLacking` until a step (`add_index` on the same
+columns, or a `copy`) makes it, and the old one stays until dropped. A copy carries an index both
+tables declare alike.
+
+**Objects.** `objects(text)` declares indexes and views in SQL beside the tables: an expression
+index, an index of a kind one store has (PostgreSQL's `USING gin (to_tsvector('simple', body))`),
+a view over the records. `text` (a `Text`, each dialect's own or shared; a dialect with none has
+none of them) holds `CREATE INDEX IF NOT EXISTS`, `CREATE UNIQUE INDEX IF NOT EXISTS`, `CREATE VIEW
+IF NOT EXISTS` (SQLite) or `CREATE OR REPLACE VIEW` statements; any other, a name given twice or a
+table's name is `Usage` at `build`. At each open, after the steps and before the check, the store
+runs each statement whose index or view the database has none of the name of: a changed statement
+keeps the old object until something drops it. A `copy` drops the views standing over `from`
+(directly or through other views), refusing, like an undeclared index, any view the schema does not
+declare unless `dropping` names it; declared indexes of `from` go with it. The store makes the
+declared ones again once the steps are done. `retire` does not know them: on PostgreSQL a view over
+a retired table refuses the retire.
+
 Limits:
 
 - No unique constraint outside the key: a value that must be unique is the key of a table of its own.
 - `copy` reads the whole source table into memory and inserts its rows one statement at a time; two
   rows converting to one key are `Conflict`, not `InvalidData`. A copy moves one table into one table:
   no split or merge in a step. A copy checks the old table's indexes, UNIQUE constraints and
-  generated columns, not its CHECK constraints, triggers or foreign keys: those go with it.
+  generated columns and the views over it, not its CHECK constraints, triggers or foreign keys:
+  those go with it. On SQLite a view over the table is found by the names its SQL reads, so a view
+  reading a column or alias of the table's name counts too.
 - `retire` cannot see a store open in another process: retire a schema nothing uses.
 - A table an earlier build made (commit 0f0649b and before) keeps what it got then: a revision
   column with no default and, when a copy made it in place on PostgreSQL, a primary key named

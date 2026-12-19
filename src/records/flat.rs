@@ -170,7 +170,11 @@ pub(crate) fn flatten(def: &mut Def, name: &str) -> Result<(), String> {
     let added = made.len() - 1;
     def.columns.splice(at..=at, made);
     // A nested column is in no key and no index, so only the positions after it move.
-    for position in def.key.iter_mut().chain(def.indexes.iter_mut().flatten()) {
+    let indexes = def
+        .indexes
+        .iter_mut()
+        .flat_map(|index| index.columns.iter_mut());
+    for position in def.key.iter_mut().chain(indexes) {
         if *position > at {
             *position += added;
         }
