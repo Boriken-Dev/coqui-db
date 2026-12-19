@@ -15,8 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is Unix seconds), with key columns outside the record; a `Store` over SQLite or PostgreSQL
   with `insert`, `put`, `get`, `update_if` on a revision, `delete`, `find` and `count` through
   `Filter` and `Order`; a `RecordSchema` whose steps add tables, columns and indexes and copy rows
-  through a converter, refusing a row it cannot convert. `Location` reads `files:PATH`
-  (`Dialect::Files`), which a `Database` refuses.
+  through a converter, refusing a row it cannot convert. Several named schemas share a database,
+  each with its own version; `existing` says where a database made without this crate starts, so
+  its tables are adopted and stepped on; adopted tables are checked for type, nullability and
+  collation. The revision the store keeps is the column `coqui_db_revision` (`REVISION`), so a
+  record may have a field `revision`. `Store::write` runs its work again when the database fails
+  it for contention. `Location` reads `files:PATH` (`Dialect::Files`), which a `Database` refuses.
+- `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
+  failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,
   `read`, `read_lone`, `read_one`, `write` and `transaction(Access).isolation(Isolation).run`, with
   `$n` parameters on both and `Value` and `Row` for what crosses. PostgreSQL writes run `READ

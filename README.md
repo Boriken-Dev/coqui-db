@@ -111,7 +111,7 @@ assert_eq!(found[0].setting, "statement_timeout");
 | `Error`, `ErrorKind` | one error type; what a caller can act on |
 | `tls::Roots` | the certificates `verify-full` trusts (`postgres`) |
 | `testing::TestSchema`, `testing::admin` | a schema of its own on a test server (`testing`) |
-| `records::{Table, RecordSchema, Step, Store, RecordTx, Filter, Order}` | records whose columns come from a guatiao schema, typed or known at run time; revisions, compare-and-swap and versioned steps (`records`) |
+| `records::{Table, RecordSchema, Step, Store, RecordTx, Filter, Order}` | records whose columns come from a guatiao schema, typed or known at run time; revisions, compare-and-swap, named schemas side by side and versioned steps that adopt an existing database (`records`) |
 
 ## Development
 

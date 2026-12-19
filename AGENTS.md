@@ -353,14 +353,17 @@ impl Column { pub fn name(&self) -> &str; pub fn kind(&self) -> ColumnKind; pub 
 #[non_exhaustive] pub enum ColumnKind { Int, Real, Text, Bytes, Bool, Timestamp, Nested }   // Copy, Eq, Hash
 
 pub struct RecordSchema;   // Debug, Clone
+pub const REVISION: &str = "coqui_db_revision";   // the column the store keeps: name it in a Filter or Order
 impl RecordSchema {
-    pub fn builder(version: i64) -> RecordSchemaBuilder;
+    pub fn builder(name: &str, version: i64) -> RecordSchemaBuilder;   // name: where its version is kept
+    pub fn name(&self) -> &str;
     pub fn version(&self) -> i64;
     pub fn tables(&self) -> impl Iterator<Item = &str>;
 }
 impl RecordSchemaBuilder {   // #[must_use]
     pub fn table<T>(self, table: &Table<T>) -> Self;
     pub fn step(self, version: i64, step: Step) -> Self;   // 1..=version; run by version, then as given
+    pub fn existing(self, version: i64, tables: &[&str]) -> Self;   // where a database made without this crate starts
     pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
 }
 pub struct Step;   // Debug, Clone
@@ -393,7 +396,7 @@ impl Store {
     pub fn database(&self) -> Option<&Database>;
     pub fn schema(&self) -> &RecordSchema;
     pub fn read<T, E: From<Error>>(&self, work: impl FnOnce(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;
-    pub fn write<T, E: From<Error>>(&self, work: impl FnOnce(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;
+    pub fn write<T, E: From<Error>>(&self, work: impl FnMut(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;   // runs again when Contended
 }
 impl RecordTx<'_> {   // Debug
     pub fn insert<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64>;   // the revision written
@@ -423,9 +426,10 @@ as its default. The schema's root is an object with properties.
 On SQL: `Int` is `INTEGER`/`BIGINT`, `Real` and `Timestamp` `REAL`/`DOUBLE PRECISION` (Unix seconds,
 read back to the microsecond), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
-`revision` column, and the store keeps `coqui_db_schema` (its version) and `coqui_db_revisions` (a
-counter per table): a field or key column named `revision` and a table named `coqui_db_…` are
-refused. Names are quoted as given and compared without case; at most 63 bytes.
+`coqui_db_revision` column (`REVISION`), and the store keeps `coqui_db_schema` (each schema's version,
+by its name) and `coqui_db_revisions` (a counter per table, and the schema that owns the table): a
+table, field or key column whose name starts with `coqui_db_` is refused, and a field may be called
+`revision`. Names are quoted as given and compared without case; at most 63 bytes.
 
 A table's revision moves on once per writing transaction, at its first write, and every row the
 transaction writes carries it; a write that ends in `Conflict` may still have moved it. `insert` is
@@ -433,21 +437,57 @@ transaction writes carries it; a write that ends in `Conflict` may still have mo
 both leave the transaction usable. A key part that is a field of the record must equal the record's.
 A key's values are `Int`, `Text` or `Bytes` as the column is (`Usage` otherwise).
 
-Filters and orders name the table's columns or `revision` and are checked before anything is sent
+A transaction takes a table's counter at its first write to the table and holds it to commit, so
+writers of one table queue, and two transactions writing the same tables in opposite orders wait on
+each other. On PostgreSQL the server then fails one with a deadlock, which is `Contended`;
+`Store::write` rolls that run back and runs `work` again, at most 4 runs in all, so `work` may run
+more than once and must not act outside the transaction. Writing tables in one order avoids the wait.
+SQLite admits one writer at a time and never deadlocks.
+
+Filters and orders name the table's columns or `REVISION` and are checked before anything is sent
 (`Usage`): an unknown column, a value of another kind, `Null` as a value, a nested column anywhere
 but `is_null`, `prefix` on a column that is not text. `Bool` compares as 0 and 1; `Real` and
 `Timestamp` take an `Int` too. An empty `in_list` matches nothing. `ne` and the comparisons skip
 empty columns. Ascending puts empty first, descending last; rows tie-break on the key.
 
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
-(serialized by an advisory lock on PostgreSQL): a database with no `coqui_db_schema` is new and is
-made as declared, running no step; an older one runs each step above its version, in order;
-`SchemaNewer` for a newer version. Then a table, column or index the schema declares and no step made
-is `SchemaLacking`. `add_column` fills the rows already there with the default. `copy` reads every
-row of `from` as a map, runs `convert`, and writes it into `into` (`from`'s name or another), keeping
-the key columns outside the record; then `from` is dropped. A row `convert` refuses or `into` cannot
-hold refuses the whole upgrade with `InvalidData` naming the table and the field, and every row stays.
-No step drops rows. A `files:` location is `Unsupported` here.
+(serialized by an advisory lock on PostgreSQL). One database holds several schemas side by side, each
+with its own version under its name; a table belongs to the schema that made or adopted it, and
+another schema declaring it is `Usage`.
+
+- A database the schema has never opened is new: its tables are made as declared and no step runs.
+  But when the schema says where an existing database starts (`existing(version, tables)`) and the
+  database holds any of those tables, it is taken to be at that version: the steps above it run, and
+  each declared table it holds gets the `coqui_db_revision` column with its rows at revision 0.
+- A schema opened before runs each step above its stored version, in order; a newer stored version
+  is `SchemaNewer`.
+- Then every declared table, column and index must be there, and each column of the type, the
+  nullability (a key column may be nullable) and, on PostgreSQL, for text the collation `"C"` the
+  schema needs: otherwise `SchemaLacking`, naming each. A table made outside the store under a
+  declared name is checked and never altered: a `copy` from it into its own name remakes it.
+
+`add_column` fills the rows already there with the default. `copy` reads every row of `from` (only
+the columns `from` declares, so a table made without this crate copies too) as a map, runs
+`convert`, and writes it into `into` (`from`'s name or another), keeping the key columns outside the
+record; then `from` is dropped. A row `convert` refuses or `into` cannot hold refuses the whole
+upgrade with `InvalidData` naming the table and the field, and every row stays. No step drops rows.
+A `files:` location is `Unsupported` here.
+
+Limits:
+
+- No unique constraint outside the key: a value that must be unique is the key of a table of its own.
+- `copy` reads the whole source table into memory and inserts its rows one statement at a time; two
+  rows converting to one key are `Conflict`, not `InvalidData`. A copy moves one table into one table:
+  no split or merge in a step. A copy into another name leaves the source's counter row behind.
+- An opener waiting for another's upgrade waits within `lock_timeout` and `statement_timeout`
+  (15 s by default), then fails `TimedOut`.
+- A write that ends in `Conflict` may still move the table's counter, so a reader of changes takes
+  the counter, not the highest row revision, as its cursor.
+- Table names: a schema's own tables are found by their exact name, the database's catalog without
+  case, so declare a name as the database spells it.
+- `COLLATE "C"` is on the tables the store makes; an adopted table needs it already (on PostgreSQL).
+- Keys are `&[Value]`, checked when used, not by the compiler.
+- A column's default text with a NUL cannot be added to existing rows on SQLite.
 
 ## Settings (`Settings`)
 
@@ -485,17 +525,20 @@ pub struct Error;   // Display, Debug, std::error::Error; kind(), source()
 impl Error { pub fn kind(&self) -> ErrorKind; }
 #[non_exhaustive] pub enum ErrorKind {
     Conflict, TimedOut, PermissionDenied, Unreachable, ConnectionLost, InvalidLocation,
-    Unsupported, SchemaNewer, SchemaLacking, InvalidData, Usage, Other,
+    Unsupported, SchemaNewer, SchemaLacking, InvalidData, Contended, Usage, Other,
 }
 impl From<Error> for std::io::Error   // AlreadyExists, TimedOut, PermissionDenied, ConnectionRefused,
                                       // ConnectionAborted, InvalidInput, Unsupported (twice),
-                                      // InvalidData (twice), Other (twice), in ErrorKind order
+                                      // InvalidData (twice), ResourceBusy, Other (twice), in
+                                      // ErrorKind order
 ```
 
 `Unreachable` is a server that cannot be reached for now (refused, unresolvable name, starting, full):
 trying again may work. A malformed port, an unknown `sslmode`, a missing `sslrootcert` file, a bad
 password and a failed certificate check are not. `TimedOut` is a busy SQLite database, a lock or
-statement timeout, or a checkout that waited past `checkout_timeout`. `Display` gives the failure
+statement timeout, or a checkout that waited past `checkout_timeout`. `Contended` is a transaction
+the server rolled back after a deadlock or a serialization failure (PostgreSQL's `40P01` and
+`40001`): running it again may work, and `records::Store::write` does. `Display` gives the failure
 and its cause chain; for a server's own error it gives the severity and message only, never its
 `DETAIL` or `HINT`, which can quote row values.
 
