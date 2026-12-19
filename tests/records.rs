@@ -59,6 +59,7 @@ on_each_store!(
     a_name_in_other_case_is_not_another_table,
     retire_never_drops_a_table_counted_for_another_schema_in_other_case,
     a_copy_from_a_name_in_other_case_is_refused,
+    a_copy_in_place_can_change_the_letter_case_of_its_own_table,
     a_write_whose_statement_failed_does_not_answer_ok,
     retire_refuses_while_a_table_outside_refers_to_one,
     delete_where_refuses_no_criteria_and_delete_all_empties,

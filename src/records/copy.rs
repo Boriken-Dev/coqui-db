@@ -57,6 +57,21 @@ pub(super) fn copy(
     } else {
         into.name.clone()
     };
+    if from.name.eq_ignore_ascii_case(&into.name) {
+        // Only the letter case of the name changes: the counter takes the new spelling and keeps its
+        // revision, since counters are looked up by the exact name.
+        for (counted, _) in counters(tx)?.into_iter().filter(|(counted, by)| {
+            counted.eq_ignore_ascii_case(&into.name) && *counted != into.name && by == owner
+        }) {
+            tx.execute(
+                &format!("UPDATE {REVISIONS} SET tbl = $1 WHERE tbl = $2"),
+                &[
+                    Value::from(into.name.as_str()),
+                    Value::from(counted.as_str()),
+                ],
+            )?;
+        }
+    }
     add_counter(tx, &into.name, owner)?;
     let revision = bump(&mut *tx, &into.name)?;
     // Only the columns `from` declares: a table made without this crate has no revision.

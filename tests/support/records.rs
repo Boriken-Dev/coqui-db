@@ -2326,6 +2326,30 @@ pub fn a_copy_from_a_name_in_other_case_is_refused(maker: &dyn Maker) {
     );
 }
 
+pub fn a_copy_in_place_can_change_the_letter_case_of_its_own_table(maker: &dyn Maker) {
+    let shift = jobs_table("Shift");
+    let store = maker
+        .store(&named("core", 1, &[&shift]))
+        .expect("core opens");
+    store.write(|tx| tx.insert(&shift, &job("a", 1))).unwrap();
+    drop(store);
+
+    let lower = jobs_table("shift");
+    let renamed = RecordSchema::builder("core", 2)
+        .table(&lower)
+        .step(2, Step::copy(&jobs_table("Shift"), "shift", Ok))
+        .build()
+        .unwrap();
+    let store = maker.store(&renamed).expect("the copy renames the table");
+    store
+        .write(|tx| tx.insert(&lower, &job("b", 2)))
+        .expect("the counter follows the new spelling");
+    assert_eq!(
+        store.read(|tx| tx.count(&lower, &Filter::all())).unwrap(),
+        2
+    );
+}
+
 pub fn a_write_whose_statement_failed_does_not_answer_ok(maker: &dyn Maker) {
     let jobs = jobs_table("jobs");
     let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
