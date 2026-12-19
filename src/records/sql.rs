@@ -5,7 +5,7 @@
 //! Records on SQLite and PostgreSQL: what each column kind is called, the statements that read
 //! and write rows, and bringing a database up to a record schema.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::Write as _;
 
 use super::filter::{Filter, Node, Op, Order, column_kind};
@@ -18,9 +18,9 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::transaction::Transaction;
 use crate::value::{Row, Value};
 
-/// The table holding the version a database's records were brought to.
+/// The table holding the version each record schema was brought to, by the schema's name.
 pub(crate) const VERSION_TABLE: &str = "coqui_db_schema";
-/// The table holding each record table's revision counter.
+/// The table holding each record table's revision counter and the schema that owns it.
 pub(crate) const REVISIONS: &str = "coqui_db_revisions";
 
 /// What the record layer asks of a transaction, so a record transaction holds any.
@@ -405,9 +405,11 @@ fn condition(def: &Def, node: &Node, dialect: Dialect, params: &mut Vec<Value>) 
     }
 }
 
-/// Brings `database` up to `schema`: a new database is made as the schema declares, an older one
-/// runs the steps above its version, and either is refused when it lacks what the schema
-/// declares. One write transaction: a refused step leaves the database as it was.
+/// Brings `database` up to `schema`: a database the schema has never opened is made as the
+/// schema declares, or adopted at the version [`existing`](super::RecordSchemaBuilder::existing)
+/// names; an older one runs the steps above its version; and either is refused when it does not
+/// hold what the schema declares. One write transaction: a refused step leaves the database as
+/// it was.
 pub(crate) fn migrate(database: &Database, schema: &RecordSchema) -> Result<()> {
     database.write(|tx| Migration { tx, schema }.run())
 }
@@ -428,29 +430,27 @@ impl Migration<'_, '_> {
         let Self { tx, schema } = self;
         let dialect = tx.dialect();
         if dialect == Dialect::Postgres {
-            // Two openers of one schema upgrade it once: the second waits, then finds it done.
+            // Two openers upgrade once: the second waits, then finds the work done.
             tx.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('coqui_db_schema'), hashtext(current_schema()))",
                 &[],
             )?;
         }
-        let tables = names(tx, &Catalog::Tables)?;
-        if !tables.contains(VERSION_TABLE) {
-            return make_new(tx, schema);
-        }
-        let stored = tx
-            .query(&format!("SELECT max(version) FROM {VERSION_TABLE}"), &[])?
-            .first()
-            .map(|row| row.opt_int(0))
-            .transpose()?
-            .flatten()
-            .unwrap_or(0);
+        add_bookkeeping(tx)?;
+        let (stored, adopted) = match stored_version(tx, &schema.name)? {
+            Some(version) => (version, false),
+            None => match adopted_at(tx, schema)? {
+                Some(version) => (version, true),
+                None => return make_new(tx, schema),
+            },
+        };
         if stored > schema.version {
             return Err(Error::new(
                 ErrorKind::SchemaNewer,
                 format!(
-                    "the records are of schema version {stored}; this build knows versions up to {}",
-                    schema.version
+                    "the records of schema {} are at version {stored}; this build knows versions \
+                     up to {}",
+                    schema.name, schema.version
                 ),
             ));
         }
@@ -466,38 +466,77 @@ impl Migration<'_, '_> {
                 .get(position + 1)
                 .is_none_or(|(next, _)| next != version);
             if last_of_version {
-                record(tx, *version)?;
+                record(tx, &schema.name, *version)?;
                 recorded = *version;
             }
         }
-        if recorded < schema.version {
-            record(tx, schema.version)?;
+        if adopted || recorded < schema.version {
+            record(tx, &schema.name, schema.version)?;
+        }
+        if adopted {
+            add_revision_columns(tx, schema)?;
         }
         add_counters(tx, schema)?;
         check_present(tx, schema)
     }
 }
 
-fn record(tx: &mut Transaction<'_>, version: i64) -> Result<()> {
+/// Makes the tables that keep each schema's version and each table's revision, where missing.
+fn add_bookkeeping(tx: &mut Transaction<'_>) -> Result<()> {
+    let int = int_type(tx.dialect());
+    let tables = names(tx, &Catalog::Tables)?;
+    if !tables.contains(VERSION_TABLE) {
+        tx.batch(&format!(
+            "CREATE TABLE {VERSION_TABLE} (name TEXT PRIMARY KEY, version {int} NOT NULL)"
+        ))?;
+    }
+    if !tables.contains(REVISIONS) {
+        tx.batch(&format!(
+            "CREATE TABLE {REVISIONS} (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, \
+             revision {int} NOT NULL)"
+        ))?;
+    }
+    Ok(())
+}
+
+/// The version the schema `name` was brought to, if any.
+fn stored_version(tx: &mut Transaction<'_>, name: &str) -> Result<Option<i64>> {
+    tx.query(
+        &format!("SELECT version FROM {VERSION_TABLE} WHERE name = $1"),
+        &[Value::from(name)],
+    )?
+    .first()
+    .map(|row| row.int(0))
+    .transpose()
+}
+
+/// The version a database the schema has never opened is at, when it holds a table the schema
+/// says an existing database holds.
+fn adopted_at(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<Option<i64>> {
+    let Some((version, known)) = &schema.existing else {
+        return Ok(None);
+    };
+    let tables = names(tx, &Catalog::Tables)?;
+    Ok(known
+        .iter()
+        .any(|table| tables.contains(&table.to_ascii_lowercase()))
+        .then_some(*version))
+}
+
+fn record(tx: &mut Transaction<'_>, name: &str, version: i64) -> Result<()> {
     tx.execute(
-        &format!("INSERT INTO {VERSION_TABLE} (version) VALUES ($1)"),
-        &[Value::Int(version)],
+        &format!(
+            "INSERT INTO {VERSION_TABLE} (name, version) VALUES ($1, $2) \
+             ON CONFLICT (name) DO UPDATE SET version = excluded.version"
+        ),
+        &[Value::from(name), Value::Int(version)],
     )
     .map(|_| ())
 }
 
 fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     let dialect = tx.dialect();
-    let int = int_type(dialect);
-    tx.batch(&format!(
-        "CREATE TABLE IF NOT EXISTS {VERSION_TABLE} (version {int} NOT NULL)"
-    ))?;
     let tables = names(tx, &Catalog::Tables)?;
-    if !tables.contains(REVISIONS) {
-        tx.batch(&format!(
-            "CREATE TABLE {REVISIONS} (tbl TEXT PRIMARY KEY, revision {int} NOT NULL)"
-        ))?;
-    }
     let indexes = names(tx, &Catalog::Indexes)?;
     // A table already there under a declared name was made by someone else: it is checked
     // below, never altered.
@@ -507,32 +546,60 @@ fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
             create_indexes(tx, def, &indexes)?;
         }
     }
-    record(tx, schema.version)?;
+    record(tx, &schema.name, schema.version)?;
     add_counters(tx, schema)?;
     check_present(tx, schema)
 }
 
-/// Gives each table its revision counter, where it has none.
-fn add_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
-    let have: BTreeSet<String> = tx
-        .query(&format!("SELECT tbl FROM {REVISIONS}"), &[])?
-        .iter()
-        .map(|row| row.text(0))
-        .collect::<Result<_>>()?;
+/// Gives each declared table of an adopted database the revision column, its rows at 0.
+fn add_revision_columns(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    let int = int_type(tx.dialect());
+    let tables = names(tx, &Catalog::Tables)?;
     for def in &schema.tables {
-        if !have.contains(&def.name) {
-            add_counter(tx, &def.name)?;
+        if tables.contains(&def.name.to_ascii_lowercase())
+            && !columns(tx, &def.name)?.contains_key(REVISION)
+        {
+            tx.batch(&format!(
+                "ALTER TABLE {} ADD COLUMN {} {int} NOT NULL DEFAULT 0",
+                quote(&def.name),
+                quote(REVISION)
+            ))?;
         }
     }
     Ok(())
 }
 
-fn add_counter(tx: &mut Transaction<'_>, table: &str) -> Result<()> {
+/// Gives each table its revision counter, owned by the schema, where it has none; refuses a
+/// table another schema owns.
+fn add_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    let owners: BTreeMap<String, String> = tx
+        .query(&format!("SELECT tbl, owner FROM {REVISIONS}"), &[])?
+        .iter()
+        .map(|row| Ok((row.text(0)?, row.text(1)?)))
+        .collect::<Result<_>>()?;
+    for def in &schema.tables {
+        match owners.get(&def.name) {
+            Some(owner) if *owner != schema.name => {
+                return Err(Error::usage(format!(
+                    "table {} belongs to the record schema {owner}, and the schema {} declares \
+                     it too: a table belongs to one schema",
+                    def.name, schema.name
+                )));
+            }
+            Some(_) => {}
+            None => add_counter(tx, &def.name, &schema.name)?,
+        }
+    }
+    Ok(())
+}
+
+fn add_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) -> Result<()> {
     tx.execute(
         &format!(
-            "INSERT INTO {REVISIONS} (tbl, revision) VALUES ($1, 0) ON CONFLICT (tbl) DO NOTHING"
+            "INSERT INTO {REVISIONS} (tbl, owner, revision) VALUES ($1, $2, 0) \
+             ON CONFLICT (tbl) DO NOTHING"
         ),
-        &[Value::from(table)],
+        &[Value::from(table), Value::from(owner)],
     )
     .map(|_| ())
 }
@@ -558,22 +625,123 @@ fn names(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<BTreeSet<String>
         .collect()
 }
 
-/// The columns of the table `table`, in lower case.
-fn columns(tx: &mut Transaction<'_>, table: &str) -> Result<BTreeSet<String>> {
-    let sql = match tx.dialect() {
-        Dialect::Postgres => {
-            "SELECT a.attname::text FROM pg_catalog.pg_attribute a \
-             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = current_schema() AND c.relname::text = $1 \
-             AND a.attnum > 0 AND NOT a.attisdropped"
-        }
-        _ => "SELECT name FROM pragma_table_info($1)",
+/// A column as the database keeps it.
+struct StoredColumn {
+    /// PostgreSQL's type name (`int8`, `text`, ...), or the SQLite type affinity
+    /// (`INTEGER`, `TEXT`, `BLOB`, `REAL`, `NUMERIC`).
+    kind: String,
+    not_null: bool,
+    /// PostgreSQL's collation of a text column; empty otherwise.
+    collation: String,
+}
+
+/// The columns of the table `table`, by their names in lower case.
+fn columns(tx: &mut Transaction<'_>, table: &str) -> Result<BTreeMap<String, StoredColumn>> {
+    let postgres = tx.dialect() == Dialect::Postgres;
+    let sql = if postgres {
+        "SELECT a.attname::text, t.typname::text, a.attnotnull, \
+         COALESCE(co.collname::text, '') FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+         LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation \
+         WHERE n.nspname = current_schema() AND c.relname::text = $1 \
+         AND a.attnum > 0 AND NOT a.attisdropped"
+    } else {
+        "SELECT name, type, \"notnull\", '' FROM pragma_table_info($1)"
     };
     tx.query(sql, &[Value::from(table)])?
         .iter()
-        .map(|row| row.text(0).map(|name| name.to_ascii_lowercase()))
+        .map(|row| {
+            let declared = row.text(1)?;
+            let column = StoredColumn {
+                kind: if postgres {
+                    declared
+                } else {
+                    sqlite_affinity(&declared).to_owned()
+                },
+                not_null: row.int(2)? != 0,
+                collation: row.text(3)?,
+            };
+            Ok((row.text(0)?.to_ascii_lowercase(), column))
+        })
         .collect()
+}
+
+/// The type affinity SQLite gives a column declared as `declared`
+/// (<https://sqlite.org/datatype3.html>, "Determination of Column Affinity").
+fn sqlite_affinity(declared: &str) -> &'static str {
+    let declared = declared.to_ascii_uppercase();
+    if declared.contains("INT") {
+        "INTEGER"
+    } else if ["CHAR", "CLOB", "TEXT"]
+        .iter()
+        .any(|t| declared.contains(t))
+    {
+        "TEXT"
+    } else if declared.is_empty() || declared.contains("BLOB") {
+        "BLOB"
+    } else if ["REAL", "FLOA", "DOUB"]
+        .iter()
+        .any(|t| declared.contains(t))
+    {
+        "REAL"
+    } else {
+        "NUMERIC"
+    }
+}
+
+/// The stored types a column of `kind` reads and writes as this crate needs.
+fn accepted(kind: ColumnKind, dialect: Dialect) -> &'static [&'static str] {
+    let postgres = dialect == Dialect::Postgres;
+    match kind {
+        ColumnKind::Int if postgres => &["int8", "int4", "int2"],
+        ColumnKind::Bool if postgres => &["bool"],
+        ColumnKind::Int | ColumnKind::Bool => &["INTEGER"],
+        ColumnKind::Real | ColumnKind::Timestamp if postgres => &["float8"],
+        ColumnKind::Real | ColumnKind::Timestamp => &["REAL"],
+        ColumnKind::Text if postgres => &["text", "varchar"],
+        ColumnKind::Text => &["TEXT"],
+        ColumnKind::Bytes | ColumnKind::Nested if postgres => &["bytea"],
+        ColumnKind::Bytes | ColumnKind::Nested => &["BLOB"],
+    }
+}
+
+/// What makes the stored column `name` of `table` unlike the declared one, if anything.
+fn unlike(
+    dialect: Dialect,
+    table: &str,
+    name: &str,
+    kind: ColumnKind,
+    nullable: bool,
+    key: bool,
+    stored: &StoredColumn,
+) -> Option<String> {
+    if !accepted(kind, dialect).contains(&stored.kind.as_str()) {
+        return Some(format!(
+            "column {name} of table {table} is {} where {} is needed",
+            stored.kind,
+            sql_type(kind, dialect)
+        ));
+    }
+    if dialect == Dialect::Postgres && kind == ColumnKind::Text && stored.collation != "C" {
+        return Some(format!(
+            "column {name} of table {table} compares by collation {}, where bytewise (\"C\") is \
+             needed",
+            stored.collation
+        ));
+    }
+    if stored.not_null && nullable {
+        return Some(format!(
+            "column {name} of table {table} may not be empty, where the record lets it be"
+        ));
+    }
+    if !stored.not_null && !nullable && !key {
+        return Some(format!(
+            "column {name} of table {table} may be empty, where the record needs a value"
+        ));
+    }
+    None
 }
 
 fn run_step(
@@ -593,10 +761,10 @@ fn run_step(
             }
             let indexes = names(tx, &Catalog::Indexes)?;
             create_indexes(tx, def, &indexes)?;
-            add_counter(tx, &def.name)
+            add_counter(tx, &def.name, &schema.name)
         }
         StepKind::AddColumn(_, name) => {
-            if columns(tx, &def.name)?.contains(&name.to_ascii_lowercase()) {
+            if columns(tx, &def.name)?.contains_key(&name.to_ascii_lowercase()) {
                 return Ok(());
             }
             let index = def
@@ -608,7 +776,9 @@ fn run_step(
             let indexes = names(tx, &Catalog::Indexes)?;
             create_indexes(tx, def, &indexes)
         }
-        StepKind::Copy { from, convert, .. } => copy(tx, from, def, version, convert.as_ref()),
+        StepKind::Copy { from, convert, .. } => {
+            copy(tx, from, def, version, &schema.name, convert.as_ref())
+        }
     }
 }
 
@@ -673,6 +843,7 @@ fn copy(
     from: &Def,
     into: &Def,
     version: i64,
+    owner: &str,
     convert: &(
          dyn Fn(guatiao::Value) -> core::result::Result<guatiao::Value, guatiao::MapError>
              + Send
@@ -699,9 +870,11 @@ fn copy(
     } else {
         into.name.clone()
     };
-    add_counter(tx, &into.name)?;
+    add_counter(tx, &into.name, owner)?;
     let revision = bump(&mut *tx, &into.name)?;
-    let read = format!("SELECT {} FROM {}", columns_list(from), quote(&from.name));
+    // Only the columns `from` declares: a table made without this crate has no revision.
+    let fields: Vec<String> = from.columns.iter().map(|c| quote(c.name())).collect();
+    let read = format!("SELECT {} FROM {}", fields.join(", "), quote(&from.name));
     let outside: Vec<usize> = from
         .key
         .iter()
@@ -709,7 +882,7 @@ fn copy(
         .filter(|index| !from.columns[*index].is_field())
         .collect();
     for stored in tx.query(&read, &[])? {
-        let (cells, _) = split(stored)?;
+        let cells = stored.into_values();
         let old: guatiao::Value = row::decode(from, &cells)?;
         let new = convert(old).map_err(|error| {
             Error::invalid_data(format!(
@@ -743,8 +916,10 @@ fn copy(
     create_indexes(tx, into, &indexes)
 }
 
-/// Refuses a database that lacks a table, column or index the schema declares.
+/// Refuses a database that lacks a table, column or index the schema declares, or keeps a
+/// column otherwise than declared: of another type, collation or nullability.
 fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    let dialect = tx.dialect();
     let tables = names(tx, &Catalog::Tables)?;
     let indexes = names(tx, &Catalog::Indexes)?;
     let mut lacking = Vec::new();
@@ -754,10 +929,31 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
             continue;
         }
         let have = columns(tx, &def.name)?;
-        for column in &def.columns {
-            if !have.contains(&column.name().to_ascii_lowercase()) {
-                lacking.push(format!("column {} of table {}", column.name(), def.name));
+        for (index, column) in def.columns.iter().enumerate() {
+            match have.get(&column.name().to_ascii_lowercase()) {
+                None => lacking.push(format!("column {} of table {}", column.name(), def.name)),
+                Some(stored) => lacking.extend(unlike(
+                    dialect,
+                    &def.name,
+                    column.name(),
+                    column.kind(),
+                    column.is_nullable(),
+                    def.is_key(index),
+                    stored,
+                )),
             }
+        }
+        match have.get(REVISION) {
+            None => lacking.push(format!("column {REVISION} of table {}", def.name)),
+            Some(stored) => lacking.extend(unlike(
+                dialect,
+                &def.name,
+                REVISION,
+                ColumnKind::Int,
+                false,
+                false,
+                stored,
+            )),
         }
         for index in &def.indexes {
             if !indexes.contains(&index_name(def, index)) {
@@ -776,10 +972,11 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
     Err(Error::new(
         ErrorKind::SchemaLacking,
         format!(
-            "the records lack what schema version {} declares, and no step adds it: {}; add a \
-             step that does",
+            "the records do not hold what version {} of the schema {} declares, and no step \
+             makes it: {}; add a step that does (a copy remakes a table)",
             schema.version,
-            lacking.join(", ")
+            schema.name,
+            lacking.join("; ")
         ),
     ))
 }

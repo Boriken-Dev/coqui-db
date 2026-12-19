@@ -122,32 +122,51 @@ impl Step {
     }
 }
 
-/// The tables of a store, its version, and the steps from older versions.
+/// The tables of a store, its name and version, and the steps from older versions.
+///
+/// One database holds the tables of several schemas, each with a name of its own: each schema's
+/// version is kept under its name and moves on by its own steps, and a table belongs to the
+/// schema that made or adopted it.
 #[derive(Debug, Clone)]
 pub struct RecordSchema {
+    pub(crate) name: String,
     pub(crate) version: i64,
     pub(crate) tables: Vec<Def>,
     /// In the order they run: by version, then in the order given.
     pub(crate) steps: Vec<(i64, Step)>,
+    /// The version a database this schema has never opened is at when it holds any of these
+    /// tables.
+    pub(crate) existing: Option<(i64, Vec<String>)>,
 }
 
 /// Builds a [`RecordSchema`].
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct RecordSchemaBuilder {
+    name: String,
     version: i64,
     tables: Vec<core::result::Result<Def, String>>,
     steps: Vec<(i64, Step)>,
+    existing: Option<(i64, Vec<String>)>,
 }
 
 impl RecordSchema {
-    /// A builder for a schema of `version`.
-    pub fn builder(version: i64) -> RecordSchemaBuilder {
+    /// A builder for the schema `name` at `version`. The name keeps the schema's version apart
+    /// from other schemas' in one database, so it never changes once a store holds it.
+    pub fn builder(name: &str, version: i64) -> RecordSchemaBuilder {
         RecordSchemaBuilder {
+            name: name.to_owned(),
             version,
             tables: Vec::new(),
             steps: Vec::new(),
+            existing: None,
         }
+    }
+
+    /// The name the schema's version is kept under.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// The version a store is brought to.
@@ -182,15 +201,41 @@ impl RecordSchemaBuilder {
         self
     }
 
+    /// Where a database starts that this schema has never opened but that already holds tables
+    /// made without this crate: when it holds any of `tables`, it is taken to be at `version`
+    /// (0 to the schema's version), and the steps above `version` run. Each declared table it
+    /// holds is adopted: given the revision column this crate keeps (its rows at revision 0),
+    /// then checked like any other. A database that holds none of `tables` is new.
+    pub fn existing(mut self, version: i64, tables: &[&str]) -> Self {
+        self.existing = Some((
+            version,
+            tables.iter().map(|&table| table.to_owned()).collect(),
+        ));
+        self
+    }
+
     /// The schema.
     ///
     /// # Errors
     ///
-    /// `Usage` for a table refused while it was declared or declared twice, a step outside
-    /// `1..=version` or naming a table, column or index the schema does not declare, a column
-    /// added that may not be empty and has no default, and a copy whose `into` keys on other
-    /// columns than its `from`.
+    /// `Usage` for an empty name, a table refused while it was declared or declared twice, a
+    /// step outside `1..=version` or naming a table, column or index the schema does not
+    /// declare, a column added that may not be empty and has no default, a copy whose `into`
+    /// keys on other columns than its `from`, and an [`existing`](Self::existing) version
+    /// outside `0..=version` or with no table.
     pub fn build(self) -> Result<RecordSchema> {
+        if self.name.is_empty() {
+            return Err(Error::usage("a record schema's name is not empty"));
+        }
+        if let Some((version, tables)) = &self.existing
+            && (*version < 0 || *version > self.version || tables.is_empty())
+        {
+            return Err(Error::usage(format!(
+                "an existing database starts at a version in 0..={} and is known by at least \
+                 one table",
+                self.version
+            )));
+        }
         let mut tables: Vec<Def> = Vec::with_capacity(self.tables.len());
         for table in self.tables {
             let def = table.map_err(Error::usage)?;
@@ -203,9 +248,11 @@ impl RecordSchemaBuilder {
             tables.push(def);
         }
         let schema = RecordSchema {
+            name: self.name,
             version: self.version,
             tables,
             steps: Vec::new(),
+            existing: self.existing,
         };
         let mut steps = self.steps;
         for (version, step) in &steps {

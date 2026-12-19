@@ -38,7 +38,8 @@ pub(crate) enum Node {
 /// The rows a query answers: conditions on columns, joined with [`and`](Self::and) and
 /// [`or`](Self::or).
 ///
-/// A column is named as the table has it, or `revision` for the revision of a row's last write.
+/// A column is named as the table has it, or [`REVISION`](super::REVISION) for the revision of a
+/// row's last write.
 /// A value is the column's own kind: [`Value::Int`] for an integer, [`Value::Real`] (or an
 /// integer) for a number, [`Value::Text`], [`Value::Bytes`], `true`/`false` as
 /// [`Value::from`] makes them for a boolean, and Unix seconds for a timestamp. A nested column

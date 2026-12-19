@@ -25,4 +25,4 @@ pub use filter::{Filter, Order};
 pub use schema::{RecordSchema, RecordSchemaBuilder, Step};
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use store::{RecordTx, Store, Stored};
-pub use table::{Column, ColumnKind, Table};
+pub use table::{Column, ColumnKind, REVISION, Table};

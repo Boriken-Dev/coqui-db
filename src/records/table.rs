@@ -14,8 +14,12 @@ use crate::error::{Error, Result};
 /// The longest name a column, table or index may have: PostgreSQL cuts longer ones short.
 const LONGEST_NAME: usize = 63;
 
-/// The column managed by this crate in every table: the revision of the row's last write.
-pub(crate) const REVISION: &str = "revision";
+/// The column this crate keeps in every table: the revision of the row's last write. A
+/// [`Filter`](super::Filter) and an [`Order`](super::Order) name it like any other column.
+pub const REVISION: &str = "coqui_db_revision";
+
+/// The start of every name this crate keeps for itself, as a table or a column.
+pub(crate) const RESERVED: &str = "coqui_db_";
 
 /// What a column holds, whatever store keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -237,8 +241,8 @@ impl<T> Table<T> {
         };
         if let Err(reason) = check_name("a table", name) {
             table.fail(reason);
-        } else if name.to_ascii_lowercase().starts_with("coqui_db_") {
-            table.fail("a table's name may not start with coqui_db_".to_owned());
+        } else if name.to_ascii_lowercase().starts_with(RESERVED) {
+            table.fail(format!("a table's name may not start with {RESERVED}"));
         }
         let names: Vec<String> = table.def.columns.iter().map(|c| c.name.clone()).collect();
         for (index, column) in names.iter().enumerate() {
@@ -363,7 +367,7 @@ impl<T> Table<T> {
     }
 
     /// Every column, key columns the caller named first, then the record's fields; the
-    /// `revision` column this crate keeps is not among them.
+    /// [`REVISION`] column this crate keeps is not among them.
     #[must_use]
     pub fn columns(&self) -> &[Column] {
         &self.def.columns
@@ -402,9 +406,9 @@ fn check_name(what: &str, name: &str) -> core::result::Result<(), String> {
 
 fn check_column(name: &str) -> core::result::Result<(), String> {
     check_name("a column", name)?;
-    if name.eq_ignore_ascii_case(REVISION) {
+    if name.to_ascii_lowercase().starts_with(RESERVED) {
         return Err(format!(
-            "a column may not be called {REVISION}, which this crate keeps"
+            "a column's name may not start with {RESERVED}, which this crate keeps for itself"
         ));
     }
     Ok(())

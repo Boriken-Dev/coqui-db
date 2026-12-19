@@ -38,5 +38,9 @@ on_each_store!(
     a_copy_step_converts_every_row,
     a_copy_step_that_cannot_convert_a_row_refuses_and_keeps_it,
     a_table_made_by_someone_else_is_checked_and_left_alone,
+    a_field_named_revision_is_the_record_own,
+    two_schemas_share_a_database_and_step_on_their_own,
+    an_existing_database_is_adopted_and_steps_on,
+    an_adopted_table_of_other_column_types_is_refused,
     a_files_location_is_not_opened_as_a_database,
 );

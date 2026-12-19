@@ -62,12 +62,14 @@ pub fn coqui_db::records::Order::then_asc(self, &str) -> Self
 pub fn coqui_db::records::Order::then_desc(self, &str) -> Self
 pub struct coqui_db::records::RecordSchema
 impl coqui_db::records::RecordSchema
-pub fn coqui_db::records::RecordSchema::builder(i64) -> coqui_db::records::RecordSchemaBuilder
+pub fn coqui_db::records::RecordSchema::builder(&str, i64) -> coqui_db::records::RecordSchemaBuilder
+pub fn coqui_db::records::RecordSchema::name(&self) -> &str
 pub fn coqui_db::records::RecordSchema::tables(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str>
 pub fn coqui_db::records::RecordSchema::version(&self) -> i64
 pub struct coqui_db::records::RecordSchemaBuilder
 impl coqui_db::records::RecordSchemaBuilder
 pub fn coqui_db::records::RecordSchemaBuilder::build(self) -> coqui_db::Result<coqui_db::records::RecordSchema>
+pub fn coqui_db::records::RecordSchemaBuilder::existing(self, i64, &[&str]) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::step(self, i64, coqui_db::records::Step) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::table<T>(self, &coqui_db::records::Table<T>) -> Self
 pub struct coqui_db::records::RecordTx<'a>
@@ -119,6 +121,7 @@ impl<T> core::clone::Clone for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::clone(&self) -> Self
 impl<T> core::fmt::Debug for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub const coqui_db::records::REVISION: &str
 pub mod coqui_db::testing
 pub struct coqui_db::testing::TestSchema
 impl coqui_db::testing::TestSchema

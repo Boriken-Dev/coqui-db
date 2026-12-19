@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use coqui_db::records::{
-    ColumnKind, Filter, Order, RecordSchema, RecordTx, Step, Store, Stored, Table,
+    ColumnKind, Filter, Order, REVISION, RecordSchema, RecordTx, Step, Store, Stored, Table,
 };
 use coqui_db::{Error, ErrorKind, Settings, Value};
 use guatiao::schema::SchemaRef;
@@ -29,7 +29,7 @@ impl Maker for super::Fixture {
 fn schema_of<T>(version: i64, tables: &[&Table<T>]) -> RecordSchema {
     tables
         .iter()
-        .fold(RecordSchema::builder(version), |schema, table| {
+        .fold(RecordSchema::builder("test", version), |schema, table| {
             schema.table(*table)
         })
         .build()
@@ -506,7 +506,7 @@ pub fn every_filter_operator_answers_the_same_rows(maker: &dyn Maker) {
         ),
         (
             "revision",
-            Filter::ge("revision", 1),
+            Filter::ge(REVISION, 1),
             &["a", "b", "c", "d", "e"],
         ),
         ("all", Filter::all(), &["a", "b", "c", "d", "e"]),
@@ -703,7 +703,7 @@ pub fn key_columns_the_caller_names_outside_the_record(maker: &dyn Maker) {
     let typed = Table::new::<Layer>("numbered")
         .key_column("number", ColumnKind::Int)
         .index(&["size"]);
-    let schema = RecordSchema::builder(1)
+    let schema = RecordSchema::builder("test", 1)
         .table(&table)
         .table(&typed)
         .build()
@@ -822,7 +822,7 @@ pub fn add_column_fills_the_rows_already_there_with_the_default(maker: &dyn Make
     assert_eq!(no_steps.kind(), ErrorKind::SchemaLacking, "{no_steps}");
     assert!(no_steps.to_string().contains("column m"), "{no_steps}");
 
-    let schema = RecordSchema::builder(2)
+    let schema = RecordSchema::builder("test", 2)
         .table(&v2)
         .step(2, Step::add_column("jobs", "m"))
         .step(2, Step::add_column("jobs", "note"))
@@ -868,7 +868,7 @@ pub fn add_column_fills_the_rows_already_there_with_the_default(maker: &dyn Make
     let older = maker.store(&schema_of(1, &[&v1])).unwrap_err();
     assert_eq!(older.kind(), ErrorKind::SchemaNewer, "{older}");
 
-    let refused = RecordSchema::builder(3)
+    let refused = RecordSchema::builder("test", 3)
         .table(&Table::new::<JobV1>("jobs").key(&["key"]))
         .step(3, Step::add_column("jobs", "n"))
         .build()
@@ -905,7 +905,7 @@ fn parse_task(old: guatiao::Value) -> Result<guatiao::Value, MapError> {
 }
 
 fn tasks_v2(convert: fn(guatiao::Value) -> Result<guatiao::Value, MapError>) -> RecordSchema {
-    RecordSchema::builder(2)
+    RecordSchema::builder("test", 2)
         .table(&Table::new::<TaskV2>("tasks").key(&["key"]).index(&["n"]))
         .step(2, Step::copy(&tasks_v1(), "tasks", convert))
         .build()
@@ -1016,6 +1016,306 @@ pub fn a_table_made_by_someone_else_is_checked_and_left_alone(maker: &dyn Maker)
         store.read(|tx| tx.count(&other, &Filter::all())).unwrap(),
         0
     );
+}
+
+/// The SQL type of a text column that compares bytewise on `database`: SQLite's always does.
+fn bytewise_text(database: &coqui_db::Database) -> &'static str {
+    match database.dialect() {
+        coqui_db::Dialect::Postgres => "TEXT COLLATE \"C\"",
+        _ => "TEXT",
+    }
+}
+
+/// A record with a field of the name a store might have kept for itself.
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Versioned {
+    pub key: String,
+    pub revision: i64,
+    pub title: String,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Reserved {
+    pub key: String,
+    pub coqui_db_note: i64,
+}
+
+pub fn a_field_named_revision_is_the_record_own(maker: &dyn Maker) {
+    let table = Table::new::<Versioned>("versioned")
+        .key(&["key"])
+        .index(&["revision"]);
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    let first = Versioned {
+        key: "a".to_owned(),
+        revision: 41,
+        title: "first".to_owned(),
+    };
+    let written = store.write(|tx| tx.insert(&table, &first)).unwrap();
+    let got = store
+        .read(|tx| tx.get(&table, &[text("a")]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.row, first);
+    assert_eq!(got.revision, written);
+    let next = Versioned {
+        revision: 42,
+        ..first.clone()
+    };
+    let rewritten = store
+        .write(|tx| tx.update_if(&table, &[text("a")], written, &next))
+        .unwrap();
+    store
+        .read(|tx| {
+            let by_field = tx.find(&table, &Filter::eq("revision", 42), &Order::by_key(), 9)?;
+            assert_eq!(by_field.len(), 1);
+            assert_eq!(by_field[0].row, next);
+            assert_eq!(by_field[0].revision, rewritten);
+            assert_eq!(tx.count(&table, &Filter::eq("revision", rewritten))?, 0);
+            let by_store = tx.find(
+                &table,
+                &Filter::ge(REVISION, rewritten),
+                &Order::desc(REVISION).then_asc("revision"),
+                9,
+            )?;
+            assert_eq!(by_store.len(), 1);
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let refused = RecordSchema::builder("test", 1)
+        .table(&Table::new::<Reserved>("reserved").key(&["key"]))
+        .build()
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("coqui_db_"), "{refused}");
+}
+
+pub fn two_schemas_share_a_database_and_step_on_their_own(maker: &dyn Maker) {
+    let schema = |name: &str, table: &str, version: i64| {
+        let v1 = Table::new::<JobV1>(table).key(&["key"]);
+        let v2 = Table::new::<JobV2>(table).key(&["key"]).index(&["m"]);
+        let builder = RecordSchema::builder(name, version);
+        if version == 1 {
+            return builder.table(&v1).build().unwrap();
+        }
+        builder
+            .table(&v2)
+            .step(2, Step::add_column(table, "m"))
+            .step(2, Step::add_column(table, "note"))
+            .step(2, Step::add_index(table, &["m"]))
+            .build()
+            .unwrap()
+    };
+    let job = |key: &str| JobV1 {
+        key: key.to_owned(),
+        n: 1,
+    };
+    let alpha = maker
+        .store(&schema("alpha", "alpha_jobs", 1))
+        .expect("alpha opens");
+    let beta = maker
+        .store(&schema("beta", "beta_jobs", 1))
+        .expect("beta opens beside it");
+    let alpha_v1 = Table::new::<JobV1>("alpha_jobs").key(&["key"]);
+    let beta_v1 = Table::new::<JobV1>("beta_jobs").key(&["key"]);
+    alpha.write(|tx| tx.insert(&alpha_v1, &job("a"))).unwrap();
+    beta.write(|tx| tx.insert(&beta_v1, &job("b"))).unwrap();
+    drop((alpha, beta));
+
+    let alpha = maker
+        .store(&schema("alpha", "alpha_jobs", 2))
+        .expect("alpha steps to 2");
+    let beta = maker
+        .store(&schema("beta", "beta_jobs", 1))
+        .expect("beta stays at 1");
+    let alpha_v2 = Table::new::<JobV2>("alpha_jobs")
+        .key(&["key"])
+        .index(&["m"]);
+    let got = alpha
+        .read(|tx| tx.get(&alpha_v2, &[text("a")]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.row.m, 7);
+    assert_eq!(
+        beta.read(|tx| tx.count(&beta_v1, &Filter::all())).unwrap(),
+        1
+    );
+    drop((alpha, beta));
+
+    let beta = maker
+        .store(&schema("beta", "beta_jobs", 2))
+        .expect("beta steps to 2");
+    let beta_v2 = Table::new::<JobV2>("beta_jobs").key(&["key"]).index(&["m"]);
+    let got = beta
+        .read(|tx| tx.get(&beta_v2, &[text("b")]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.row.m, 7);
+    drop(beta);
+    maker
+        .store(&schema("alpha", "alpha_jobs", 2))
+        .expect("alpha opens again at 2");
+
+    let older = maker.store(&schema("alpha", "alpha_jobs", 1)).unwrap_err();
+    assert_eq!(older.kind(), ErrorKind::SchemaNewer, "{older}");
+    assert!(older.to_string().contains("alpha"), "{older}");
+    let taken = maker.store(&schema("gamma", "alpha_jobs", 1)).unwrap_err();
+    assert_eq!(taken.kind(), ErrorKind::Usage, "{taken}");
+    assert!(
+        taken.to_string().contains("alpha_jobs") && taken.to_string().contains("alpha"),
+        "{taken}"
+    );
+}
+
+fn legacy_schema(existing: bool) -> RecordSchema {
+    let builder = RecordSchema::builder("legacy", 2)
+        .table(
+            &Table::new::<JobV2>("legacy_jobs")
+                .key(&["key"])
+                .index(&["m"]),
+        )
+        .table(&Table::new::<TaskV2>("tasks").key(&["key"]))
+        .step(2, Step::add_column("legacy_jobs", "m"))
+        .step(2, Step::add_column("legacy_jobs", "note"))
+        .step(2, Step::add_index("legacy_jobs", &["m"]))
+        .step(
+            2,
+            Step::copy(
+                &Table::new::<TaskV1>("legacy_tasks").key(&["key"]),
+                "tasks",
+                parse_task,
+            ),
+        );
+    let builder = if existing {
+        builder.existing(1, &["legacy_jobs", "legacy_tasks"])
+    } else {
+        builder
+    };
+    builder.build().unwrap()
+}
+
+pub fn an_existing_database_is_adopted_and_steps_on(maker: &dyn Maker) {
+    let database = maker.database().expect("the database opens");
+    let text_type = bytewise_text(&database);
+    database
+        .write(|tx| {
+            tx.batch(&format!(
+                "CREATE TABLE legacy_jobs (\"key\" {text_type} PRIMARY KEY, \"n\" BIGINT NOT NULL); \
+                 CREATE TABLE legacy_tasks (\"key\" TEXT PRIMARY KEY, \"n\" TEXT NOT NULL)"
+            ))?;
+            for (key, n) in [("a", 1), ("b", 2)] {
+                tx.execute(
+                    "INSERT INTO legacy_jobs (\"key\", \"n\") VALUES ($1, $2)",
+                    &[text(key), Value::Int(n)],
+                )?;
+            }
+            for (key, n) in [("x", "12"), ("y", " -3")] {
+                tx.execute(
+                    "INSERT INTO legacy_tasks (\"key\", \"n\") VALUES ($1, $2)",
+                    &[text(key), text(n)],
+                )?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let not_said = maker.store(&legacy_schema(false)).unwrap_err();
+    assert_eq!(not_said.kind(), ErrorKind::SchemaLacking, "{not_said}");
+
+    let store = maker
+        .store(&legacy_schema(true))
+        .expect("the database is adopted");
+    let jobs = Table::new::<JobV2>("legacy_jobs")
+        .key(&["key"])
+        .index(&["m"]);
+    let tasks = Table::new::<TaskV2>("tasks").key(&["key"]);
+    let rows = store
+        .read(|tx| tx.find(&jobs, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let rows: Vec<(String, i64, i64, i64)> = rows
+        .into_iter()
+        .map(|r| (r.row.key, r.row.n, r.row.m, r.revision))
+        .collect();
+    assert_eq!(
+        rows,
+        [("a".to_owned(), 1, 7, 0), ("b".to_owned(), 2, 7, 0)],
+        "the rows are there, at revision 0"
+    );
+    let converted = store
+        .read(|tx| tx.find(&tasks, &Filter::all(), &Order::asc("n"), 9))
+        .unwrap();
+    let converted: Vec<(String, i64)> = converted
+        .into_iter()
+        .map(|r| (r.row.key, r.row.n))
+        .collect();
+    assert_eq!(converted, [("y".to_owned(), -3), ("x".to_owned(), 12)]);
+    let written = store
+        .write(|tx| {
+            tx.put(
+                &jobs,
+                &JobV2 {
+                    key: "a".to_owned(),
+                    n: 5,
+                    m: 1,
+                    note: None,
+                },
+            )
+        })
+        .unwrap();
+    assert!(written > 0);
+    drop(store);
+    let again = maker.store(&legacy_schema(true)).expect("it opens again");
+    assert_eq!(again.read(|tx| tx.count(&jobs, &Filter::all())).unwrap(), 2);
+    assert_eq!(
+        again.read(|tx| tx.count(&tasks, &Filter::all())).unwrap(),
+        2
+    );
+}
+
+pub fn an_adopted_table_of_other_column_types_is_refused(maker: &dyn Maker) {
+    let database = maker.database().expect("the database opens");
+    let text_type = bytewise_text(&database);
+    let postgres = database.dialect() == coqui_db::Dialect::Postgres;
+    let mut cases = vec![
+        (
+            "odd_jobs",
+            format!("\"key\" {text_type} PRIMARY KEY, \"n\" TEXT NOT NULL"),
+            "column n of table odd_jobs",
+        ),
+        (
+            "loose_jobs",
+            format!("\"key\" {text_type} PRIMARY KEY, \"n\" BIGINT"),
+            "column n of table loose_jobs",
+        ),
+    ];
+    if postgres {
+        cases.push((
+            "plain_jobs",
+            "\"key\" TEXT PRIMARY KEY, \"n\" BIGINT NOT NULL".to_owned(),
+            "column key of table plain_jobs",
+        ));
+    }
+    for (name, columns, said) in cases {
+        database
+            .write(|tx| tx.batch(&format!("CREATE TABLE {name} ({columns})")))
+            .unwrap();
+        let schema = RecordSchema::builder(name, 1)
+            .table(&Table::new::<JobV1>(name).key(&["key"]))
+            .existing(1, &[name])
+            .build()
+            .unwrap();
+        let refused = maker.store(&schema).unwrap_err();
+        assert_eq!(
+            refused.kind(),
+            ErrorKind::SchemaLacking,
+            "{name}: {refused}"
+        );
+        assert!(refused.to_string().contains(said), "{name}: {refused}");
+        let kept = database
+            .read_one(&format!("SELECT * FROM {name}"), &[])
+            .expect("the table is left as it was");
+        assert!(kept.is_empty());
+    }
 }
 
 pub fn a_files_location_is_not_opened_as_a_database(maker: &dyn Maker) {
