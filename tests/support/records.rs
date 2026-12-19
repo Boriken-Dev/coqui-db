@@ -1394,3 +1394,447 @@ pub fn a_files_location_is_not_opened_as_a_database(maker: &dyn Maker) {
     let refused = Store::open(location, &schema, Settings::default()).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Unsupported, "{refused}");
 }
+
+fn job(key: &str, n: i64) -> JobV1 {
+    JobV1 {
+        key: key.to_owned(),
+        n,
+    }
+}
+
+fn jobs_table(name: &str) -> Table<JobV1> {
+    Table::new::<JobV1>(name).key(&["key"])
+}
+
+fn named<T>(name: &str, version: i64, tables: &[&Table<T>]) -> RecordSchema {
+    tables
+        .iter()
+        .fold(RecordSchema::builder(name, version), |schema, table| {
+            schema.table(*table)
+        })
+        .build()
+        .expect("the record schema builds")
+}
+
+fn core_schema() -> RecordSchema {
+    named("core", 1, &[&jobs_table("core_jobs")])
+}
+
+/// The tables of the database, by their names in lower case.
+fn table_names(database: &coqui_db::Database) -> std::collections::BTreeSet<String> {
+    let sql = match database.dialect() {
+        coqui_db::Dialect::Postgres => {
+            "SELECT tablename::text FROM pg_catalog.pg_tables WHERE schemaname = current_schema()"
+        }
+        _ => "SELECT name FROM sqlite_master WHERE type = 'table'",
+    };
+    database
+        .read_one(sql, &[])
+        .unwrap()
+        .iter()
+        .map(|row| row.text(0).unwrap().to_ascii_lowercase())
+        .collect()
+}
+
+/// One number SQL answers.
+fn number(database: &coqui_db::Database, sql: &str, params: &[Value]) -> i64 {
+    database.read_one(sql, params).unwrap()[0].int(0).unwrap()
+}
+
+/// The revision counter of `table`.
+fn counter(database: &coqui_db::Database, table: &str) -> i64 {
+    number(
+        database,
+        "SELECT revision FROM coqui_db_revisions WHERE tbl = $1",
+        &[text(table)],
+    )
+}
+
+pub fn a_write_spans_attached_schemas_atomically(maker: &dyn Maker) {
+    let core_jobs = jobs_table("core_jobs");
+    let prov_jobs = jobs_table("prov_jobs");
+    let mut store = maker.store(&core_schema()).expect("core opens");
+    store
+        .attach(&named("prov", 1, &[&prov_jobs]))
+        .expect("the provider's schema attaches");
+    store
+        .write(|tx| {
+            tx.insert(&core_jobs, &job("a", 1))?;
+            tx.insert(&prov_jobs, &job("a", 1))
+        })
+        .expect("one write changes both schemas' tables");
+    let failed = store
+        .write(|tx| {
+            tx.insert(&core_jobs, &job("b", 2))?;
+            tx.insert(&prov_jobs, &job("a", 2))
+        })
+        .unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Conflict, "{failed}");
+    let counts = store
+        .read(|tx| {
+            Ok::<_, Error>((
+                tx.count(&core_jobs, &Filter::all())?,
+                tx.count(&prov_jobs, &Filter::all())?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        counts,
+        (1, 1),
+        "the second schema's failure rolled the first schema's write back"
+    );
+    let mut other = maker.store(&core_schema()).expect("core opens again");
+    other.attach(&named("prov", 1, &[&prov_jobs])).unwrap();
+    let got = other
+        .read(|tx| tx.get(&prov_jobs, &[text("a")]))
+        .unwrap()
+        .expect("the provider's row was committed");
+    assert_eq!(got.row, job("a", 1));
+}
+
+pub fn attach_brings_a_newer_version_up_and_leaves_the_same_one(maker: &dyn Maker) {
+    let v1 = jobs_table("prov_jobs");
+    let v2 = Table::new::<JobV2>("prov_jobs").key(&["key"]).index(&["m"]);
+    let prov_v2 = RecordSchema::builder("prov", 2)
+        .table(&v2)
+        .step(2, Step::add_column("prov_jobs", "m"))
+        .step(2, Step::add_column("prov_jobs", "note"))
+        .step(2, Step::add_index("prov_jobs", &["m"]))
+        .build()
+        .unwrap();
+    let mut store = maker.store(&core_schema()).expect("core opens");
+    store.attach(&named("prov", 1, &[&v1])).unwrap();
+    store.write(|tx| tx.insert(&v1, &job("a", 3))).unwrap();
+    let begun = store.database().unwrap().stats();
+    store.attach(&named("prov", 1, &[&v1])).unwrap();
+    assert_eq!(
+        store.database().unwrap().stats(),
+        begun,
+        "attaching a schema the store has at that version sends nothing"
+    );
+
+    store.attach(&prov_v2).expect("version 2 attaches");
+    let got = store
+        .read(|tx| tx.get(&v2, &[text("a")]))
+        .unwrap()
+        .expect("the row stays");
+    assert_eq!((got.row.n, got.row.m, got.row.note), (3, 7, None));
+    let stale = store.read(|tx| tx.count(&v1, &Filter::all())).unwrap_err();
+    assert_eq!(stale.kind(), ErrorKind::Usage, "{stale}");
+    let older = store.attach(&named("prov", 1, &[&v1])).unwrap_err();
+    assert_eq!(older.kind(), ErrorKind::SchemaNewer, "{older}");
+    assert_eq!(
+        number(
+            store.database().unwrap(),
+            "SELECT version FROM coqui_db_schema WHERE name = $1",
+            &[text("prov")]
+        ),
+        2
+    );
+
+    let mut again = maker.store(&core_schema()).expect("core opens again");
+    again
+        .attach(&prov_v2)
+        .expect("version 2 attaches with no step left");
+    assert_eq!(again.read(|tx| tx.count(&v2, &Filter::all())).unwrap(), 1);
+}
+
+pub fn a_table_of_a_schema_not_attached_is_refused(maker: &dyn Maker) {
+    let prov_jobs = jobs_table("prov_jobs");
+    let prov = named("prov", 1, &[&prov_jobs]);
+    drop(maker.store(&prov).expect("the provider's tables are made"));
+    let mut store = maker.store(&core_schema()).expect("core opens");
+    let before = store.database().unwrap().stats().statements;
+    let refused = store
+        .read(|tx| tx.count(&prov_jobs, &Filter::all()))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("prov_jobs"), "{refused}");
+    assert_eq!(
+        store.database().unwrap().stats().statements,
+        before,
+        "nothing sent"
+    );
+    let refused = store
+        .write(|tx| tx.insert(&prov_jobs, &job("a", 1)))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+
+    store.attach(&prov).unwrap();
+    store
+        .write(|tx| tx.insert(&prov_jobs, &job("a", 1)))
+        .expect("once attached, its tables are written");
+}
+
+pub fn attach_keeps_each_table_with_its_schema(maker: &dyn Maker) {
+    let core_jobs = jobs_table("core_jobs");
+    let mut store = maker.store(&core_schema()).expect("core opens");
+    store
+        .write(|tx| tx.insert(&core_jobs, &job("a", 1)))
+        .unwrap();
+
+    let thief = named("thief", 1, &[&core_jobs]);
+    let refused = store.attach(&thief).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    let said = refused.to_string();
+    assert!(
+        said.contains("core_jobs") && said.contains("core"),
+        "{said}"
+    );
+    let mut bystander = maker
+        .store(&named("bystander", 1, &[&jobs_table("bystander_jobs")]))
+        .unwrap();
+    let refused = bystander.attach(&thief).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+
+    let own = jobs_table("thief_jobs");
+    store.attach(&named("thief", 1, &[&own])).unwrap();
+    let stealing = RecordSchema::builder("thief", 2)
+        .table(&own)
+        .step(2, Step::copy(&core_jobs, "thief_jobs", Ok))
+        .build()
+        .unwrap();
+    let refused = store.attach(&stealing).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("core_jobs"), "{refused}");
+    let counts = store
+        .read(|tx| {
+            Ok::<_, Error>((
+                tx.count(&core_jobs, &Filter::all())?,
+                tx.count(&own, &Filter::all())?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(counts, (1, 0), "the other schema's table is untouched");
+}
+
+pub fn sql_runs_in_the_records_transaction(maker: &dyn Maker) {
+    let jobs = jobs_table("jobs");
+    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    let database = maker.database().unwrap();
+    database
+        .write(|tx| tx.batch("CREATE TABLE texts (\"key\" TEXT PRIMARY KEY, body TEXT NOT NULL)"))
+        .unwrap();
+    let insert_text = "INSERT INTO texts (\"key\", body) VALUES ($1, $2)";
+    let seen = store
+        .write(|tx| {
+            tx.put(&jobs, &job("a", 1))?;
+            tx.sql(|sql| sql.execute(insert_text, &[text("a"), text("first")]))?;
+            tx.sql(|sql| sql.query_opt("SELECT n FROM jobs WHERE \"key\" = $1", &[text("a")]))?
+                .expect("the SQL sees the record written before it")
+                .int(0)
+        })
+        .expect("a record and a row of SQL commit together");
+    assert_eq!(seen, 1);
+
+    let failed = store
+        .write(|tx| {
+            tx.put(&jobs, &job("b", 2))?;
+            tx.sql(|sql| sql.execute(insert_text, &[text("a"), text("again")]))
+        })
+        .unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Conflict, "{failed}");
+    let failed = store
+        .write(|tx| {
+            tx.sql(|sql| {
+                sql.batch("CREATE TABLE scratch_notes (note TEXT)")?;
+                sql.execute(insert_text, &[text("c"), text("third")])
+            })?;
+            tx.put(&jobs, &job("c", 3))?;
+            tx.insert(&jobs, &job("a", 4))
+        })
+        .unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Conflict, "{failed}");
+
+    let texts: Vec<(String, String)> = database
+        .read_one("SELECT \"key\", body FROM texts ORDER BY \"key\"", &[])
+        .unwrap()
+        .iter()
+        .map(|row| (row.text(0).unwrap(), row.text(1).unwrap()))
+        .collect();
+    assert_eq!(
+        texts,
+        [("a".to_owned(), "first".to_owned())],
+        "the SQL rolled back with the records"
+    );
+    assert!(!table_names(&database).contains("scratch_notes"));
+    let jobs_left = store
+        .read(|tx| tx.find(&jobs, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let jobs_left: Vec<JobV1> = jobs_left.into_iter().map(|stored| stored.row).collect();
+    assert_eq!(
+        jobs_left,
+        [job("a", 1)],
+        "the records rolled back with the SQL"
+    );
+    let bodies = store
+        .read(|tx| tx.sql(|sql| sql.query("SELECT body FROM texts", &[])))
+        .unwrap();
+    assert_eq!(bodies.len(), 1, "a read transaction runs SQL too");
+}
+
+pub fn a_record_tx_runs_within_a_database_transaction(maker: &dyn Maker) {
+    let jobs = jobs_table("jobs");
+    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    let database = store.database().unwrap();
+    database
+        .write(|tx| tx.batch("CREATE TABLE texts (\"key\" TEXT PRIMARY KEY, body TEXT NOT NULL)"))
+        .unwrap();
+    let insert_text = "INSERT INTO texts (\"key\", body) VALUES ($1, $2)";
+    database
+        .write(|tx| {
+            RecordTx::within(tx, &store)?.put(&jobs, &job("a", 1))?;
+            tx.execute(insert_text, &[text("a"), text("first")])
+        })
+        .expect("a record and a row of SQL commit together");
+    let failed = database
+        .write(|tx| {
+            RecordTx::within(tx, &store)?.put(&jobs, &job("b", 2))?;
+            tx.execute(insert_text, &[text("b"), text("second")])?;
+            RecordTx::within(tx, &store)?.insert(&jobs, &job("a", 3))
+        })
+        .unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Conflict, "{failed}");
+    assert_eq!(number(database, "SELECT count(*) FROM texts", &[]), 1);
+    let counted = database
+        .read(|tx| RecordTx::within(tx, &store)?.count(&jobs, &Filter::all()))
+        .unwrap();
+    assert_eq!(counted, 1, "both rolled back together");
+
+    let other = maker.database().unwrap();
+    let refused = other
+        .read(|tx| RecordTx::within(tx, &store).map(|_| ()))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}
+
+/// Two writers that cross two tables, each adding a row of SQL first: the one PostgreSQL fails
+/// runs again, its first SQL rolled back, so each write's SQL row is there once.
+pub fn a_retried_write_leaves_its_sql_done_once(maker: &dyn Maker) {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let left = jobs_table("left_jobs");
+    let right = jobs_table("right_jobs");
+    let schema = named("crossing", 1, &[&left, &right]);
+    let one = maker.store(&schema).expect("the first store opens");
+    let two = maker.store(&schema).expect("the second store opens");
+    one.database()
+        .unwrap()
+        .write(|tx| tx.batch("CREATE TABLE side_log (who TEXT NOT NULL, round BIGINT NOT NULL)"))
+        .unwrap();
+    let rounds = 3;
+    let attempts = AtomicUsize::new(0);
+    for round in 0..rounds {
+        let meet = Barrier::new(2);
+        let results: Vec<coqui_db::Result<i64>> = std::thread::scope(|scope| {
+            let writers: Vec<_> = [("one", &one, &left, &right), ("two", &two, &right, &left)]
+                .into_iter()
+                .map(|(who, store, first, second)| {
+                    let (attempts, meet) = (&attempts, &meet);
+                    scope.spawn(move || {
+                        let mut tries = 0;
+                        store.write(|tx| {
+                            tries += 1;
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            tx.sql(|sql| {
+                                sql.execute(
+                                    "INSERT INTO side_log (who, round) VALUES ($1, $2)",
+                                    &[text(who), Value::Int(round)],
+                                )
+                            })?;
+                            tx.put(first, &job(&round.to_string(), 1))?;
+                            if tries == 1 {
+                                meet.wait();
+                            }
+                            tx.put(second, &job(&round.to_string(), 2))
+                        })
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().expect("the writer does not panic"))
+                .collect()
+        });
+        for result in results {
+            result.expect("each write finishes");
+        }
+    }
+    assert!(
+        attempts.load(Ordering::SeqCst) > 2 * rounds as usize,
+        "the writers met and one ran again"
+    );
+    let database = one.database().unwrap();
+    assert_eq!(
+        number(database, "SELECT count(*) FROM side_log", &[]),
+        2 * rounds,
+        "each write's SQL row once, however many times it ran"
+    );
+    assert_eq!(
+        number(
+            database,
+            "SELECT count(*) FROM (SELECT DISTINCT who, round FROM side_log) AS once",
+            &[]
+        ),
+        2 * rounds
+    );
+}
+
+pub fn delete_where_counts_and_moves_the_revision_once(maker: &dyn Maker) {
+    let table = items();
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let database = store.database().unwrap();
+    store
+        .write(|tx| {
+            for n in 1..=5 {
+                tx.insert(&table, &item(&format!("k{n}"), n, None, "x", false, b""))?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let before = counter(database, "items");
+    let removed = store
+        .write(|tx| {
+            Ok::<_, Error>((
+                tx.delete_where(&table, &Filter::le("n", 2))?,
+                tx.delete_where(&table, &Filter::eq("n", 5))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(removed, (2, 1));
+    assert_eq!(
+        counter(database, "items"),
+        before + 1,
+        "one move for the transaction"
+    );
+    let left = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    assert_eq!(keys(&left), ["k3", "k4"]);
+
+    let none = store
+        .write(|tx| tx.delete_where(&table, &Filter::eq("n", 99)))
+        .unwrap();
+    assert_eq!(none, 0);
+    assert_eq!(
+        counter(database, "items"),
+        before + 1,
+        "nothing deleted, nothing moved"
+    );
+
+    let before = database.stats().statements;
+    let unknown = store
+        .read(|tx| tx.delete_where(&table, &Filter::eq("nope", 1)))
+        .unwrap_err();
+    assert_eq!(unknown.kind(), ErrorKind::Usage, "{unknown}");
+    assert_eq!(database.stats().statements, before, "nothing sent");
+    let read_only = store
+        .read(|tx| tx.delete_where(&table, &Filter::all()))
+        .unwrap_err();
+    assert_eq!(read_only.kind(), ErrorKind::Usage, "{read_only}");
+    assert_eq!(
+        store.read(|tx| tx.count(&table, &Filter::all())).unwrap(),
+        2
+    );
+}

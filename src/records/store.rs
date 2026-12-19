@@ -19,6 +19,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::location::Location;
 use crate::settings::Settings;
+use crate::transaction::Transaction;
 use crate::value::{Row, Value};
 
 /// How many times [`Store::write`] runs its work when the database fails it for contention.
@@ -36,11 +37,13 @@ pub struct Stored<T> {
     pub row: T,
 }
 
-/// Tables of records kept in a database, brought up to a [`RecordSchema`] when opened.
+/// Tables of records kept in a database, brought up to a [`RecordSchema`] when opened, and to
+/// each schema [`attach`](Self::attach)ed after.
 #[derive(Debug)]
 pub struct Store {
     database: Database,
-    schema: RecordSchema,
+    /// The schema the store was opened with, then those attached, each as last brought up.
+    schemas: Vec<RecordSchema>,
 }
 
 impl Store {
@@ -82,8 +85,58 @@ impl Store {
         sql::migrate(&database, schema)?;
         Ok(Self {
             database,
-            schema: schema.clone(),
+            schemas: vec![schema.clone()],
         })
+    }
+
+    /// Brings the records of `schema` up to date as [`with_database`](Self::with_database) does,
+    /// beside the schemas the store already has, and lets this store's transactions use its
+    /// tables: one [`write`](Self::write) then changes tables of several schemas atomically.
+    ///
+    /// A schema of a name the store has at the same version is left as it is, with nothing
+    /// sent; at another version it is brought to that one and replaces it. Each table still
+    /// belongs to one schema: a schema declaring a table another owns, or a step changing one
+    /// (a copy from it included), is refused and nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for a table another schema of this store declares, and as
+    /// [`with_database`](Self::with_database) otherwise; `SchemaNewer` for a version below the
+    /// database's.
+    pub fn attach(&mut self, schema: &RecordSchema) -> Result<()> {
+        if self
+            .schemas
+            .iter()
+            .any(|open| open.name == schema.name && open.version == schema.version)
+        {
+            return Ok(());
+        }
+        for def in &schema.tables {
+            let owner = self.schemas.iter().find(|open| {
+                open.name != schema.name
+                    && open
+                        .tables
+                        .iter()
+                        .any(|other| other.name.eq_ignore_ascii_case(&def.name))
+            });
+            if let Some(owner) = owner {
+                return Err(Error::usage(format!(
+                    "table {} belongs to the record schema {}, and the schema {} declares it \
+                     too: a table belongs to one schema",
+                    def.name, owner.name, schema.name
+                )));
+            }
+        }
+        sql::migrate(&self.database, schema)?;
+        match self
+            .schemas
+            .iter_mut()
+            .find(|open| open.name == schema.name)
+        {
+            Some(open) => *open = schema.clone(),
+            None => self.schemas.push(schema.clone()),
+        }
+        Ok(())
     }
 
     /// The database the records are kept in, for statements of SQL beside them.
@@ -92,10 +145,10 @@ impl Store {
         Some(&self.database)
     }
 
-    /// The schema the store was opened with.
+    /// The schema the store was opened with, at the version it was last brought to.
     #[must_use]
     pub fn schema(&self) -> &RecordSchema {
-        &self.schema
+        &self.schemas[0]
     }
 
     /// Runs `work` in a transaction that writes nothing: it sees one snapshot.
@@ -108,7 +161,7 @@ impl Store {
         work: impl FnOnce(&mut RecordTx<'_>) -> core::result::Result<T, E>,
     ) -> core::result::Result<T, E> {
         self.database
-            .read(|tx| work(&mut RecordTx::new(tx, &self.schema)))
+            .read(|tx| work(&mut RecordTx::new(tx, &self.schemas)))
     }
 
     /// Runs `work` in a write transaction, committed when it returns `Ok` and rolled back when
@@ -118,7 +171,9 @@ impl Store {
     /// the end, so two transactions writing the same tables in opposite orders can wait on each
     /// other. The database then fails one of them as `Contended`: when a record operation of
     /// `work` failed so and `work` returned `Err`, the transaction is rolled back and `work` runs
-    /// again, up to 4 times in all. `work` may therefore run more than once.
+    /// again, up to 4 times in all. `work` may therefore run more than once, and what it does
+    /// outside the transaction is done again; what it does inside, SQL run through
+    /// [`RecordTx::sql`] included, is rolled back with the run that failed.
     ///
     /// # Errors
     ///
@@ -132,7 +187,7 @@ impl Store {
         loop {
             let mut contended = false;
             let result = self.database.write(|tx| {
-                let mut records = RecordTx::new(tx, &self.schema);
+                let mut records = RecordTx::new(tx, &self.schemas);
                 let result = work(&mut records);
                 contended = records.sql.contended;
                 result
@@ -183,16 +238,21 @@ impl Sql for Watched<'_> {
     fn require_write(&self, reason: &str) -> Result<()> {
         self.sql.require_write(reason)
     }
+    fn transaction(&mut self, work: &mut dyn FnMut(&mut Transaction<'_>)) {
+        self.sql.transaction(work);
+    }
 }
 
 /// The record operations of one transaction of a [`Store`].
 ///
-/// Every operation names a [`Table`] the store's schema declares, as it declares it (`Usage`
-/// otherwise). A table's revision moves on once per writing transaction, at its first write,
-/// and every row that transaction writes is stamped with it.
+/// Every operation names a [`Table`] that a schema the store was opened with or has attached
+/// declares, as it declares it (`Usage`, naming the table, otherwise). A table's revision moves
+/// on once per writing transaction, at its first write, and every row that transaction writes
+/// is stamped with it. [`Store::read`] and [`Store::write`] give one; [`within`](Self::within)
+/// makes one over a transaction of the caller's.
 pub struct RecordTx<'a> {
     sql: Watched<'a>,
-    schema: &'a RecordSchema,
+    schemas: &'a [RecordSchema],
     revisions: BTreeMap<String, i64>,
 }
 
@@ -206,28 +266,49 @@ impl fmt::Debug for RecordTx<'_> {
 }
 
 impl<'a> RecordTx<'a> {
-    fn new(sql: &'a mut (dyn Sql + 'a), schema: &'a RecordSchema) -> Self {
+    /// The record operations of `store` in `tx`, a transaction the caller began on the store's
+    /// own database (`store.database()`), so code built on [`Database::write`] and
+    /// [`Database::read`] runs them beside its SQL and commits or rolls back both as one.
+    ///
+    /// Make one per transaction: each moves a table's revision at its own first write to it,
+    /// so a second over the same transaction moves it again. Nothing runs the work again on
+    /// `Contended`, as [`Store::write`] does: the failure is the caller's.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for a transaction of another [`Database`] handle, even on the same database:
+    /// the store knows its tables are up to date on its own handle's.
+    pub fn within(tx: &'a mut Transaction<'_>, store: &'a Store) -> Result<Self> {
+        if !store.database.began(tx) {
+            return Err(Error::usage(
+                "a record transaction is made over a transaction of the store's own database",
+            ));
+        }
+        Ok(Self::new(tx, &store.schemas))
+    }
+
+    fn new(sql: &'a mut (dyn Sql + 'a), schemas: &'a [RecordSchema]) -> Self {
         Self {
             sql: Watched {
                 sql,
                 contended: false,
             },
-            schema,
+            schemas,
             revisions: BTreeMap::new(),
         }
     }
 
-    /// The table as the store's schema declares it.
+    /// The table as the store's schemas declare it.
     fn def<T>(&self, table: &Table<T>) -> Result<&'a Def> {
         let def = table.checked()?;
-        match self.schema.def(&def.name) {
+        match self.schemas.iter().find_map(|schema| schema.def(&def.name)) {
             Some(declared) if declared == def => Ok(declared),
             Some(_) => Err(Error::usage(format!(
-                "table {} is declared otherwise in the store's schema",
+                "table {} is declared otherwise in the store's schemas",
                 def.name
             ))),
             None => Err(Error::usage(format!(
-                "table {} is not in the store's schema",
+                "table {} is in no schema the store has opened or attached",
                 def.name
             ))),
         }
@@ -384,6 +465,25 @@ impl<'a> RecordTx<'a> {
         Ok(removed)
     }
 
+    /// Removes every row `filter` answers, and answers how many: the table's revision moves on
+    /// when one or more went, as for any write, and stays when none did.
+    ///
+    /// # Errors
+    ///
+    /// `Usage`, before anything is sent, for a filter the table cannot answer, and in a read
+    /// transaction.
+    pub fn delete_where<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64> {
+        let def = self.def(table)?;
+        filter.check(def)?;
+        self.sql
+            .require_write("a record is removed in a write transaction")?;
+        let removed = sql::delete_where(&mut self.sql, def, filter)?;
+        if removed > 0 {
+            self.revision(def)?;
+        }
+        Ok(removed)
+    }
+
     /// At most `limit` rows `filter` answers, in `order` then by key (`usize::MAX` for all).
     ///
     /// # Errors
@@ -421,6 +521,35 @@ impl<'a> RecordTx<'a> {
         let def = self.def(table)?;
         filter.check(def)?;
         sql::count(&mut self.sql, def, filter)
+    }
+
+    /// Runs `work` on the SQL transaction the records are written in, so SQL beside them
+    /// commits or rolls back with them, and answers what `work` does.
+    ///
+    /// `work` may read any table, a record table included, and sees what this transaction
+    /// wrote. It may write tables of its own. It must not write the rows of a record table: a
+    /// row it writes keeps the revision it gives it (0 when it leaves the column out) and moves
+    /// no counter, so the store does not know it changed. Nor may it alter or drop a record
+    /// table, `coqui_db_schema` or `coqui_db_revisions`. In a [`Store::write`] that runs again
+    /// after `Contended`, `work` runs again too, its earlier run rolled back.
+    ///
+    /// # Errors
+    ///
+    /// `work`'s own; a `Contended` one makes [`Store::write`] run its work again, as a record
+    /// operation's does.
+    pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut work = Some(work);
+        let mut answer = None;
+        self.sql.sql.transaction(&mut |tx| {
+            answer = work.take().map(|work| work(tx));
+        });
+        let answer = answer.unwrap_or_else(|| {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "this store keeps its records without SQL",
+            ))
+        });
+        self.sql.note(answer)
     }
 
     /// The store's clock, in Unix seconds: the database's own.

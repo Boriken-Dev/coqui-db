@@ -76,6 +76,7 @@ pub struct coqui_db::records::RecordTx<'a>
 impl<'a> coqui_db::records::RecordTx<'a>
 pub fn coqui_db::records::RecordTx<'a>::count<T>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Filter) -> coqui_db::Result<u64>
 pub fn coqui_db::records::RecordTx<'a>::delete<T>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value]) -> coqui_db::Result<bool>
+pub fn coqui_db::records::RecordTx<'a>::delete_where<T>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Filter) -> coqui_db::Result<u64>
 pub fn coqui_db::records::RecordTx<'a>::find<T: guatiao::value::visit::FromWalk>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Filter, &coqui_db::records::Order, usize) -> coqui_db::Result<alloc::vec::Vec<coqui_db::records::Stored<T>>>
 pub fn coqui_db::records::RecordTx<'a>::get<T: guatiao::value::visit::FromWalk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value]) -> coqui_db::Result<core::option::Option<coqui_db::records::Stored<T>>>
 pub fn coqui_db::records::RecordTx<'a>::insert<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
@@ -83,7 +84,9 @@ pub fn coqui_db::records::RecordTx<'a>::insert_at<T: guatiao::value::visit::Walk
 pub fn coqui_db::records::RecordTx<'a>::now(&mut self) -> coqui_db::Result<f64>
 pub fn coqui_db::records::RecordTx<'a>::put<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::put_at<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], &T) -> coqui_db::Result<i64>
+pub fn coqui_db::records::RecordTx<'a>::sql<T>(&mut self, impl core::ops::function::FnOnce(&mut coqui_db::Transaction<'_>) -> coqui_db::Result<T>) -> coqui_db::Result<T>
 pub fn coqui_db::records::RecordTx<'a>::update_if<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], i64, &T) -> coqui_db::Result<i64>
+pub fn coqui_db::records::RecordTx<'a>::within(&'a mut coqui_db::Transaction<'_>, &'a coqui_db::records::Store) -> coqui_db::Result<Self>
 impl core::fmt::Debug for coqui_db::records::RecordTx<'_>
 pub fn coqui_db::records::RecordTx<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct coqui_db::records::Step(_)
@@ -96,6 +99,7 @@ impl core::fmt::Debug for coqui_db::records::Step
 pub fn coqui_db::records::Step::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct coqui_db::records::Store
 impl coqui_db::records::Store
+pub fn coqui_db::records::Store::attach(&mut self, &coqui_db::records::RecordSchema) -> coqui_db::Result<()>
 pub fn coqui_db::records::Store::database(&self) -> core::option::Option<&coqui_db::Database>
 pub fn coqui_db::records::Store::open(coqui_db::location::Location, &coqui_db::records::RecordSchema, coqui_db::Settings) -> coqui_db::Result<Self>
 pub fn coqui_db::records::Store::read<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_db::records::RecordTx<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>

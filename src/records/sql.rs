@@ -8,8 +8,9 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::Write as _;
 
+use super::copy;
 use super::filter::{Filter, Node, Op, Order, column_kind};
-use super::row::{self, KeyGiven};
+use super::row;
 use super::schema::{RecordSchema, Step, StepKind};
 use super::table::{ColumnKind, Def, REVISION};
 use crate::database::Database;
@@ -30,6 +31,8 @@ pub(crate) trait Sql {
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>>;
     fn now(&mut self) -> Result<f64>;
     fn require_write(&self, reason: &str) -> Result<()>;
+    /// Runs `work` on the transaction underneath, when there is one.
+    fn transaction(&mut self, work: &mut dyn FnMut(&mut Transaction<'_>));
 }
 
 impl Sql for Transaction<'_> {
@@ -48,10 +51,13 @@ impl Sql for Transaction<'_> {
     fn require_write(&self, reason: &str) -> Result<()> {
         Transaction::require_write(self, reason)
     }
+    fn transaction(&mut self, work: &mut dyn FnMut(&mut Transaction<'_>)) {
+        work(self);
+    }
 }
 
 /// `name` as a quoted SQL name, so any name a table allows is kept as it is.
-fn quote(name: &str) -> String {
+pub(super) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -82,7 +88,7 @@ fn int_type(dialect: Dialect) -> &'static str {
 
 /// A name of at most 25 bytes for something this crate makes on `parts`, the same every run:
 /// FNV-1a over the parts.
-fn made_name(prefix: &str, parts: &[&str]) -> String {
+pub(super) fn made_name(prefix: &str, parts: &[&str]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for byte in part.bytes().chain([0]) {
@@ -99,7 +105,7 @@ fn index_name(def: &Def, index: &[usize]) -> String {
     made_name("coqui_ix_", &parts)
 }
 
-fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
+pub(super) fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
     let mut sql = format!("CREATE TABLE {} (", quote(name));
     for column in &def.columns {
         let _ = write!(
@@ -132,7 +138,11 @@ fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
     sql
 }
 
-fn create_indexes(tx: &mut Transaction<'_>, def: &Def, present: &BTreeSet<String>) -> Result<()> {
+pub(super) fn create_indexes(
+    tx: &mut Transaction<'_>,
+    def: &Def,
+    present: &BTreeSet<String>,
+) -> Result<()> {
     for index in &def.indexes {
         let name = index_name(def, index);
         if present.contains(&name.to_ascii_lowercase()) {
@@ -289,6 +299,16 @@ pub(crate) fn update_if(
     sql.execute(&statement, &params)
 }
 
+/// Removes the rows of `def` a checked `filter` answers; answers how many.
+pub(crate) fn delete_where(sql: &mut dyn Sql, def: &Def, filter: &Filter) -> Result<u64> {
+    let mut params = Vec::new();
+    let condition = condition(def, &filter.0, sql.dialect(), &mut params);
+    sql.execute(
+        &format!("DELETE FROM {} WHERE {condition}", quote(&def.name)),
+        &params,
+    )
+}
+
 pub(crate) fn delete(sql: &mut dyn Sql, def: &Def, key: &[Value]) -> Result<u64> {
     let mut params = Vec::new();
     let condition = key_condition(def, key, &mut params);
@@ -420,7 +440,7 @@ struct Migration<'a, 't> {
 }
 
 /// Names a catalog holds, in lower case.
-enum Catalog {
+pub(super) enum Catalog {
     Tables,
     Indexes,
 }
@@ -593,7 +613,7 @@ fn add_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     Ok(())
 }
 
-fn add_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) -> Result<()> {
+pub(super) fn add_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) -> Result<()> {
     tx.execute(
         &format!(
             "INSERT INTO {REVISIONS} (tbl, owner, revision) VALUES ($1, $2, 0) \
@@ -604,7 +624,7 @@ fn add_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) -> Result<()>
     .map(|_| ())
 }
 
-fn names(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<BTreeSet<String>> {
+pub(super) fn names(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<BTreeSet<String>> {
     let sql = match (tx.dialect(), catalog) {
         (Dialect::Postgres, Catalog::Tables) => {
             "SELECT c.relname::text FROM pg_catalog.pg_class c \
@@ -754,6 +774,7 @@ fn run_step(
         .def(step.table())
         .ok_or_else(|| Error::usage(format!("no table {}", step.table())))?;
     let dialect = tx.dialect();
+    refuse_others(tx, schema, step)?;
     match &step.0 {
         StepKind::AddTable(_) => {
             if !names(tx, &Catalog::Tables)?.contains(&def.name.to_ascii_lowercase()) {
@@ -777,9 +798,40 @@ fn run_step(
             create_indexes(tx, def, &indexes)
         }
         StepKind::Copy { from, convert, .. } => {
-            copy(tx, from, def, version, &schema.name, convert.as_ref())
+            copy::copy(tx, from, def, version, &schema.name, convert.as_ref())
         }
     }
+}
+
+/// Refuses a step that changes a table another schema owns: a schema changes its own tables
+/// only, and a copy drops the table it copies from.
+fn refuse_others(tx: &mut Transaction<'_>, schema: &RecordSchema, step: &Step) -> Result<()> {
+    let mut changed = vec![step.table()];
+    if let StepKind::Copy { from, .. } = &step.0 {
+        changed.push(&from.name);
+    }
+    for table in changed {
+        if let Some(owner) = owner_of(tx, table)?
+            && owner != schema.name
+        {
+            return Err(Error::usage(format!(
+                "a step of the record schema {} changes table {table}, which belongs to the \
+                 record schema {owner}: a schema changes its own tables only",
+                schema.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The schema that owns `table`, if one does.
+fn owner_of(tx: &mut Transaction<'_>, table: &str) -> Result<Option<String>> {
+    tx.query_opt(
+        &format!("SELECT owner FROM {REVISIONS} WHERE tbl = $1"),
+        &[Value::from(table)],
+    )?
+    .map(|row| row.text(0))
+    .transpose()
 }
 
 /// Adds column `index` of `def`, the rows already there taking its default.
@@ -835,85 +887,6 @@ fn sqlite_literal(value: &Value) -> Result<String> {
             hex
         }
     })
-}
-
-/// Moves every row of `from` into `into` through `convert`, then drops `from`.
-fn copy(
-    tx: &mut Transaction<'_>,
-    from: &Def,
-    into: &Def,
-    version: i64,
-    owner: &str,
-    convert: &(
-         dyn Fn(guatiao::Value) -> core::result::Result<guatiao::Value, guatiao::MapError>
-             + Send
-             + Sync
-     ),
-) -> Result<()> {
-    let dialect = tx.dialect();
-    let tables = names(tx, &Catalog::Tables)?;
-    if !tables.contains(&from.name.to_ascii_lowercase()) {
-        return Err(Error::new(
-            ErrorKind::SchemaLacking,
-            format!(
-                "a copy from table {} into table {} finds no table {}",
-                from.name, into.name, from.name
-            ),
-        ));
-    }
-    let in_place = from.name.eq_ignore_ascii_case(&into.name)
-        || !tables.contains(&into.name.to_ascii_lowercase());
-    let target = if in_place {
-        let target = made_name("coqui_db_copy_", &[&into.name, &version.to_string()]);
-        tx.batch(&create_table(into, &target, dialect))?;
-        target
-    } else {
-        into.name.clone()
-    };
-    add_counter(tx, &into.name, owner)?;
-    let revision = bump(&mut *tx, &into.name)?;
-    // Only the columns `from` declares: a table made without this crate has no revision.
-    let fields: Vec<String> = from.columns.iter().map(|c| quote(c.name())).collect();
-    let read = format!("SELECT {} FROM {}", fields.join(", "), quote(&from.name));
-    let outside: Vec<usize> = from
-        .key
-        .iter()
-        .copied()
-        .filter(|index| !from.columns[*index].is_field())
-        .collect();
-    for stored in tx.query(&read, &[])? {
-        let cells = stored.into_values();
-        let old: guatiao::Value = row::decode(from, &cells)?;
-        let new = convert(old).map_err(|error| {
-            Error::invalid_data(format!(
-                "copying table {} into table {}: {error}",
-                from.name, into.name
-            ))
-        })?;
-        let parts: Vec<Value> = outside.iter().map(|index| cells[*index].clone()).collect();
-        let cells = row::encode(into, &new, KeyGiven::Outside(&parts)).map_err(|error| {
-            Error::invalid_data(format!("copying table {} into {error}", from.name))
-        })?;
-        if insert(&mut *tx, into, &target, &cells, revision, false)? == 0 {
-            return Err(Error::new(
-                ErrorKind::Conflict,
-                format!(
-                    "copying table {} into table {}: two rows convert to one key",
-                    from.name, into.name
-                ),
-            ));
-        }
-    }
-    tx.batch(&format!("DROP TABLE {}", quote(&from.name)))?;
-    if in_place {
-        tx.batch(&format!(
-            "ALTER TABLE {} RENAME TO {}",
-            quote(&target),
-            quote(&into.name)
-        ))?;
-    }
-    let indexes = names(tx, &Catalog::Indexes)?;
-    create_indexes(tx, into, &indexes)
 }
 
 /// Refuses a database that lacks a table, column or index the schema declares, or keeps a

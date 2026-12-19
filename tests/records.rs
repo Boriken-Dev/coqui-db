@@ -43,7 +43,26 @@ on_each_store!(
     an_existing_database_is_adopted_and_steps_on,
     an_adopted_table_of_other_column_types_is_refused,
     a_files_location_is_not_opened_as_a_database,
+    a_write_spans_attached_schemas_atomically,
+    attach_brings_a_newer_version_up_and_leaves_the_same_one,
+    a_table_of_a_schema_not_attached_is_refused,
+    attach_keeps_each_table_with_its_schema,
+    sql_runs_in_the_records_transaction,
+    a_record_tx_runs_within_a_database_transaction,
+    delete_where_counts_and_moves_the_revision_once,
 );
+
+/// On SQLite one writer holds the database from its first statement, so writers never cross.
+#[cfg(feature = "testing")]
+mod a_retried_write_leaves_its_sql_done_once {
+    #[test]
+    #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+    fn on_postgres() {
+        crate::support::records::a_retried_write_leaves_its_sql_done_once(
+            &crate::support::postgres(),
+        );
+    }
+}
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.
 #[cfg(feature = "testing")]

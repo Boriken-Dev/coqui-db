@@ -446,6 +446,12 @@ impl Database {
         }
     }
 
+    /// Whether `tx` is a transaction of this handle.
+    #[cfg(feature = "records")]
+    pub(crate) fn began(&self, tx: &Transaction<'_>) -> bool {
+        core::ptr::eq(tx.counters, &self.counters)
+    }
+
     /// A write transaction that makes or checks the schema.
     pub(crate) fn migration<T>(
         &self,

@@ -17,6 +17,8 @@ mod schema;
 mod table;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod copy;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod sql;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod store;
