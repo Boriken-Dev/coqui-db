@@ -7,7 +7,8 @@
 
 use super::row::{self, KeyGiven};
 use super::sql::{
-    Catalog, add_counter, bump, create_indexes, create_table, insert, made_name, names, quote,
+    Catalog, REVISIONS, add_counter, bump, create_indexes, create_table, insert, made_name, names,
+    quote,
 };
 use super::table::Def;
 use crate::error::{Error, ErrorKind, Result};
@@ -85,6 +86,12 @@ pub(super) fn copy(
         }
     }
     tx.batch(&format!("DROP TABLE {}", quote(&from.name)))?;
+    if from.name != into.name {
+        tx.execute(
+            &format!("DELETE FROM {REVISIONS} WHERE tbl = $1 AND owner = $2"),
+            &[Value::from(from.name.as_str()), Value::from(owner)],
+        )?;
+    }
     if in_place {
         tx.batch(&format!(
             "ALTER TABLE {} RENAME TO {}",

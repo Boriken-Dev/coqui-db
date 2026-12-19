@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use coqui_db::records::{
-    ColumnKind, Filter, Order, REVISION, RecordSchema, RecordTx, Step, Store, Stored, Table,
+    ColumnKind, Filter, Order, REVISION, RecordSchema, RecordTx, Retire, Step, Store, Stored, Table,
 };
 use coqui_db::{Error, ErrorKind, Settings, Value};
 use guatiao::schema::SchemaRef;
@@ -1779,6 +1779,180 @@ pub fn a_retried_write_leaves_its_sql_done_once(maker: &dyn Maker) {
         ),
         2 * rounds
     );
+}
+
+fn provider_tables() -> (Table<JobV1>, Table<JobV1>, RecordSchema) {
+    let prov_a = jobs_table("prov_a");
+    let prov_b = jobs_table("prov_b");
+    let prov = named("prov", 1, &[&prov_a, &prov_b]);
+    (prov_a, prov_b, prov)
+}
+
+pub fn retire_refuses_tables_holding_rows_unless_told(maker: &dyn Maker) {
+    let (prov_a, _, prov) = provider_tables();
+    let mut writer = maker.store(&core_schema()).unwrap();
+    writer.attach(&prov).unwrap();
+    writer.write(|tx| tx.insert(&prov_a, &job("a", 1))).unwrap();
+    drop(writer);
+
+    let store = maker.store(&core_schema()).unwrap();
+    let database = store.database().unwrap();
+    let refused = store.retire("prov", Retire::IfEmpty).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("prov_a"), "{refused}");
+    let tables = table_names(database);
+    assert!(
+        tables.contains("prov_a") && tables.contains("prov_b"),
+        "{tables:?}"
+    );
+    assert_eq!(number(database, "SELECT count(*) FROM prov_a", &[]), 1);
+
+    let retired = store.retire("prov", Retire::EvenWithRows).unwrap();
+    let retired: Vec<(&str, u64)> = retired
+        .iter()
+        .map(|table| (table.table.as_str(), table.rows))
+        .collect();
+    assert_eq!(retired, [("prov_a", 1), ("prov_b", 0)]);
+    let tables = table_names(database);
+    assert!(
+        !tables.contains("prov_a") && !tables.contains("prov_b"),
+        "{tables:?}"
+    );
+}
+
+pub fn retire_drops_tables_bookkeeping_and_counters(maker: &dyn Maker) {
+    let (prov_a, _, prov) = provider_tables();
+    let core_jobs = jobs_table("core_jobs");
+    let mut writer = maker.store(&core_schema()).unwrap();
+    writer.attach(&prov).unwrap();
+    writer
+        .write(|tx| {
+            tx.insert(&core_jobs, &job("a", 1))?;
+            tx.insert(&prov_a, &job("a", 1))?;
+            tx.delete(&prov_a, &[text("a")])
+        })
+        .unwrap();
+    drop(writer);
+
+    let store = maker.store(&core_schema()).unwrap();
+    let database = store.database().unwrap();
+    let retired = store.retire("prov", Retire::IfEmpty).unwrap();
+    let retired: Vec<(&str, u64)> = retired
+        .iter()
+        .map(|table| (table.table.as_str(), table.rows))
+        .collect();
+    assert_eq!(retired, [("prov_a", 0), ("prov_b", 0)]);
+    let tables = table_names(database);
+    assert!(
+        !tables.contains("prov_a") && !tables.contains("prov_b") && tables.contains("core_jobs"),
+        "{tables:?}"
+    );
+    let count = |sql: &str| number(database, sql, &[text("prov")]);
+    assert_eq!(
+        count("SELECT count(*) FROM coqui_db_schema WHERE name = $1"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM coqui_db_revisions WHERE owner = $1"),
+        0
+    );
+    assert_eq!(
+        number(
+            database,
+            "SELECT count(*) FROM coqui_db_schema WHERE name = 'core'",
+            &[]
+        ),
+        1
+    );
+    assert!(
+        store.retire("prov", Retire::IfEmpty).unwrap().is_empty(),
+        "a schema retired is no longer known"
+    );
+
+    let mut again = maker.store(&core_schema()).unwrap();
+    again.attach(&prov).expect("a retired schema is made anew");
+    assert_eq!(counter(again.database().unwrap(), "prov_a"), 0);
+    assert_eq!(
+        again
+            .read(|tx| tx.count(&core_jobs, &Filter::all()))
+            .unwrap(),
+        1
+    );
+}
+
+pub fn retire_refuses_a_schema_open_in_this_store(maker: &dyn Maker) {
+    let (prov_a, _, prov) = provider_tables();
+    let mut store = maker.store(&core_schema()).unwrap();
+    store.attach(&prov).unwrap();
+    for name in ["prov", "core"] {
+        let refused = store.retire(name, Retire::EvenWithRows).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{name}: {refused}");
+        assert!(refused.to_string().contains(name), "{refused}");
+    }
+    store.write(|tx| tx.insert(&prov_a, &job("a", 1))).unwrap();
+    let tables = table_names(store.database().unwrap());
+    assert!(
+        tables.contains("prov_a") && tables.contains("core_jobs"),
+        "{tables:?}"
+    );
+}
+
+pub fn retire_leaves_other_schemas_tables_alone(maker: &dyn Maker) {
+    let items = jobs_table("prov_items");
+    let items_v2 = jobs_table("prov_items_v2");
+    let core_jobs = jobs_table("core_jobs");
+    let mut store = maker.store(&core_schema()).unwrap();
+    store.attach(&named("prov", 1, &[&items])).unwrap();
+    store.attach(&named("prov_v2", 1, &[&items_v2])).unwrap();
+    store
+        .write(|tx| {
+            tx.insert(&core_jobs, &job("a", 1))?;
+            tx.insert(&items, &job("a", 1))?;
+            tx.insert(&items_v2, &job("a", 1))
+        })
+        .unwrap();
+    let database = maker.database().unwrap();
+    database
+        .write(|tx| {
+            tx.batch("CREATE TABLE prov_items_old (\"key\" TEXT PRIMARY KEY)")?;
+            tx.execute("INSERT INTO prov_items_old (\"key\") VALUES ('a')", &[])
+        })
+        .unwrap();
+    drop(store);
+
+    let mut store = maker.store(&core_schema()).unwrap();
+    store.attach(&named("prov_v2", 1, &[&items_v2])).unwrap();
+    let before = (
+        counter(&database, "prov_items_v2"),
+        counter(&database, "core_jobs"),
+    );
+    let retired = store.retire("prov", Retire::EvenWithRows).unwrap();
+    let retired: Vec<(&str, u64)> = retired
+        .iter()
+        .map(|table| (table.table.as_str(), table.rows))
+        .collect();
+    assert_eq!(retired, [("prov_items", 1)]);
+    let tables = table_names(&database);
+    assert!(!tables.contains("prov_items"), "{tables:?}");
+    for table in ["prov_items_v2", "prov_items_old", "core_jobs"] {
+        assert!(tables.contains(table), "{table}: {tables:?}");
+        assert_eq!(
+            number(&database, &format!("SELECT count(*) FROM {table}"), &[]),
+            1,
+            "{table} keeps its row"
+        );
+    }
+    assert_eq!(
+        (
+            counter(&database, "prov_items_v2"),
+            counter(&database, "core_jobs")
+        ),
+        before,
+        "the other schemas' counters stay"
+    );
+    store
+        .write(|tx| tx.insert(&items_v2, &job("b", 1)))
+        .expect("the other schema goes on");
 }
 
 pub fn delete_where_counts_and_moves_the_revision_once(maker: &dyn Maker) {

@@ -19,11 +19,15 @@ mod table;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod copy;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod retire;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod sql;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod store;
 
 pub use filter::{Filter, Order};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use retire::{Retire, Retired};
 pub use schema::{RecordSchema, RecordSchemaBuilder, Step};
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use store::{RecordTx, Store, Stored};

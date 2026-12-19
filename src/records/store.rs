@@ -10,6 +10,7 @@ use core::fmt;
 use guatiao::value::visit::{FromWalk, Walk};
 
 use super::filter::{Filter, Order};
+use super::retire::{self, Retire, Retired};
 use super::row::{self, KeyGiven};
 use super::schema::RecordSchema;
 use super::sql::{self, Sql};
@@ -137,6 +138,29 @@ impl Store {
             None => self.schemas.push(schema.clone()),
         }
         Ok(())
+    }
+
+    /// Drops every table the record schema `name` owns, with its rows, and removes its version
+    /// and its tables' counters, in one transaction, then answers each table dropped with the
+    /// rows it held, by name. This is never a step: no step drops a row.
+    ///
+    /// Only the tables the database records as the schema's are touched, whatever their names;
+    /// one another schema or plain SQL depends on (a foreign key, a view) fails the drop and
+    /// nothing changes. A name the database does not know drops nothing. Another process with
+    /// the schema open is not seen: retire a schema none uses.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for a schema this store has open or attached, and, under [`Retire::IfEmpty`], for
+    /// a schema whose tables hold rows, naming each with its count, nothing dropped; what the
+    /// database fails with otherwise.
+    pub fn retire(&self, name: &str, rows: Retire) -> Result<Vec<Retired>> {
+        if self.schemas.iter().any(|open| open.name == name) {
+            return Err(Error::usage(format!(
+                "the record schema {name} is open in this store, and an open schema is not retired"
+            )));
+        }
+        retire::retire(&self.database, name, rows)
     }
 
     /// The database the records are kept in, for statements of SQL beside them.

@@ -49,6 +49,10 @@ on_each_store!(
     attach_keeps_each_table_with_its_schema,
     sql_runs_in_the_records_transaction,
     a_record_tx_runs_within_a_database_transaction,
+    retire_refuses_tables_holding_rows_unless_told,
+    retire_drops_tables_bookkeeping_and_counters,
+    retire_refuses_a_schema_open_in_this_store,
+    retire_leaves_other_schemas_tables_alone,
     delete_where_counts_and_moves_the_revision_once,
 );
 

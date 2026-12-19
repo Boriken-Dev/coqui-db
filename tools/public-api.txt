@@ -30,6 +30,9 @@ pub coqui_db::records::ColumnKind::Nested
 pub coqui_db::records::ColumnKind::Real
 pub coqui_db::records::ColumnKind::Text
 pub coqui_db::records::ColumnKind::Timestamp
+pub enum coqui_db::records::Retire
+pub coqui_db::records::Retire::EvenWithRows
+pub coqui_db::records::Retire::IfEmpty
 pub struct coqui_db::records::Column
 impl coqui_db::records::Column
 pub fn coqui_db::records::Column::default(&self) -> core::option::Option<&guatiao::value::value::Value>
@@ -89,6 +92,9 @@ pub fn coqui_db::records::RecordTx<'a>::update_if<T: guatiao::value::visit::Walk
 pub fn coqui_db::records::RecordTx<'a>::within(&'a mut coqui_db::Transaction<'_>, &'a coqui_db::records::Store) -> coqui_db::Result<Self>
 impl core::fmt::Debug for coqui_db::records::RecordTx<'_>
 pub fn coqui_db::records::RecordTx<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct coqui_db::records::Retired
+pub coqui_db::records::Retired::rows: u64
+pub coqui_db::records::Retired::table: alloc::string::String
 pub struct coqui_db::records::Step(_)
 impl coqui_db::records::Step
 pub fn coqui_db::records::Step::add_column(&str, &str) -> Self
@@ -103,6 +109,7 @@ pub fn coqui_db::records::Store::attach(&mut self, &coqui_db::records::RecordSch
 pub fn coqui_db::records::Store::database(&self) -> core::option::Option<&coqui_db::Database>
 pub fn coqui_db::records::Store::open(coqui_db::location::Location, &coqui_db::records::RecordSchema, coqui_db::Settings) -> coqui_db::Result<Self>
 pub fn coqui_db::records::Store::read<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_db::records::RecordTx<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
+pub fn coqui_db::records::Store::retire(&self, &str, coqui_db::records::Retire) -> coqui_db::Result<alloc::vec::Vec<coqui_db::records::Retired>>
 pub fn coqui_db::records::Store::schema(&self) -> &coqui_db::records::RecordSchema
 pub fn coqui_db::records::Store::with_database(coqui_db::Database, &coqui_db::records::RecordSchema) -> coqui_db::Result<Self>
 pub fn coqui_db::records::Store::write<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnMut(&mut coqui_db::records::RecordTx<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
