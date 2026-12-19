@@ -201,8 +201,9 @@ impl Store {
     /// failed so, the transaction is rolled back and `work` runs again, up to 4 times in all,
     /// whether `work` returned the failure or let it go. A run in which any statement failed
     /// commits nothing, as [`Database::write`] says. `work` may therefore run more than once:
-    /// what it does outside the transaction is done again; what it does inside, SQL run through
-    /// [`RecordTx::sql`] included, is rolled back with the run that failed.
+    /// what it does outside the transaction is done again, and what it captured is not reset
+    /// between runs; what it does inside, SQL run through [`RecordTx::sql`] included, is rolled
+    /// back with the run that failed.
     ///
     /// # Errors
     ///

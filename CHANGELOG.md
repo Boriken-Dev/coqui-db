@@ -23,12 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it for contention. `Location` reads `files:PATH` (`Dialect::Files`), which a `Database` refuses.
 - Records across schemas: `Store::attach` brings another named schema up to date on the store's
   database and lets one `Store::write` change its tables and the store's own atomically, each table
-  kept with the one schema that owns it; `RecordTx::sql` runs SQL in the records' transaction,
-  and `RecordTx::within` runs records in a `Database` transaction of the caller's;
-  `Store::retire` drops a schema's tables, version and counters in one transaction, refusing tables
-  that hold rows unless given `Retire::EvenWithRows`, and answers each table dropped with its rows
-  (`Retired`); `RecordTx::delete_where` removes the rows a `Filter` answers, moving the table's
-  revision once, and refuses a filter of no criteria, which `RecordTx::delete_all` is for; `Step::dropping` names what a copy may drop of the old table.
+  kept with the one schema that owns it; `RecordTx::sql` runs SQL in the records' transaction, and
+  `RecordTx::within` runs records in a `Database` transaction of the caller's; `Store::retire` drops
+  a schema's tables, version and counters in one transaction, refusing tables that hold rows unless
+  given `Retire::EvenWithRows`, and answers each table dropped with its rows (`Retired`);
+  `RecordTx::delete_where` removes the rows a `Filter` answers, moving the table's revision once,
+  and refuses a filter of no criteria, which `RecordTx::delete_all` is for; `Step::dropping` names
+  what a copy may drop of the old table.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,

@@ -445,24 +445,26 @@ table, field or key column whose name starts with `coqui_db_` is refused, and a 
 `revision`. Names are quoted as given and compared without case; at most 63 bytes.
 
 A table's revision moves on once per writing transaction, at its first write, and every row the
-transaction writes carries it; a write that ends in `Conflict` may still have moved it. `delete_where`
-removes every row a filter answers (checked as for `find`, `Usage` before anything is sent) and moves
-the revision when it removed any; a filter of no criteria (`Filter::all()`, which is also
-`Filter::default()`, or one `or`-ed with it) is `Usage`, so criteria that were all left out remove
-nothing, and `delete_all` removes every row; a keyed table's rows of one item are replaced as a set by a
-`delete_where` and the inserts in one transaction. `insert` is
-`Conflict` when the key is there, `update_if` when the row's revision is another or the row is gone;
-both leave the transaction usable. A key part that is a field of the record must equal the record's.
-A key's values are `Int`, `Text` or `Bytes` as the column is (`Usage` otherwise).
+transaction writes carries it; a write that ends in `Conflict` may still have moved it.
+`delete_where` removes every row a filter answers (checked as for `find`, `Usage` before anything is
+sent) and moves the revision when it removed any; a filter of no criteria (`Filter::all()`, which is
+also `Filter::default()`, or one `or`-ed with it) is `Usage`, so criteria that were all left out
+remove nothing, and `delete_all` removes every row; a keyed table's rows of one item are replaced as
+a set by a `delete_where` and the inserts in one transaction. `insert` is `Conflict` when the key is
+there, `update_if` when the row's revision is another or the row is gone; both leave the transaction
+usable. A key part that is a field of the record must equal the record's. A key's values are `Int`,
+`Text` or `Bytes` as the column is (`Usage` otherwise).
 
 A transaction takes a table's counter at its first write to the table, before any of its rows (a
 removal included), and holds it to commit, so writers of one table queue on the counter and never
-cross on a row, and two transactions writing the same tables in opposite orders wait on each other. On PostgreSQL the server then fails one with a deadlock, which is `Contended`;
-`Store::write` rolls that run back and runs `work` again, at most 4 runs in all, so `work` may run
-more than once and must not act outside the transaction: what it does inside, SQL through
-`RecordTx::sql` included, is rolled back with the run that failed and done again by the next, so it
-takes effect once. A `Contended` failure of any statement runs `work` again, that SQL's included
-and one `work` let go of. Writing tables in one
+cross on a row, and two transactions writing the same tables in opposite orders wait on each other.
+On PostgreSQL the server then fails one with a deadlock, which is `Contended`; `Store::write` rolls
+that run back and runs `work` again, at most 4 runs in all, so `work` may run more than once and
+must not act outside the transaction: what it does inside, SQL through `RecordTx::sql` included, is
+rolled back with the run that failed and done again by the next, so it takes effect once. What
+`work` captured is not reset between runs (a list it pushed to, a count, a flag): start each run
+from what it needs, and act on the outcome once `write` returns. A `Contended` failure of any
+statement runs `work` again, that SQL's included and one `work` let go of. Writing tables in one
 order avoids the wait.
 SQLite admits one writer at a time and never deadlocks.
 
@@ -504,17 +506,16 @@ transaction: each moves a table's revision at its own first write to the table. 
 work again on `Contended`; that is `Store::write`'s.
 
 `retire(name, rows)` drops every table the database records as the schema `name`'s (by its counters'
-owner, never by name; a counted name another schema also counts, or one the database spells in
-other letter case, is `Usage` and nothing is dropped), with its rows, and removes its version and
-counters, in one transaction; it
-answers each table dropped with the rows it held, by name. `Retire::IfEmpty` refuses (`Usage`,
-naming each table that holds rows, nothing dropped) unless every table is empty;
-`Retire::EvenWithRows` drops them whatever they hold. A schema this store opened or attached is
-`Usage`; a name the database does not know drops nothing. A table outside the schema with a
-foreign key to one of its tables is `Usage`, naming each, and nothing changes, on both databases
-(SQLite with foreign keys on would otherwise delete the rows that refer to it). The drop has no
-`CASCADE`: on PostgreSQL a view on one of its tables fails it and nothing changes; SQLite does not
-check a view. It is never a step.
+owner, never by name; a counted name another schema also counts, or one the database spells in other
+letter case, is `Usage` and nothing is dropped), with its rows, and removes its version and
+counters, in one transaction; it answers each table dropped with the rows it held, by name.
+`Retire::IfEmpty` refuses (`Usage`, naming each table that holds rows, nothing dropped) unless every
+table is empty; `Retire::EvenWithRows` drops them whatever they hold. A schema this store opened or
+attached is `Usage`; a name the database does not know drops nothing. A table outside the schema
+with a foreign key to one of its tables is `Usage`, naming each, and nothing changes, on both
+databases (SQLite with foreign keys on would otherwise delete the rows that refer to it). The drop
+has no `CASCADE`: on PostgreSQL a view on one of its tables fails it and nothing changes; SQLite
+does not check a view. It is never a step.
 
 - A database the schema has never opened is new: its tables are made as declared and no step runs.
   But when the schema says where an existing database starts (`existing(version, tables)`) and the
@@ -549,6 +550,9 @@ Limits:
   no split or merge in a step. A copy checks the old table's indexes, UNIQUE constraints and
   generated columns, not its CHECK constraints, triggers or foreign keys: those go with it.
 - `retire` cannot see a store open in another process: retire a schema nothing uses.
+- A table an earlier build made (commit 0f0649b and before) keeps what it got then: a revision
+  column with no default and, when a copy made it in place on PostgreSQL, a primary key named
+  `coqui_db_copy_<hash>_pkey`. Nothing alters or renames it; a later copy of the table makes it new.
 - An opener waiting for another's upgrade waits within `lock_timeout` and `statement_timeout`
   (15 s by default), then fails `TimedOut`.
 - A write that ends in `Conflict` may still move the table's counter, so a reader of changes takes
