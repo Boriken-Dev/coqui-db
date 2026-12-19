@@ -619,7 +619,8 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>) -> St
             let by = u64::try_from(params.len()).unwrap_or(u64::MAX);
             let (select, _) = shift_parameters(select, brackets, by);
             params.extend(given.iter().cloned());
-            format!("{} IN ({select})", quote(column))
+            // The line break ends a trailing `--` comment before the closing parenthesis.
+            format!("{} IN ({select}\n)", quote(column))
         }
         Node::And(left, right) => format!(
             "({} AND {})",

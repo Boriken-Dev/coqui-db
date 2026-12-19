@@ -11,7 +11,7 @@
 
 use super::table::{ColumnKind, Def, REVISION};
 use crate::error::{Error, Result};
-use crate::lex::{Brackets, shift_parameters};
+use crate::lex::{Brackets, shift_parameters, unenclosable};
 use crate::value::Value;
 
 /// A comparison of a column with a value.
@@ -126,10 +126,13 @@ impl Filter {
     ///
     /// `select` is a query of one column, written as the store's SQL reads it, with `$1`, `$2`
     /// and on for `params`, each named at least once and none beyond (a `$` inside a string, a
-    /// quoted name or a comment is text). The store numbers them after the filter's own, so the
-    /// filter combines with any other. The text runs as given, in the transaction the filter
-    /// runs in: it may read any table, a record table included, and is never checked beyond its
-    /// parameters, so a mistake in it is the database's error. A nested column is `Usage`.
+    /// quoted name or a comment is text, as is one ending a name, `a$1`). The store numbers them
+    /// after the filter's own, so the filter combines with any other. The text must stand inside
+    /// the parentheses it is put in, as either store reads it: a `)` it never opened, a `(` it
+    /// never closes, a `;`, or a string, quoted name or comment still open at its end is
+    /// `Usage`. It runs as given, in the transaction the filter runs in: it may read any table,
+    /// a record table included, and a mistake in it is the database's error. A nested column is
+    /// `Usage`.
     pub fn in_select<V: Into<Value>>(
         column: &str,
         select: &str,
@@ -207,8 +210,15 @@ fn check(node: &Node, def: &Def) -> Result<()> {
                     def.name
                 )));
             }
-            // Each store reads the text its own way; it must name its parameters under both.
+            // Each store reads the text its own way: it must stay in its parentheses and name its
+            // parameters under both.
             for brackets in [Brackets::Plain, Brackets::Quote] {
+                if let Some(why) = unenclosable(select, brackets) {
+                    return Err(Error::usage(format!(
+                        "table {}: an in_select query must stand inside IN ( ), and {why}",
+                        def.name
+                    )));
+                }
                 check_parameters(def, select, params.len(), brackets)?;
             }
             Ok(())

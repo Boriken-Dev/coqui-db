@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `Table::flatten` keeps a nested struct field as a column per field (`<column>_<field>`), so
   filters, orders and indexes reach inside it; flattening one a store holds is a copy step.
 - `Filter::in_select` answers the rows whose column is among the values an SQL query selects, its
-  parameters numbered after the filter's own, so a set of any size never crosses as parameters.
+  parameters numbered after the filter's own, so a set of any size never crosses as parameters;
+  text that would not stand inside its parentheses (a `)` it never opened, a `(` left open, a `;`,
+  or a string or comment still open at its end) is `Usage`.
 - Partial indexes, `Table::index_where(columns, &filter)`, and indexes and views declared in SQL
   beside a record schema's tables, `RecordSchemaBuilder::objects(Text)`: made where missing at each
   open, dropped by a copy that remakes a table under them and made again after it. A copy refuses

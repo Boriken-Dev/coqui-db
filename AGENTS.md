@@ -519,10 +519,14 @@ empty columns. Ascending puts empty first, descending last; rows tie-break on th
 database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes
 the stores' parameter limits). `select` is one column of the store's SQL, run as given in the
 filter's transaction (it may read any table, record tables included); its parameters are `$1`…`$n`
-for `params`, each named and none beyond, a `$` inside a string, a quoted name or a comment being
-text (`Usage` otherwise, under either store's reading of the text), and the store numbers them after
-the rest of the filter's, so it combines with `and`, `or` and other `in_select`s. A nested column is
-`Usage`; a mistake in the query itself is the database's error.
+for `params`, each named and none beyond, a `$` inside a string, a quoted name or a comment, or one
+ending a name (`a$1`), being text (`Usage` otherwise, under either store's reading of the text), and
+the store numbers them after the rest of the filter's, so it combines with `and`, `or` and other
+`in_select`s. The text must stand inside its parentheses under either store's reading (PostgreSQL
+nests `/* */`, escapes with `\` in `E''` strings and has no `` ` `` quotes; SQLite quotes with `[ ]` and
+`` ` ``): a `)` it never opened, a `(` it never closes, a `;`, or a string, quoted name or comment
+still open at its end is `Usage`, and the store writes `IN (select` and a line break before the `)`.
+A nested column is `Usage`; a mistake in the query itself is the database's error.
 
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
 (serialized by an advisory lock on PostgreSQL). One database holds several schemas side by side, each

@@ -72,6 +72,7 @@ on_each_store!(
     retire_refuses_while_a_table_outside_refers_to_one,
     delete_where_refuses_no_criteria_and_delete_all_empties,
     a_declared_object_changes_only_with_the_version,
+    in_select_text_stays_inside_its_parentheses,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

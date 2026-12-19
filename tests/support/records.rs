@@ -3761,3 +3761,73 @@ pub fn a_declared_object_changes_only_with_the_version(maker: &dyn Maker) {
         assert!(refused.to_string().contains(said), "{said}: {refused}");
     }
 }
+
+pub fn in_select_text_stays_inside_its_parentheses(maker: &dyn Maker) {
+    let jobs = jobs_table("jobs");
+    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    store
+        .write(|tx| {
+            for (key, n) in [("a", 1), ("b", 2), ("c", 3)] {
+                tx.insert(&jobs, &job(key, n))?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let none = Vec::<Value>::new;
+    let all = |store: &Store| store.read(|tx| tx.count(&jobs, &Filter::all())).unwrap();
+
+    // Text that closes the IN ( it is put in would turn a narrow filter into one of every row.
+    let escaped = Filter::eq("key", "nope").and(Filter::in_select(
+        "key",
+        "SELECT \"key\" FROM jobs WHERE 1 = 0) OR (1 = 1",
+        none(),
+    ));
+    let refused = store
+        .read(|tx| tx.find(&jobs, &escaped, &Order::by_key(), 9))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("parenthes"), "{refused}");
+    let refused = store
+        .write(|tx| tx.delete_where(&jobs, &escaped))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert_eq!(all(&store), 3, "no row removed");
+
+    for (select, said) in [
+        ("SELECT \"key\" FROM jobs WHERE (n > 1", "parenthes"),
+        ("SELECT \"key\" FROM jobs WHERE n > 1)", "parenthes"),
+        ("SELECT \"key\" FROM jobs; DELETE FROM jobs", ";"),
+        ("SELECT \"key\" FROM jobs WHERE \"key\" = 'a", "ends inside"),
+        ("SELECT \"key\" FROM jobs /* open", "ends inside"),
+        ("SELECT \"key\" FROM jobs -- to the end", "ends inside"),
+        // PostgreSQL's reading: `\'` inside E'' and a nested comment hide nothing.
+        (
+            "SELECT \"key\" FROM jobs WHERE \"key\" = E'\\' ' ) OR (1 = 1 --'\n",
+            "parenthes",
+        ),
+        (
+            "SELECT \"key\" FROM jobs /* /* */ '*/ ) OR (1 = 1 --'\n",
+            "parenthes",
+        ),
+    ] {
+        let filter = Filter::in_select("key", select, none());
+        let refused = store
+            .read(|tx| tx.find(&jobs, &filter, &Order::by_key(), 9))
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{select}: {refused}");
+        assert!(refused.to_string().contains(said), "{select}: {refused}");
+    }
+    assert_eq!(all(&store), 3, "no row removed");
+
+    // Parentheses that close, and a `)` or `;` in a string, a name or a comment, are kept.
+    let kept = Filter::in_select(
+        "key",
+        "SELECT \"key\" FROM jobs WHERE (n > 1) AND \"key\" <> ')' AND \"key\" <> ';' \
+         /* ) */ -- a note ;\n",
+        none(),
+    );
+    let found = store
+        .read(|tx| tx.find(&jobs, &kept, &Order::by_key(), 9))
+        .unwrap();
+    assert_eq!(job_keys(&found), ["b", "c"]);
+}
