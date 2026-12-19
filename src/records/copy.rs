@@ -7,8 +7,8 @@
 
 use super::row::{self, KeyGiven};
 use super::sql::{
-    Catalog, REVISIONS, add_counter, bump, counters, create_indexes, create_table, insert,
-    made_name, names, quote, refuse_case_twin,
+    Catalog, REVISIONS, add_counter, assign_past, bump, counters, create_indexes, create_table,
+    insert, last_assigned, made_name, names, quote, refuse_case_twin,
 };
 use super::table::Def;
 use crate::dialect::Dialect;
@@ -106,6 +106,12 @@ pub(super) fn copy(
             ));
         }
     }
+    // What the old table's sequence assigned stays taken, though its rows may be gone.
+    let assigned = into.assigned().map(|index| into.columns[index].name());
+    let taken = match assigned {
+        Some(column) => last_assigned(tx, &from.name, column)?,
+        None => 0,
+    };
     tx.batch(&format!("DROP TABLE {}", quote(&from.name)))?;
     if !from.name.eq_ignore_ascii_case(&into.name) {
         for (counted, _) in counters(tx)?
@@ -126,7 +132,22 @@ pub(super) fn copy(
         ))?;
         if dialect == Dialect::Postgres {
             name_key(tx, &into.name)?;
+            if let Some(column) = assigned {
+                name_sequence(tx, &into.name, column)?;
+            }
         }
+    }
+    if let Some(column) = assigned {
+        let largest = tx
+            .query_opt(
+                &format!("SELECT max({}) FROM {}", quote(column), quote(&into.name)),
+                &[],
+            )?
+            .map(|row| row.opt_int(0))
+            .transpose()?
+            .flatten()
+            .unwrap_or(0);
+        assign_past(&mut *tx, &into.name, column, largest.max(taken))?;
     }
     let indexes = names(tx, &Catalog::Indexes)?;
     create_indexes(tx, into, &indexes)
@@ -150,6 +171,32 @@ fn name_key(tx: &mut Transaction<'_>, table: &str) -> Result<()> {
         tx.batch(&format!(
             "ALTER TABLE {} RENAME CONSTRAINT {} TO {}",
             quote(table),
+            quote(&current),
+            quote(&wanted)
+        ))?;
+    }
+    Ok(())
+}
+
+/// Gives the sequence that assigns `column` of `table` the name PostgreSQL gives the one of a
+/// table it makes, `<table>_<column>_seq`, when that name fits and is free.
+fn name_sequence(tx: &mut Transaction<'_>, table: &str, column: &str) -> Result<()> {
+    let wanted = format!("{table}_{column}_seq");
+    if wanted.len() > 63 {
+        return Ok(());
+    }
+    let current = tx.query_opt(
+        "SELECT c.relname::text FROM pg_catalog.pg_class c \
+         WHERE c.oid = pg_get_serial_sequence($1, $2)::regclass",
+        &[Value::from(quote(table)), Value::from(column)],
+    )?;
+    let Some(current) = current.map(|row| row.text(0)).transpose()? else {
+        return Ok(());
+    };
+    if current != wanted && !names(tx, &Catalog::Sequences)?.contains(&wanted.to_ascii_lowercase())
+    {
+        tx.batch(&format!(
+            "ALTER SEQUENCE {} RENAME TO {}",
             quote(&current),
             quote(&wanted)
         ))?;

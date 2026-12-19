@@ -38,6 +38,17 @@ pub struct Stored<T> {
     pub row: T,
 }
 
+/// A row [`RecordTx::insert_assigned`] added: the key the database assigned it and the revision
+/// it was written at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Assigned {
+    /// The key the database assigned.
+    pub key: i64,
+    /// The revision the row was written at.
+    pub revision: i64,
+}
+
 /// Tables of records kept in a database, brought up to a [`RecordSchema`] when opened, and to
 /// each schema [`attach`](Self::attach)ed after.
 #[derive(Debug)]
@@ -377,7 +388,35 @@ impl<'a> RecordTx<'a> {
                 format!("table {} already holds a row of that key", def.name),
             ));
         }
+        // SQLite's AUTOINCREMENT moves past a key given; PostgreSQL's identity does not.
+        if let Some(index) = def.assigned()
+            && let Value::Int(key) = cells[index]
+            && self.sql.dialect() == Dialect::Postgres
+        {
+            sql::assign_past(&mut self.sql, &def.name, def.columns[index].name(), key)?;
+        }
         Ok(revision)
+    }
+
+    /// Adds `row` to a table whose key the database assigns ([`Table::assigned_key`]), and
+    /// answers the key it was given and its revision. Keys are assigned in the order rows are
+    /// added, each greater than any the table has assigned or been given.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` in a read transaction, or for a table whose key is not assigned; `InvalidData`
+    /// naming the field for a record the table cannot hold.
+    pub fn insert_assigned<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<Assigned> {
+        let def = self.def(table)?;
+        self.sql
+            .require_write("a record is written in a write transaction")?;
+        let cells = row::encode(def, row, KeyGiven::Assigned)?;
+        let index = def
+            .assigned()
+            .ok_or_else(|| Error::usage(format!("table {} assigns no key", def.name)))?;
+        let revision = self.revision(def)?;
+        let key = sql::insert_assigned(&mut self.sql, def, index, &cells, revision)?;
+        Ok(Assigned { key, revision })
     }
 
     /// Adds `row`, whose key is in the record, and answers its revision.

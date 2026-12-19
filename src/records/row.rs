@@ -28,6 +28,8 @@ use crate::value::Value;
 pub(crate) enum KeyGiven<'a> {
     /// Not given: every key column is a field of the record.
     No,
+    /// Not given: the database assigns the key, whose column is left empty here.
+    Assigned,
     /// The whole key, in order: a part for a field of the record must equal it.
     Whole(&'a [Value]),
     /// The parts of the key outside the record, in key order: what a copy keeps of a row whose
@@ -84,12 +86,32 @@ pub(crate) fn encode<T: Walk + ?Sized>(
     let compared = match key {
         KeyGiven::No => {
             if let Some(index) = outside.first() {
-                return Err(Error::usage(format!(
-                    "table {} keys on {}, which is outside the record: give the key",
-                    def.name,
-                    def.columns[*index].name()
-                )));
+                let column = &def.columns[*index];
+                return Err(Error::usage(if column.is_assigned() {
+                    format!(
+                        "table {} keys on {}, which the database assigns: insert_assigned \
+                         adds a row, insert_at and put_at give the key",
+                        def.name,
+                        column.name()
+                    )
+                } else {
+                    format!(
+                        "table {} keys on {}, which is outside the record: give the key",
+                        def.name,
+                        column.name()
+                    )
+                }));
             }
+            None
+        }
+        KeyGiven::Assigned => {
+            let Some(index) = def.assigned() else {
+                return Err(Error::usage(format!(
+                    "table {} has no key the database assigns: insert adds its rows",
+                    def.name
+                )));
+            };
+            cells[index] = Some(Value::Null);
             None
         }
         KeyGiven::Whole(key) => {

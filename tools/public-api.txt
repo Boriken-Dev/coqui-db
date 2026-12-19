@@ -33,9 +33,13 @@ pub coqui_db::records::ColumnKind::Timestamp
 pub enum coqui_db::records::Retire
 pub coqui_db::records::Retire::EvenWithRows
 pub coqui_db::records::Retire::IfEmpty
+#[non_exhaustive] pub struct coqui_db::records::Assigned
+pub coqui_db::records::Assigned::key: i64
+pub coqui_db::records::Assigned::revision: i64
 pub struct coqui_db::records::Column
 impl coqui_db::records::Column
 pub fn coqui_db::records::Column::default(&self) -> core::option::Option<&guatiao::value::value::Value>
+pub fn coqui_db::records::Column::is_assigned(&self) -> bool
 pub fn coqui_db::records::Column::is_field(&self) -> bool
 pub fn coqui_db::records::Column::is_nullable(&self) -> bool
 pub fn coqui_db::records::Column::kind(&self) -> coqui_db::records::ColumnKind
@@ -84,6 +88,7 @@ pub fn coqui_db::records::RecordTx<'a>::delete_where<T>(&mut self, &coqui_db::re
 pub fn coqui_db::records::RecordTx<'a>::find<T: guatiao::value::visit::FromWalk>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Filter, &coqui_db::records::Order, usize) -> coqui_db::Result<alloc::vec::Vec<coqui_db::records::Stored<T>>>
 pub fn coqui_db::records::RecordTx<'a>::get<T: guatiao::value::visit::FromWalk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value]) -> coqui_db::Result<core::option::Option<coqui_db::records::Stored<T>>>
 pub fn coqui_db::records::RecordTx<'a>::insert<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
+pub fn coqui_db::records::RecordTx<'a>::insert_assigned<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<coqui_db::records::Assigned>
 pub fn coqui_db::records::RecordTx<'a>::insert_at<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::now(&mut self) -> coqui_db::Result<f64>
 pub fn coqui_db::records::RecordTx<'a>::put<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
@@ -124,6 +129,7 @@ impl coqui_db::records::Table
 pub fn coqui_db::records::Table::from_schema(&str, guatiao::schema::read::SchemaRef<'_>) -> coqui_db::records::Table
 pub fn coqui_db::records::Table::new<T: guatiao::schema::describe::Schema>(&str) -> coqui_db::records::Table<T>
 impl<T> coqui_db::records::Table<T>
+pub fn coqui_db::records::Table<T>::assigned_key(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::columns(&self) -> &[coqui_db::records::Column]
 pub fn coqui_db::records::Table<T>::index(self, &[&str]) -> Self
 pub fn coqui_db::records::Table<T>::key(self, &[&str]) -> Self

@@ -29,6 +29,8 @@ macro_rules! on_each_store {
 on_each_store!(
     every_column_type_round_trips,
     a_timestamp_reads_back_truncated_to_the_microsecond,
+    an_assigned_key_follows_insertion_and_is_never_reused,
+    a_copy_keeps_assigned_keys_and_assigns_past_them,
     a_nested_field_is_one_bytes_column,
     update_if_with_a_stale_revision_is_a_conflict,
     every_filter_operator_answers_the_same_rows,

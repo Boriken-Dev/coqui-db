@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `RecordTx::delete_where` removes the rows a `Filter` answers, moving the table's revision once,
   and refuses a filter of no criteria, which `RecordTx::delete_all` is for; `Step::dropping` names
   what a copy may drop of the old table.
+- Records with keys the database assigns: `Table::assigned_key` declares the whole key an integer
+  the database assigns (an identity on PostgreSQL, AUTOINCREMENT on SQLite), and
+  `RecordTx::insert_assigned` adds a row and answers its key (`Assigned`). Keys follow the order
+  rows are added and are never reused, after a deleted row or a key given with `insert_at` or
+  `put_at`, and a copy keeps them; `Column::is_assigned` says which column it is.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,

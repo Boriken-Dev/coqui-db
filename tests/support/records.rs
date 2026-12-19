@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use coqui_db::records::{
-    ColumnKind, Filter, Order, REVISION, RecordSchema, RecordTx, Retire, Step, Store, Stored, Table,
+    Assigned, ColumnKind, Filter, Order, REVISION, RecordSchema, RecordTx, Retire, Step, Store,
+    Stored, Table,
 };
 use coqui_db::{Error, ErrorKind, Settings, Value};
 use guatiao::schema::SchemaRef;
@@ -2656,4 +2657,250 @@ pub fn delete_where_refuses_no_criteria_and_delete_all_empties(maker: &dyn Maker
         before + 1,
         "nothing removed, nothing moved"
     );
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub what: String,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct QueuedV2 {
+    pub what: String,
+    #[map(default = 0)]
+    pub tries: i64,
+}
+
+fn queued(what: &str) -> Queued {
+    Queued {
+        what: what.to_owned(),
+    }
+}
+
+fn queue(name: &str) -> Table<Queued> {
+    Table::new::<Queued>(name).assigned_key("id")
+}
+
+fn whats(rows: &[Stored<Queued>]) -> Vec<&str> {
+    rows.iter().map(|row| row.row.what.as_str()).collect()
+}
+
+pub fn an_assigned_key_follows_insertion_and_is_never_reused(maker: &dyn Maker) {
+    let table = queue("queue");
+    let keyed = jobs_table("jobs");
+    assert!(table.key_columns().all(|column| column.is_assigned()));
+    let schema = RecordSchema::builder("test", 1)
+        .table(&table)
+        .table(&keyed)
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).expect("the store opens");
+    let first: Vec<Assigned> = store
+        .write(|tx| {
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|what| tx.insert_assigned(&table, &queued(what)))
+                .collect::<coqui_db::Result<Vec<_>>>()
+        })
+        .unwrap();
+    assert!(
+        first.windows(2).all(|pair| pair[0].key < pair[1].key),
+        "{first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .all(|added| added.revision == first[0].revision)
+    );
+    let d = store
+        .write(|tx| tx.insert_assigned(&table, &queued("d")))
+        .unwrap();
+    assert!(d.key > first[2].key && d.revision > first[0].revision);
+    let all = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::by_key(), 99))
+        .unwrap();
+    assert_eq!(
+        whats(&all),
+        ["a", "b", "c", "d"],
+        "keys in the order rows came"
+    );
+    assert_eq!(all[3].key, vec![Value::Int(d.key)]);
+    assert_eq!(
+        store
+            .read(|tx| tx.count(&table, &Filter::ge("id", d.key)))
+            .unwrap(),
+        1,
+        "the key is a column filters name"
+    );
+
+    assert!(
+        store
+            .write(|tx| tx.delete(&table, &[Value::Int(d.key)]))
+            .unwrap()
+    );
+    let e = store
+        .write(|tx| tx.insert_assigned(&table, &queued("e")))
+        .unwrap();
+    assert!(e.key > d.key, "a deleted row's key is not assigned again");
+
+    let given = e.key + 100;
+    store
+        .write(|tx| tx.put_at(&table, &[Value::Int(given)], &queued("given")))
+        .unwrap();
+    store
+        .write(|tx| tx.insert_at(&table, &[Value::Int(given + 1)], &queued("given too")))
+        .unwrap();
+    let f = store
+        .write(|tx| tx.insert_assigned(&table, &queued("f")))
+        .unwrap();
+    assert!(f.key > given + 1, "{} follows the keys given", f.key);
+    let taken = store
+        .write(|tx| tx.insert_at(&table, &[Value::Int(given)], &queued("again")))
+        .unwrap_err();
+    assert_eq!(taken.kind(), ErrorKind::Conflict, "{taken}");
+
+    let unkeyed = store
+        .write(|tx| tx.insert(&table, &queued("x")))
+        .unwrap_err();
+    assert_eq!(unkeyed.kind(), ErrorKind::Usage, "{unkeyed}");
+    assert!(unkeyed.to_string().contains("insert_assigned"), "{unkeyed}");
+    let not_assigned = store
+        .write(|tx| tx.insert_assigned(&keyed, &job("a", 1)))
+        .unwrap_err();
+    assert_eq!(not_assigned.kind(), ErrorKind::Usage, "{not_assigned}");
+    let read_only = store
+        .read(|tx| tx.insert_assigned(&table, &queued("x")))
+        .unwrap_err();
+    assert_eq!(read_only.kind(), ErrorKind::Usage, "{read_only}");
+    drop(store);
+
+    let store = maker.store(&schema).expect("the store opens again");
+    let g = store
+        .write(|tx| tx.insert_assigned(&table, &queued("g")))
+        .unwrap();
+    assert!(g.key > f.key);
+    let got = store
+        .read(|tx| tx.get(&table, &[Value::Int(g.key)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.row, queued("g"));
+
+    // An assigned insert whose statement fails fails the write, though the work let it go.
+    store
+        .database()
+        .unwrap()
+        .write(|tx| tx.batch("CREATE UNIQUE INDEX queue_what ON queue (what)"))
+        .unwrap();
+    let failed = store
+        .write(|tx| {
+            tx.insert_assigned(&table, &queued("h"))?;
+            assert!(tx.insert_assigned(&table, &queued("h")).is_err());
+            Ok::<_, Error>(())
+        })
+        .unwrap_err();
+    assert_eq!(failed.kind(), ErrorKind::Conflict, "{failed}");
+    assert_eq!(
+        store
+            .read(|tx| tx.count(&table, &Filter::eq("what", "h")))
+            .unwrap(),
+        0,
+        "the write rolled back"
+    );
+
+    let refused = RecordSchema::builder("test", 1)
+        .table(&queue("other").key(&["what"]))
+        .build()
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}
+
+pub fn a_copy_keeps_assigned_keys_and_assigns_past_them(maker: &dyn Maker) {
+    let v1 = queue("queue");
+    let plain = Table::new::<Queued>("plain").key_column("id", ColumnKind::Int);
+    let schema = RecordSchema::builder("test", 1)
+        .table(&v1)
+        .table(&plain)
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).unwrap();
+    let added: Vec<Assigned> = store
+        .write(|tx| {
+            tx.put_at(&plain, &[Value::Int(5)], &queued("five"))?;
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|what| tx.insert_assigned(&v1, &queued(what)))
+                .collect::<coqui_db::Result<Vec<_>>>()
+        })
+        .unwrap();
+    store
+        .write(|tx| tx.delete(&v1, &[Value::Int(added[2].key)]))
+        .unwrap();
+    drop(store);
+
+    let v2 = Table::new::<QueuedV2>("queue").assigned_key("id");
+    let plain_v2 = queue("plain");
+    let copy_queue = Step::copy(&v1, "queue", Ok);
+    let lacking = RecordSchema::builder("test", 2)
+        .table(&v2)
+        .table(&plain_v2)
+        .step(2, copy_queue.clone())
+        .build()
+        .unwrap();
+    let refused = maker.store(&lacking).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    assert!(
+        refused.to_string().contains("not assigned by the database"),
+        "{refused}"
+    );
+
+    let schema = RecordSchema::builder("test", 2)
+        .table(&v2)
+        .table(&plain_v2)
+        .step(2, copy_queue)
+        .step(2, Step::copy(&plain, "plain", Ok))
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).expect("the copies run");
+    let kept = store
+        .read(|tx| tx.find(&v2, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let kept: Vec<(Vec<Value>, String, i64)> = kept
+        .into_iter()
+        .map(|row| (row.key, row.row.what, row.row.tries))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (vec![Value::Int(added[0].key)], "a".to_owned(), 0),
+            (vec![Value::Int(added[1].key)], "b".to_owned(), 0),
+        ]
+    );
+    let next = store
+        .write(|tx| {
+            tx.insert_assigned(
+                &v2,
+                &QueuedV2 {
+                    what: "d".to_owned(),
+                    tries: 1,
+                },
+            )
+        })
+        .unwrap();
+    assert!(
+        next.key > added[2].key,
+        "the copy keeps what the old table assigned taken"
+    );
+    let after_five = store
+        .write(|tx| tx.insert_assigned(&plain_v2, &queued("six")))
+        .unwrap();
+    assert!(after_five.key > 5, "{}", after_five.key);
+    let database = store.database().unwrap();
+    if database.dialect() == coqui_db::Dialect::Postgres {
+        let sequence = database
+            .read_one("SELECT pg_get_serial_sequence('queue', 'id')", &[])
+            .unwrap()[0]
+            .text(0)
+            .unwrap();
+        assert!(sequence.ends_with(".queue_id_seq"), "{sequence}");
+    }
 }
