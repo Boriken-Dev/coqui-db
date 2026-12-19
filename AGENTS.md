@@ -348,6 +348,7 @@ impl<T> Table<T> {
     pub fn key(self, fields: &[&str]) -> Self;                     // fields of the record, in order
     pub fn key_column(self, name: &str, kind: ColumnKind) -> Self; // a key part outside the record: Int, Text or Bytes
     pub fn assigned_key(self, name: &str) -> Self;                 // the whole key: an Int outside the record the database assigns
+    pub fn flatten(self, column: &str) -> Self;                    // a nested map of fixed fields as <column>_<field> columns
     pub fn index(self, columns: &[&str]) -> Self;
     pub fn name(&self) -> &str;
     pub fn columns(&self) -> &[Column];
@@ -440,6 +441,21 @@ date-time` (a guatiao `Timestamp`) `Timestamp`, and anything else (a struct, lis
 value) `Nested`: one column of bytes holding guatiao's wire encoding of the field. A column is
 nullable when the field is nullable, or neither required nor defaulted; a field left out is written
 as its default. The schema's root is an object with properties.
+
+**Flattened fields.** `flatten(column)` keeps a `Nested` field whose schema is a map of fixed fields
+(a struct) as a column per field, named `<column>_<field>`, in the map's order and in `column`'s
+place, each of the kind and nullability it would have as a field of the record (and nullable when
+`column` may be left out). The names are stable: filters, orders, indexes and SQL name them. A field
+of the map that is itself a map of fixed fields stays one `Nested` column until flattened by its own
+name: `flatten("shape").flatten("shape_live")` makes `shape_live_<field>`. A list, a map whose keys
+are data, a union, a tagged enumeration and a key column are refused (`Usage` at `build`), as is a
+made name another column has. When `column` may be left out or null, one of its fields must be
+neither optional nor nullable, or have a default: a row whose first such column is empty has
+`column` left out (`Usage` at `build` when there is none). The record reads and writes as before.
+Flattening a field a store already holds, or no longer flattening it, changes the columns, so the
+store is `SchemaLacking` until a `copy` from the table as it was moves the rows (an index on a
+flattened column goes in `dropping` when the new table has none like it); `add_column` of a field
+inside a flattened field that may be left out is refused at `build` unless the field is optional.
 
 On SQL: `Int` is `INTEGER`/`BIGINT`, `Real` and `Timestamp` `REAL`/`DOUBLE PRECISION` (Unix seconds;
 a `Timestamp` is truncated to its microsecond when written, the same on every store, so
@@ -686,6 +702,7 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
 - `Claims::renew` revives a lapsed claim nobody took; ask `holds` when that matters.
 - `Dialect` has a third variant, `Files`; a `Schema`'s text does not apply to it (`Unsupported`).
 - A record field that is a struct, list or map is one bytes column: filter it with `is_null` only,
-  and give it no index. Lift what you query into a scalar field.
+  and give it no index. `Table::flatten` makes a struct's fields columns of their own; a list or a
+  map whose keys are data stays one column.
 - A driver's message may quote what the statement said (PostgreSQL's `invalid input syntax for type
   integer: "…"`); the crate never adds a parameter or a password to one.

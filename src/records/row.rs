@@ -19,6 +19,7 @@ use guatiao::value::visit::{
 use guatiao::value::wire::{self, Decoder};
 use guatiao::{MapError, Timestamp, ValueError};
 
+use super::flat::Slot;
 use super::table::{ColumnKind, Def};
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -74,9 +75,17 @@ pub(crate) fn encode<T: Walk + ?Sized>(
     row: &T,
     key: KeyGiven<'_>,
 ) -> Result<Vec<Value>> {
-    let mut cells = row
-        .walk(Record { def })
-        .map_err(|refusal| refusal.into_error(def))?;
+    let mut state = State {
+        cells: vec![None; def.columns.len()],
+        groups: vec![Presence::Absent; def.groups.len()],
+    };
+    row.walk(Record {
+        def,
+        state: &mut state,
+    })
+    .and_then(|()| settle(def, &mut state))
+    .map_err(|refusal| refusal.into_error(def))?;
+    let State { mut cells, groups } = state;
     let outside: Vec<usize> = def
         .key
         .iter()
@@ -141,11 +150,17 @@ pub(crate) fn encode<T: Walk + ?Sized>(
         let column = &def.columns[index];
         let cell = match cell {
             Some(cell) => cell,
+            None if column
+                .group
+                .is_some_and(|group| groups[group] != Presence::Present) =>
+            {
+                Value::Null
+            }
             None => match column.default() {
                 Some(default) => cell_of(def, index, default)
                     .map_err(|refusal| refusal.into_error(def))?
                     .unwrap_or(Value::Null),
-                None if column.is_nullable() => Value::Null,
+                None if column.optional => Value::Null,
                 None => {
                     return Err(Error::invalid_data(format!(
                         "table {}: the record lacks field {}",
@@ -265,7 +280,7 @@ impl Refusal {
     }
 }
 
-/// A visitor never asked for a container: it refuses the container before one is made.
+/// A visitor never asked for a list: it refuses the list before one is made.
 struct Never<O>(Infallible, PhantomData<O>);
 
 impl<O> ListVisitor for Never<O> {
@@ -294,60 +309,169 @@ impl<O> MapVisitor for Never<O> {
     }
 }
 
-/// The top of a record, which must be a map of its fields.
-struct Record<'a> {
-    def: &'a Def,
+/// What a record written so far holds: a value per column, and whether each flattened field
+/// was there.
+struct State {
+    cells: Vec<Option<Value>>,
+    groups: Vec<Presence>,
 }
 
-type Cells = Vec<Option<Value>>;
+/// Whether a record holds a flattened field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Absent,
+    Null,
+    Present,
+}
+
+/// Settles each flattened field the record left out: its default, else empty when it may be.
+/// A field inside one that is not there is not there either.
+fn settle(def: &Def, state: &mut State) -> core::result::Result<(), Refusal> {
+    for (index, group) in def.groups.iter().enumerate() {
+        if group
+            .parent
+            .is_some_and(|parent| state.groups[parent] != Presence::Present)
+        {
+            state.groups[index] = Presence::Null;
+            continue;
+        }
+        if state.groups[index] == Presence::Absent
+            && let Some(default) = &group.default
+        {
+            default.walk(GroupOf {
+                def,
+                group: index,
+                state: &mut *state,
+            })?;
+        }
+        if state.groups[index] == Presence::Absent {
+            if !group.optional {
+                return Err(Refusal::Field(format!(
+                    "the record lacks field {}",
+                    group.name
+                )));
+            }
+            state.groups[index] = Presence::Null;
+        }
+    }
+    Ok(())
+}
+
+/// The top of a record, which must be a map of its fields.
+struct Record<'a, 's> {
+    def: &'a Def,
+    state: &'s mut State,
+}
 
 fn not_a_map() -> Refusal {
     Refusal::Field("a record is a map of its fields".to_owned())
 }
 
-impl<'a> Visitor for Record<'a> {
-    type Ok = Cells;
+impl<'a, 's> Visitor for Record<'a, 's> {
+    type Ok = ();
     type Error = Refusal;
-    type List = Never<Cells>;
-    type Map = Fields<'a>;
+    type List = Never<()>;
+    type Map = Fields<'a, 's>;
 
-    fn absent(self) -> core::result::Result<Cells, Refusal> {
+    fn absent(self) -> core::result::Result<(), Refusal> {
         Err(not_a_map())
     }
-    fn null(self) -> core::result::Result<Cells, Refusal> {
+    fn null(self) -> core::result::Result<(), Refusal> {
         Err(not_a_map())
     }
-    fn bool(self, _: bool) -> core::result::Result<Cells, Refusal> {
+    fn bool(self, _: bool) -> core::result::Result<(), Refusal> {
         Err(not_a_map())
     }
-    fn number(self, _: &str) -> core::result::Result<Cells, Refusal> {
+    fn number(self, _: &str) -> core::result::Result<(), Refusal> {
         Err(not_a_map())
     }
-    fn string(self, _: &str) -> core::result::Result<Cells, Refusal> {
+    fn string(self, _: &str) -> core::result::Result<(), Refusal> {
         Err(not_a_map())
     }
-    fn bytes(self, _: &[u8]) -> core::result::Result<Cells, Refusal> {
+    fn bytes(self, _: &[u8]) -> core::result::Result<(), Refusal> {
         Err(not_a_map())
     }
-    fn list(self, _: Option<usize>) -> core::result::Result<Never<Cells>, Refusal> {
+    fn list(self, _: Option<usize>) -> core::result::Result<Never<()>, Refusal> {
         Err(not_a_map())
     }
-    fn map(self, _: Option<usize>) -> core::result::Result<Fields<'a>, Refusal> {
+    fn map(self, _: Option<usize>) -> core::result::Result<Fields<'a, 's>, Refusal> {
         Ok(Fields {
             def: self.def,
-            cells: vec![None; self.def.columns.len()],
+            container: None,
+            state: self.state,
         })
     }
 }
 
-/// The fields of a record as they are walked, each put in its column.
-struct Fields<'a> {
+/// A flattened field's value, which must be a map of its fields, or null when it may be.
+struct GroupOf<'a, 's> {
     def: &'a Def,
-    cells: Cells,
+    group: usize,
+    state: &'s mut State,
 }
 
-impl MapVisitor for Fields<'_> {
-    type Ok = Cells;
+impl GroupOf<'_, '_> {
+    fn refuse(&self, what: &str) -> Refusal {
+        Refusal::Field(format!(
+            "field {} is {what} where a map was needed",
+            self.def.groups[self.group].name
+        ))
+    }
+}
+
+impl<'a, 's> Visitor for GroupOf<'a, 's> {
+    type Ok = ();
+    type Error = Refusal;
+    type List = Never<()>;
+    type Map = Fields<'a, 's>;
+
+    fn absent(self) -> core::result::Result<(), Refusal> {
+        Ok(())
+    }
+    fn null(self) -> core::result::Result<(), Refusal> {
+        if !self.def.groups[self.group].optional {
+            return Err(Refusal::Field(format!(
+                "field {} is null and may not be",
+                self.def.groups[self.group].name
+            )));
+        }
+        self.state.groups[self.group] = Presence::Null;
+        Ok(())
+    }
+    fn bool(self, _: bool) -> core::result::Result<(), Refusal> {
+        Err(self.refuse("true or false"))
+    }
+    fn number(self, _: &str) -> core::result::Result<(), Refusal> {
+        Err(self.refuse("a number"))
+    }
+    fn string(self, _: &str) -> core::result::Result<(), Refusal> {
+        Err(self.refuse("text"))
+    }
+    fn bytes(self, _: &[u8]) -> core::result::Result<(), Refusal> {
+        Err(self.refuse("bytes"))
+    }
+    fn list(self, _: Option<usize>) -> core::result::Result<Never<()>, Refusal> {
+        Err(self.refuse("a list"))
+    }
+    fn map(self, _: Option<usize>) -> core::result::Result<Fields<'a, 's>, Refusal> {
+        self.state.groups[self.group] = Presence::Present;
+        Ok(Fields {
+            def: self.def,
+            container: Some(self.group),
+            state: self.state,
+        })
+    }
+}
+
+/// The fields of a record, or of a flattened field, as they are walked, each put in its column.
+struct Fields<'a, 's> {
+    def: &'a Def,
+    container: Option<usize>,
+    state: &'s mut State,
+}
+
+impl MapVisitor for Fields<'_, '_> {
+    type Ok = ();
     type Error = Refusal;
 
     fn entry<W: Walk + ?Sized>(
@@ -355,18 +479,39 @@ impl MapVisitor for Fields<'_> {
         key: &str,
         value: &W,
     ) -> core::result::Result<(), Refusal> {
-        let Some(index) = self.def.field(key) else {
-            return Err(Refusal::Field(format!("the record has no field {key}")));
-        };
-        if self.cells[index].is_some() {
-            return Err(Refusal::Field(format!("field {key} is given twice")));
+        match self.def.slot(self.container, key) {
+            Some(Slot::Column(index)) => {
+                if self.state.cells[index].is_some() {
+                    return Err(Refusal::Field(format!(
+                        "field {} is given twice",
+                        self.def.columns[index].name()
+                    )));
+                }
+                self.state.cells[index] = cell_of(self.def, index, value)?;
+                Ok(())
+            }
+            Some(Slot::Group(group)) => {
+                if self.state.groups[group] != Presence::Absent {
+                    return Err(Refusal::Field(format!(
+                        "field {} is given twice",
+                        self.def.groups[group].name
+                    )));
+                }
+                value.walk(GroupOf {
+                    def: self.def,
+                    group,
+                    state: &mut *self.state,
+                })
+            }
+            None => Err(Refusal::Field(match self.container {
+                Some(group) => format!("field {} has no field {key}", self.def.groups[group].name),
+                None => format!("the record has no field {key}"),
+            })),
         }
-        self.cells[index] = cell_of(self.def, index, value)?;
-        Ok(())
     }
 
-    fn end(self) -> core::result::Result<Cells, Refusal> {
-        Ok(self.cells)
+    fn end(self) -> core::result::Result<(), Refusal> {
+        Ok(())
     }
 }
 
@@ -522,28 +667,62 @@ struct RowWalker<'a> {
 
 impl Walker for RowWalker<'_> {
     fn build<B: Build>(self, build: B) -> core::result::Result<B::Out, MapError> {
-        build.map(StoredFields {
-            def: self.def,
-            cells: self.cells,
-            next: 0,
-            pending: None,
-            failure: self.failure,
-        })
+        build.map(StoredFields::new(self.def, self.cells, None, self.failure))
     }
 }
 
-/// The fields of a stored row, one column after another; an empty column is left out.
-struct StoredFields<'a> {
+/// A flattened field of a stored row, walked as the map of its fields.
+struct GroupWalker<'a> {
     def: &'a Def,
     cells: &'a [Value],
-    next: usize,
-    pending: Option<usize>,
+    group: usize,
     failure: &'a mut Option<Error>,
 }
 
-impl StoredFields<'_> {
-    fn shown(&self, index: usize) -> bool {
-        self.def.columns[index].is_field() && self.cells[index] != Value::Null
+impl Walker for GroupWalker<'_> {
+    fn build<B: Build>(self, build: B) -> core::result::Result<B::Out, MapError> {
+        build.map(StoredFields::new(
+            self.def,
+            self.cells,
+            Some(self.group),
+            self.failure,
+        ))
+    }
+}
+
+/// The fields of a stored row, or of a flattened field of it, one after another; an empty
+/// column, or a flattened field the row does not hold, is left out.
+struct StoredFields<'a> {
+    def: &'a Def,
+    cells: &'a [Value],
+    slots: Vec<Slot>,
+    next: usize,
+    pending: Option<Slot>,
+    failure: &'a mut Option<Error>,
+}
+
+impl<'a> StoredFields<'a> {
+    fn new(
+        def: &'a Def,
+        cells: &'a [Value],
+        container: Option<usize>,
+        failure: &'a mut Option<Error>,
+    ) -> Self {
+        Self {
+            def,
+            cells,
+            slots: def.slots(container),
+            next: 0,
+            pending: None,
+            failure,
+        }
+    }
+
+    fn shown(&self, slot: Slot) -> bool {
+        match slot {
+            Slot::Column(index) => self.cells[index] != Value::Null,
+            Slot::Group(group) => self.def.present(group, self.cells),
+        }
     }
 
     fn fail(&mut self, reason: String) -> MapError {
@@ -560,8 +739,9 @@ impl StoredFields<'_> {
 impl MapWalker for StoredFields<'_> {
     fn len_hint(&self) -> Option<usize> {
         Some(
-            (self.next..self.cells.len())
-                .filter(|index| self.shown(*index))
+            self.slots[self.next..]
+                .iter()
+                .filter(|slot| self.shown(**slot))
                 .count(),
         )
     }
@@ -571,20 +751,29 @@ impl MapWalker for StoredFields<'_> {
         read: impl FnOnce(&str) -> R,
     ) -> core::result::Result<Option<R>, MapError> {
         self.pending = None;
-        while self.next < self.cells.len() {
-            let index = self.next;
+        while self.next < self.slots.len() {
+            let slot = self.slots[self.next];
             self.next += 1;
-            if self.shown(index) {
-                self.pending = Some(index);
-                return Ok(Some(read(self.def.columns[index].name())));
+            if self.shown(slot) {
+                self.pending = Some(slot);
+                return Ok(Some(read(self.def.slot_key(slot))));
             }
         }
         Ok(None)
     }
 
     fn value_seed<S: Seed>(&mut self, seed: S) -> core::result::Result<S::Out, MapError> {
-        let Some(index) = self.pending.take() else {
-            return Err(MapError::bad_value("a key read before its value"));
+        let index = match self.pending.take() {
+            Some(Slot::Column(index)) => index,
+            Some(Slot::Group(group)) => {
+                return seed.read(GroupWalker {
+                    def: self.def,
+                    cells: self.cells,
+                    group,
+                    failure: &mut *self.failure,
+                });
+            }
+            None => return Err(MapError::bad_value("a key read before its value")),
         };
         let column = &self.def.columns[index];
         let name = column.name();

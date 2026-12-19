@@ -9,6 +9,7 @@ use core::marker::PhantomData;
 
 use guatiao::schema::{FieldRef, KindRef as Kind, SchemaRef};
 
+use super::flat::{self, Group};
 use crate::error::{Error, Result};
 
 /// The longest name a column, table or index may have: PostgreSQL cuts longer ones short.
@@ -48,16 +49,26 @@ pub enum ColumnKind {
 /// One column of a table: a field of the record's schema, or a key column the caller named.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
-    name: String,
-    kind: ColumnKind,
-    nullable: bool,
-    default: Option<guatiao::Value>,
-    in_model: bool,
-    assigned: bool,
+    pub(crate) name: String,
+    /// The field's key in the map that holds it: the record, or a flattened field.
+    pub(crate) key: String,
+    pub(crate) kind: ColumnKind,
+    /// Whether the column may be empty, its flattened field left out or null included.
+    pub(crate) nullable: bool,
+    /// Whether the field may be left out or null in the map that holds it.
+    pub(crate) optional: bool,
+    pub(crate) default: Option<guatiao::Value>,
+    pub(crate) in_model: bool,
+    pub(crate) assigned: bool,
+    /// The flattened field that holds it, as a position in [`Def::groups`].
+    pub(crate) group: Option<usize>,
+    /// For a nested field that is a map of fixed fields, its schema: what flattening reads.
+    pub(crate) nested: Option<guatiao::Value>,
 }
 
 impl Column {
-    /// The column's name: the field's key in the schema.
+    /// The column's name: the field's key in the schema; for a field of a flattened one,
+    /// `<column>_<field>` (see [`Table::flatten`]).
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -70,7 +81,7 @@ impl Column {
     }
 
     /// Whether the column may be empty: a field that accepts null, or that may be left out and
-    /// has no default.
+    /// has no default, or one inside a flattened field that may be.
     #[must_use]
     pub fn is_nullable(&self) -> bool {
         self.nullable
@@ -105,7 +116,7 @@ pub(crate) fn columns_of(schema: SchemaRef<'_>) -> Vec<Column> {
     schema.fields().map(column_of).collect()
 }
 
-fn column_of(field: FieldRef<'_>) -> Column {
+pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
     let kind = match field.kind() {
         Kind::Bool => ColumnKind::Bool,
         Kind::Int { .. } => ColumnKind::Int,
@@ -119,14 +130,23 @@ fn column_of(field: FieldRef<'_>) -> Column {
         Kind::Bytes => ColumnKind::Bytes,
         _ => ColumnKind::Nested,
     };
+    let nested = match (kind, field.kind()) {
+        (ColumnKind::Nested, Kind::Map(schema)) => Some(schema.clone()),
+        _ => None,
+    };
     let default = field.default().cloned();
+    let optional = field.is_nullable() || (!field.is_required() && default.is_none());
     Column {
         name: field.key().to_owned(),
+        key: field.key().to_owned(),
         kind,
-        nullable: field.is_nullable() || (!field.is_required() && default.is_none()),
+        nullable: optional,
+        optional,
         default,
         in_model: true,
         assigned: false,
+        group: None,
+        nested,
     }
 }
 
@@ -139,6 +159,8 @@ pub(crate) struct Def {
     /// The key, as positions in `columns`, in the order it was named.
     pub(crate) key: Vec<usize>,
     pub(crate) indexes: Vec<Vec<usize>>,
+    /// The flattened fields, each after the one that holds it.
+    pub(crate) groups: Vec<Group>,
 }
 
 impl Def {
@@ -231,6 +253,7 @@ impl<T> Table<T> {
                 columns: Vec::new(),
                 key: Vec::new(),
                 indexes: Vec::new(),
+                groups: Vec::new(),
             },
             error: Some(format!("table {name}: {reason}")),
             row: PhantomData,
@@ -251,6 +274,7 @@ impl<T> Table<T> {
                 columns: columns_of(schema),
                 key: Vec::new(),
                 indexes: Vec::new(),
+                groups: Vec::new(),
             },
             error: None,
             row: PhantomData,
@@ -329,11 +353,15 @@ impl<T> Table<T> {
             at,
             Column {
                 name: name.to_owned(),
+                key: name.to_owned(),
                 kind,
                 nullable: false,
+                optional: false,
                 default: None,
                 in_model: false,
                 assigned,
+                group: None,
+                nested: None,
             },
         );
         for key in &mut self.def.key {
@@ -369,6 +397,29 @@ impl<T> Table<T> {
         } else {
             self.def.key.push(index);
         }
+    }
+
+    /// Keeps the nested field `column`, a map of fixed fields, as a column per field rather than
+    /// one column of bytes, so a filter, an order and an index can name each.
+    ///
+    /// Each field of the map becomes the column `<column>_<field>`, of the kind and nullability
+    /// it would have as a field of the record, in the map's order and in the place `column` had;
+    /// the names are stable and SQL may read them. A field of the map that is itself a map of
+    /// fixed fields stays one column of bytes until flattened by its own name
+    /// (`flatten("shape").flatten("shape_live")` makes `shape_live_<field>`). A list, a map whose
+    /// keys are data, a union and a tagged enumeration stay one column. When `column` may be left
+    /// out or null, one of its fields must always be there when it is (a field neither optional nor
+    /// nullable, or with a default): a row whose such column is empty has `column` left out. The
+    /// record reads and writes as before: only the columns change.
+    ///
+    /// Turning flattening on or off for a field a store already holds changes the columns: the
+    /// store refuses the schema (`SchemaLacking`) until a [`Step::copy`](super::Step::copy) from
+    /// the table as it was moves the rows.
+    pub fn flatten(mut self, column: &str) -> Self {
+        if let Err(reason) = flat::flatten(&mut self.def, column) {
+            self.fail(reason);
+        }
+        self
     }
 
     /// An index on `columns`, in order. A nested column cannot be indexed.
@@ -441,7 +492,7 @@ fn check_name(what: &str, name: &str) -> core::result::Result<(), String> {
     Ok(())
 }
 
-fn check_column(name: &str) -> core::result::Result<(), String> {
+pub(crate) fn check_column(name: &str) -> core::result::Result<(), String> {
     check_name("a column", name)?;
     if name.to_ascii_lowercase().starts_with(RESERVED) {
         return Err(format!(

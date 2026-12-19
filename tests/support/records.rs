@@ -2904,3 +2904,306 @@ pub fn a_copy_keeps_assigned_keys_and_assigns_past_them(maker: &dyn Maker) {
         assert!(sequence.ends_with(".queue_id_seq"), "{sequence}");
     }
 }
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Live {
+    pub latency: i64,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Form {
+    pub temporality: String,
+    pub structure: String,
+    pub live: Option<Live>,
+    #[map(default)]
+    pub toc: Vec<String>,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Part {
+    pub layer: String,
+    pub key: String,
+    pub at: Option<Timestamp>,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Thing {
+    pub id: String,
+    pub form: Form,
+    pub part_of: Option<Part>,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Loose {
+    pub note: Option<String>,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Holder {
+    pub id: String,
+    pub loose: Option<Loose>,
+    pub list: Vec<Loose>,
+}
+
+fn things(flat: bool) -> Table<Thing> {
+    let table = Table::new::<Thing>("things").key(&["id"]);
+    if flat {
+        table
+            .flatten("form")
+            .flatten("form_live")
+            .flatten("part_of")
+            .index(&["form_structure"])
+    } else {
+        table
+    }
+}
+
+fn thing(id: &str, structure: &str, latency: Option<i64>, layer: Option<&str>) -> Thing {
+    Thing {
+        id: id.to_owned(),
+        form: Form {
+            temporality: "static".to_owned(),
+            structure: structure.to_owned(),
+            live: latency.map(|latency| Live { latency }),
+            toc: vec![format!("{id} toc")],
+        },
+        part_of: layer.map(|layer| Part {
+            layer: layer.to_owned(),
+            key: format!("{id} key"),
+            at: (id == "b").then(|| at(1_766_000_000, 0)),
+        }),
+    }
+}
+
+fn thing_ids(rows: &[Stored<Thing>]) -> Vec<&str> {
+    rows.iter().map(|row| row.row.id.as_str()).collect()
+}
+
+pub fn a_flattened_field_is_a_column_per_field(maker: &dyn Maker) {
+    let table = things(true);
+    let columns: Vec<(&str, ColumnKind, bool)> = table
+        .columns()
+        .iter()
+        .map(|column| (column.name(), column.kind(), column.is_nullable()))
+        .collect();
+    use ColumnKind::*;
+    assert_eq!(
+        columns,
+        [
+            ("id", Text, false),
+            ("form_temporality", Text, false),
+            ("form_structure", Text, false),
+            ("form_live_latency", Int, true),
+            ("form_toc", Nested, false),
+            ("part_of_layer", Text, true),
+            ("part_of_key", Text, true),
+            ("part_of_at", Timestamp, true),
+        ]
+    );
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let rows = [
+        thing("a", "sequence", Some(40), None),
+        thing("b", "stream", None, Some("enricher")),
+        thing("c", "sequence", Some(10), Some("person")),
+    ];
+    store
+        .write(|tx| {
+            for row in &rows {
+                tx.insert(&table, row)?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    for row in &rows {
+        let got = store
+            .read(|tx| tx.get(&table, &[text(&row.id)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got.row, row);
+    }
+    let find = |filter: Filter, order: Order| {
+        store
+            .read(|tx| tx.find(&table, &filter, &order, 9))
+            .unwrap()
+    };
+    assert_eq!(
+        thing_ids(&find(
+            Filter::eq("form_structure", "sequence"),
+            Order::by_key()
+        )),
+        ["a", "c"]
+    );
+    assert_eq!(
+        thing_ids(&find(Filter::is_null("part_of_layer"), Order::by_key())),
+        ["a"]
+    );
+    assert_eq!(
+        thing_ids(&find(
+            Filter::eq("part_of_layer", "person").or(Filter::is_null("form_live_latency")),
+            Order::by_key()
+        )),
+        ["b", "c"]
+    );
+    assert_eq!(
+        thing_ids(&find(Filter::all(), Order::desc("form_live_latency"))),
+        ["a", "c", "b"]
+    );
+    assert_eq!(
+        thing_ids(&find(Filter::gt("part_of_at", 0), Order::by_key())),
+        ["b"]
+    );
+
+    let raw = store
+        .database()
+        .unwrap()
+        .read_one(
+            "SELECT form_structure, form_live_latency, part_of_key FROM things WHERE id = 'c'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        raw[0].clone().into_values(),
+        [text("sequence"), Value::Int(10), text("c key")],
+        "SQL reads the columns by their names"
+    );
+    assert!(stored_type(&store, "things", "form_live_latency").contains("int"));
+
+    let schema = Thing::schema().unwrap();
+    let loose = Table::from_schema("things", SchemaRef::new(&schema).unwrap())
+        .key(&["id"])
+        .flatten("form")
+        .flatten("form_live")
+        .flatten("part_of")
+        .index(&["form_structure"]);
+    let form = thing("d", "sequence", None, None).form.to_value().unwrap();
+    let value = map(vec![
+        ("id", "d".into()),
+        ("form", form),
+        ("part_of", map(vec![("key", "k".into())])),
+    ]);
+    let refused = store.write(|tx| tx.insert(&loose, &value)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    assert!(refused.to_string().contains("part_of_layer"), "{refused}");
+
+    for (built, said) in [
+        (
+            Table::new::<Holder>("holders").key(&["id"]).flatten("list"),
+            "list",
+        ),
+        (
+            Table::new::<Holder>("holders")
+                .key(&["id"])
+                .flatten("loose"),
+            "loose",
+        ),
+        (
+            Table::new::<Holder>("holders").key(&["id"]).flatten("nope"),
+            "nope",
+        ),
+    ] {
+        let refused = RecordSchema::builder("test", 1)
+            .table(&built)
+            .build()
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+        assert!(refused.to_string().contains(said), "{said}: {refused}");
+    }
+    let text_field = Table::new::<Thing>("things")
+        .key(&["id"])
+        .flatten("form")
+        .flatten("form_temporality");
+    let refused = RecordSchema::builder("test", 1)
+        .table(&text_field)
+        .build()
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("form_temporality is not a map"),
+        "{refused}"
+    );
+}
+
+pub fn turning_flatten_on_and_off_is_a_copy_step(maker: &dyn Maker) {
+    let nested = things(false);
+    let flat = things(true);
+    let rows = [
+        thing("a", "sequence", Some(40), None),
+        thing("b", "stream", None, Some("enricher")),
+    ];
+    let store = maker.store(&schema_of(1, &[&nested])).unwrap();
+    store
+        .write(|tx| {
+            for row in &rows {
+                tx.insert(&nested, row)?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    drop(store);
+
+    let refused = maker.store(&schema_of(2, &[&flat])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    assert!(refused.to_string().contains("form_structure"), "{refused}");
+
+    let on = RecordSchema::builder("test", 2)
+        .table(&flat)
+        .step(2, Step::copy(&nested, "things", Ok))
+        .build()
+        .unwrap();
+    let store = maker.store(&on).expect("the copy flattens");
+    let read = store
+        .read(|tx| tx.find(&flat, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let read: Vec<Thing> = read.into_iter().map(|row| row.row).collect();
+    assert_eq!(read, rows);
+    assert_eq!(
+        store
+            .read(|tx| tx.count(&flat, &Filter::eq("part_of_layer", "enricher")))
+            .unwrap(),
+        1
+    );
+    drop(store);
+
+    let refused = maker.store(&schema_of(3, &[&nested])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    let off = RecordSchema::builder("test", 3)
+        .table(&nested)
+        .step(3, Step::copy(&flat, "things", Ok))
+        .build()
+        .unwrap();
+    let refused = maker.store(&off).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("index"), "{refused}");
+    let off = RecordSchema::builder("test", 3)
+        .table(&nested)
+        .step(
+            3,
+            Step::copy(&flat, "things", Ok).dropping(&[&flat_index_name(maker)]),
+        )
+        .build()
+        .unwrap();
+    let store = maker.store(&off).expect("the copy nests again");
+    let read = store
+        .read(|tx| tx.find(&nested, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let read: Vec<Thing> = read.into_iter().map(|row| row.row).collect();
+    assert_eq!(read, rows);
+}
+
+/// The name of the one index of the flattened things table, as the database calls it.
+fn flat_index_name(maker: &dyn Maker) -> String {
+    let database = maker.database().unwrap();
+    let sql = match database.dialect() {
+        coqui_db::Dialect::Postgres => {
+            "SELECT indexname::text FROM pg_catalog.pg_indexes \
+             WHERE schemaname = current_schema() AND tablename = 'things' \
+             AND indexname::text LIKE 'coqui_ix_%'"
+        }
+        _ => {
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'things' \
+              AND name LIKE 'coqui_ix_%'"
+        }
+    };
+    database.read_one(sql, &[]).unwrap()[0].text(0).unwrap()
+}

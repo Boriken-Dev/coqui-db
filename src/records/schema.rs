@@ -341,6 +341,14 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
                     column.name()
                 )));
             }
+            // A row that lacks the flattened field must keep the columns that tell it so empty.
+            if def.in_optional_group(index) && !column.optional {
+                return Err(Error::usage(format!(
+                    "a step adds column {} to table {name} inside a flattened field that may be \
+                     left out: a copy adds it",
+                    column.name()
+                )));
+            }
             if !column.is_nullable() && column.default().is_none() {
                 return Err(Error::usage(format!(
                     "a step adds column {} to table {name}, which may not be empty and has no \

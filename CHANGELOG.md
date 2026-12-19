@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `RecordTx::insert_assigned` adds a row and answers its key (`Assigned`). Keys follow the order
   rows are added and are never reused, after a deleted row or a key given with `insert_at` or
   `put_at`, and a copy keeps them; `Column::is_assigned` says which column it is.
+- `Table::flatten` keeps a nested struct field as a column per field (`<column>_<field>`), so
+  filters, orders and indexes reach inside it; flattening one a store holds is a copy step.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,

@@ -12,6 +12,7 @@
 //! a [`Store`] runs [`RecordTx`] transactions over it.
 
 mod filter;
+mod flat;
 mod row;
 mod schema;
 mod table;
