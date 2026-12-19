@@ -80,7 +80,10 @@ thread, waiting at most a second.
 - **`read_lone`**: on PostgreSQL the statement goes out with no transaction; a second statement is
   `Usage`. On SQLite it is a `DEFERRED` transaction. `read_one` is its one-query form.
 - **`write`**: `READ COMMITTED` on PostgreSQL whatever the server's default, `IMMEDIATE` on SQLite. An
-  `Err` from `work` rolls back.
+  `Err` from `work` rolls back. A statement that failed rolls back too, even when `work` let it go and
+  returned `Ok`: the write then answers that statement's kind, saying the transaction was rolled back
+  (PostgreSQL can commit nothing after a failure, and SQLite is made to match). A read answers what
+  `work` returned.
 - **`transaction(access).isolation(level).run(work)`**: `Access::{Read, Write}` and
   `Isolation::{ReadCommitted, RepeatableRead, Serializable}`; SQLite takes any isolation and stays
   serializable.
@@ -455,7 +458,8 @@ each other. On PostgreSQL the server then fails one with a deadlock, which is `C
 `Store::write` rolls that run back and runs `work` again, at most 4 runs in all, so `work` may run
 more than once and must not act outside the transaction: what it does inside, SQL through
 `RecordTx::sql` included, is rolled back with the run that failed and done again by the next, so it
-takes effect once. A `Contended` failure of that SQL runs `work` again too. Writing tables in one
+takes effect once. A `Contended` failure of any statement runs `work` again, that SQL's included
+and one `work` let go of. Writing tables in one
 order avoids the wait.
 SQLite admits one writer at a time and never deadlocks.
 

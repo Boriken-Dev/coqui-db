@@ -59,6 +59,7 @@ on_each_store!(
     a_name_in_other_case_is_not_another_table,
     retire_never_drops_a_table_counted_for_another_schema_in_other_case,
     a_copy_from_a_name_in_other_case_is_refused,
+    a_write_whose_statement_failed_does_not_answer_ok,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.
@@ -80,6 +81,18 @@ mod writers_crossing_two_tables_both_finish {
     #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
     fn on_postgres() {
         crate::support::records::writers_crossing_two_tables_both_finish(
+            &crate::support::postgres(),
+        );
+    }
+}
+
+/// On SQLite one writer holds the database from its first statement, so writers never cross.
+#[cfg(feature = "testing")]
+mod a_contended_statement_let_go_still_runs_the_write_again {
+    #[test]
+    #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+    fn on_postgres() {
+        crate::support::records::a_contended_statement_let_go_still_runs_the_write_again(
             &crate::support::postgres(),
         );
     }

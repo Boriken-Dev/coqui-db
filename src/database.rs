@@ -424,11 +424,13 @@ impl Database {
     /// Runs `work` in a write transaction: `READ COMMITTED` on PostgreSQL whatever the server's
     /// default, so each statement sees what the last writer committed, and `IMMEDIATE` on
     /// SQLite, so a read-then-write never meets another writer half-way. An `Err` from `work`
-    /// rolls everything back.
+    /// rolls everything back. So does a statement that failed, even when `work` let the failure
+    /// go and returned `Ok`: PostgreSQL can commit nothing after it, and SQLite is made to match.
     ///
     /// # Errors
     ///
-    /// As [`read`](Self::read).
+    /// As [`read`](Self::read), and the first failed statement's kind, the transaction rolled
+    /// back, when `work` returned `Ok` after it.
     pub fn write<T, E: From<Error>>(
         &self,
         work: impl FnOnce(&mut Transaction<'_>) -> core::result::Result<T, E>,
@@ -482,8 +484,14 @@ impl Database {
                     counters: &self.counters,
                     lone: lone.then_some(0),
                     access,
+                    failed: None,
                 };
                 let value = work(&mut tx)?;
+                // Work that went on after a failed statement ends in it, as on PostgreSQL;
+                // dropping the transaction rolls it back.
+                if let Some(failure) = tx.went_on().filter(|_| !lone && access != Access::Read) {
+                    return Err(failure.into());
+                }
                 tx.commit()?;
                 Ok(value)
             }
@@ -496,6 +504,7 @@ impl Database {
                         counters: &self.counters,
                         lone: Some(0),
                         access,
+                        failed: None,
                     };
                     return work(&mut tx);
                 }
@@ -516,8 +525,15 @@ impl Database {
                     counters: &self.counters,
                     lone: None,
                     access,
+                    failed: None,
                 };
                 let outcome = work(&mut tx);
+                // PostgreSQL answers the commit of a transaction a statement failed in with a
+                // rollback, which the driver reports as success: the work's `Ok` would hide it.
+                let outcome = match (outcome, tx.went_on().filter(|_| access != Access::Read)) {
+                    (Ok(_), Some(failure)) => Err(failure.into()),
+                    (outcome, _) => outcome,
+                };
                 match (access, outcome) {
                     // Nothing was written, so there is nothing to wait for: dropping the
                     // transaction sends its rollback without waiting for the answer, one round

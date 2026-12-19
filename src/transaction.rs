@@ -7,7 +7,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dialect::Dialect;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::value::{Row, Value};
 
 /// What a transaction may do.
@@ -84,6 +84,8 @@ pub struct Transaction<'a> {
     /// For a lone read: the statements it has run. It may run one.
     pub(crate) lone: Option<u32>,
     pub(crate) access: Access,
+    /// The first statement the database failed: its kind and message.
+    pub(crate) failed: Option<(ErrorKind, String)>,
 }
 
 impl core::fmt::Debug for Transaction<'_> {
@@ -149,12 +151,13 @@ impl Transaction<'_> {
     /// lone read.
     pub fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
         self.counted()?;
-        match &mut self.inner {
+        let result = match &mut self.inner {
             #[cfg(feature = "sqlite")]
             Inner::Sqlite(transaction) => crate::sqlite::execute(transaction, sql, params),
             #[cfg(feature = "postgres")]
             Inner::Postgres(transaction) => transaction.execute(sql, params),
-        }
+        };
+        self.noted(result)
     }
 
     /// Runs one query and returns every row.
@@ -165,12 +168,13 @@ impl Transaction<'_> {
     /// form for.
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
         self.counted()?;
-        match &mut self.inner {
+        let result = match &mut self.inner {
             #[cfg(feature = "sqlite")]
             Inner::Sqlite(transaction) => crate::sqlite::query(transaction, sql, params),
             #[cfg(feature = "postgres")]
             Inner::Postgres(transaction) => transaction.query(sql, params),
-        }
+        };
+        self.noted(result)
     }
 
     /// Runs one query and returns its first row, if it has one.
@@ -189,12 +193,42 @@ impl Transaction<'_> {
     /// As [`execute`](Self::execute).
     pub fn batch(&mut self, sql: &str) -> Result<()> {
         self.counted()?;
-        match &mut self.inner {
+        let result = match &mut self.inner {
             #[cfg(feature = "sqlite")]
             Inner::Sqlite(transaction) => crate::sqlite::batch(transaction, sql),
             #[cfg(feature = "postgres")]
             Inner::Postgres(transaction) => transaction.batch(sql),
+        };
+        self.noted(result)
+    }
+
+    /// Keeps the first failure the database answered, so the transaction ends in it.
+    fn noted<V>(&mut self, result: Result<V>) -> Result<V> {
+        if let Err(error) = &result
+            && self.failed.is_none()
+        {
+            self.failed = Some((error.kind(), error.to_string()));
         }
+        result
+    }
+
+    /// The kind of the first statement the database failed, if one did.
+    pub(crate) fn failed_kind(&self) -> Option<ErrorKind> {
+        self.failed.as_ref().map(|(kind, _)| *kind)
+    }
+
+    /// The error a transaction ends in when its work went on after a failed statement and
+    /// returned `Ok`: PostgreSQL has rolled it back, and SQLite is made to do the same.
+    pub(crate) fn went_on(&self) -> Option<Error> {
+        self.failed.as_ref().map(|(kind, message)| {
+            Error::new(
+                *kind,
+                format!(
+                    "the transaction was rolled back: a statement of it failed and its work went \
+                     on: {message}"
+                ),
+            )
+        })
     }
 
     /// Refuses a transaction that cannot write: `Usage`, with `reason`.

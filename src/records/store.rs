@@ -195,10 +195,11 @@ impl Store {
     ///
     /// A transaction takes each table's revision when it first writes the table and holds it to
     /// the end, so two transactions writing the same tables in opposite orders can wait on each
-    /// other. The database then fails one of them as `Contended`: when a record operation of
-    /// `work` failed so and `work` returned `Err`, the transaction is rolled back and `work` runs
-    /// again, up to 4 times in all. `work` may therefore run more than once, and what it does
-    /// outside the transaction is done again; what it does inside, SQL run through
+    /// other. The database then fails one of them as `Contended`: when a statement of `work`
+    /// failed so, the transaction is rolled back and `work` runs again, up to 4 times in all,
+    /// whether `work` returned the failure or let it go. A run in which any statement failed
+    /// commits nothing, as [`Database::write`] says. `work` may therefore run more than once:
+    /// what it does outside the transaction is done again; what it does inside, SQL run through
     /// [`RecordTx::sql`] included, is rolled back with the run that failed.
     ///
     /// # Errors
@@ -216,6 +217,8 @@ impl Store {
                 let mut records = RecordTx::new(tx, &self.schemas);
                 let result = work(&mut records);
                 contended = records.sql.contended;
+                // A contended statement `work` let go of still ends the run, so it runs again.
+                contended |= tx.failed_kind() == Some(ErrorKind::Contended);
                 result
             });
             if result.is_err() && contended && attempt < WRITE_ATTEMPTS {

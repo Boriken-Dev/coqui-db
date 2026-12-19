@@ -2325,3 +2325,111 @@ pub fn a_copy_from_a_name_in_other_case_is_refused(maker: &dyn Maker) {
         0
     );
 }
+
+pub fn a_write_whose_statement_failed_does_not_answer_ok(maker: &dyn Maker) {
+    let jobs = jobs_table("jobs");
+    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    let database = store.database().unwrap();
+    database
+        .write(|tx| tx.batch("CREATE TABLE side (n BIGINT NOT NULL)"))
+        .unwrap();
+
+    let swallowed = store.write(|tx| {
+        tx.put(&jobs, &job("a", 1))?;
+        let _ = tx.sql(|sql| sql.execute("INSERT INTO nowhere (n) VALUES (1)", &[]));
+        Ok::<_, Error>("work said Ok")
+    });
+    let failed = swallowed.unwrap_err();
+    assert!(failed.to_string().contains("rolled back"), "{failed}");
+    assert_eq!(
+        store.read(|tx| tx.count(&jobs, &Filter::all())).unwrap(),
+        0,
+        "the record went with the transaction"
+    );
+
+    let within = database.write(|tx| {
+        RecordTx::within(tx, &store)?.put(&jobs, &job("b", 1))?;
+        tx.execute("INSERT INTO side (n) VALUES (1)", &[])?;
+        let _ = tx.query("SELECT n FROM nowhere", &[]);
+        Ok::<_, Error>(())
+    });
+    within.unwrap_err();
+    assert_eq!(rows_of(database, "side"), 0);
+    assert_eq!(rows_of(database, "jobs"), 0);
+
+    // A read that let a failure go answers what it read.
+    let read = database.read(|tx| {
+        let _ = tx.query("SELECT n FROM nowhere", &[]);
+        Ok::<_, Error>(7)
+    });
+    assert_eq!(read.unwrap(), 7);
+}
+
+/// Two writers update two rows of plain SQL in opposite orders through `RecordTx::sql` and let
+/// every failure go: the one PostgreSQL fails for the deadlock still runs again.
+pub fn a_contended_statement_let_go_still_runs_the_write_again(maker: &dyn Maker) {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let jobs = jobs_table("jobs");
+    let one = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    let two = maker.store(&schema_of(1, &[&jobs])).unwrap();
+    let database = one.database().unwrap();
+    database
+        .write(|tx| {
+            tx.batch("CREATE TABLE tally (\"key\" TEXT PRIMARY KEY, n BIGINT NOT NULL)")?;
+            tx.execute(
+                "INSERT INTO tally (\"key\", n) VALUES ('a', 0), ('b', 0)",
+                &[],
+            )
+        })
+        .unwrap();
+    let bump = "UPDATE tally SET n = n + 1 WHERE \"key\" = $1";
+    let rounds: i64 = 3;
+    let attempts = AtomicUsize::new(0);
+    for _ in 0..rounds {
+        let meet = Barrier::new(2);
+        let results: Vec<coqui_db::Result<()>> = std::thread::scope(|scope| {
+            let writers: Vec<_> = [(&one, "a", "b"), (&two, "b", "a")]
+                .into_iter()
+                .map(|(store, first, second)| {
+                    let (attempts, meet) = (&attempts, &meet);
+                    scope.spawn(move || {
+                        let mut tries = 0;
+                        store.write(|tx| {
+                            tries += 1;
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            tx.sql(|sql| {
+                                let _ = sql.execute(bump, &[text(first)]);
+                                Ok(())
+                            })?;
+                            if tries == 1 {
+                                meet.wait();
+                            }
+                            tx.sql(|sql| {
+                                let _ = sql.execute(bump, &[text(second)]);
+                                Ok(())
+                            })
+                        })
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().expect("the writer does not panic"))
+                .collect()
+        });
+        for result in results {
+            result.expect("each write finishes");
+        }
+    }
+    assert!(
+        attempts.load(Ordering::SeqCst) > 2 * rounds as usize,
+        "the writers met and one ran again"
+    );
+    assert_eq!(
+        number(database, "SELECT CAST(sum(n) AS BIGINT) FROM tally", &[]),
+        4 * rounds,
+        "every write's updates once"
+    );
+}

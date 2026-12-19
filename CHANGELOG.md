@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A write in which a statement failed answers that failure, rolled back, even when its work let the
+  failure go and returned `Ok`: PostgreSQL answered `Ok` and committed nothing, and SQLite committed
+  the rest. `records::Store::write` runs its work again for a `Contended` statement the work let go.
+
 - Records: table names compare without letter case in every check of ownership, step, copy and
   `retire`, on both databases, and a declared name or a copy's source that differs only by case
   from a table in the database is refused; on SQLite a schema could take another's table by
