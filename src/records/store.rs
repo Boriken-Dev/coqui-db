@@ -144,10 +144,11 @@ impl Store {
     /// and its tables' counters, in one transaction, then answers each table dropped with the
     /// rows it held, by name. This is never a step: no step drops a row.
     ///
-    /// Only the tables the database records as the schema's are touched, whatever their names;
-    /// one another schema or plain SQL depends on (a foreign key, a view) fails the drop and
-    /// nothing changes. A name the database does not know drops nothing. Another process with
-    /// the schema open is not seen: retire a schema none uses.
+    /// Only the tables the database records as the schema's are touched, whatever their names.
+    /// The drop has no `CASCADE`: on PostgreSQL a table another schema or plain SQL depends on
+    /// (a foreign key, a view) fails it and nothing changes. A name the database does not know
+    /// drops nothing. Another process with the schema open is not seen: retire a schema none
+    /// uses.
     ///
     /// # Errors
     ///

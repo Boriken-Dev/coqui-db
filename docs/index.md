@@ -51,7 +51,9 @@ cargo add coqui-db --features sqlite,postgres
   a revision for `update_if`, and runs a `RecordSchema`'s steps; a `copy` step that cannot convert
   a row refuses the upgrade, naming the table and the field, and keeps every row. Several named
   schemas share one database, each with its own version, and `existing` adopts the tables of a
-  database made without the store, so its steps can convert them.
+  database made without the store, so its steps can convert them. A store attaches further schemas
+  and writes their tables and its own in one transaction, beside SQL of its own (`RecordTx::sql`);
+  `retire` drops a schema's tables on purpose, refusing any that hold rows unless told.
 - **Testing.** `tools/test-postgres.sh` starts a plaintext and a TLS-only PostgreSQL in containers;
   the tests that need one are ignored unless `COQUI_SQL_TEST_POSTGRES_URL` and
   `COQUI_SQL_TEST_POSTGRES_TLS_URL` name them, and fail when run without.

@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   collation. The revision the store keeps is the column `coqui_db_revision` (`REVISION`), so a
   record may have a field `revision`. `Store::write` runs its work again when the database fails
   it for contention. `Location` reads `files:PATH` (`Dialect::Files`), which a `Database` refuses.
+- Records across schemas: `Store::attach` brings another named schema up to date on the store's
+  database and lets one `Store::write` change its tables and the store's own atomically, each table
+  kept with the one schema that owns it; `RecordTx::sql` runs SQL in the records' transaction,
+  and `RecordTx::within` runs records in a `Database` transaction of the caller's;
+  `Store::retire` drops a schema's tables, version and counters in one transaction, refusing tables
+  that hold rows unless given `Retire::EvenWithRows`, and answers each table dropped with its rows
+  (`Retired`); `RecordTx::delete_where` removes the rows a `Filter` answers, moving the table's
+  revision once; `Step::dropping` names what a copy may drop of the old table.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,
@@ -57,6 +65,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `timestamptz` and `float4`.
 
 ### Fixed
+
+- A record table's `coqui_db_revision` defaults to 0 whether the table was made, copied or adopted
+  (a made or copied one had no default), and a table a copy remade on PostgreSQL has its primary key
+  named `<table>_pkey`, as a table made fresh, where it kept the name of the table it was made as.
+- A copy step refuses to drop an index, UNIQUE constraint or generated column of the old table that
+  the new table does not declare, naming each, where it dropped them; an index the new table
+  declares on the same columns is made again.
+- A step that changes a table another record schema owns, a copy from it included, is refused; a
+  copy could drop another schema's table. A copy into another name removes the old table's counter.
 
 - A schema check read the options of an FTS5 table written with spaces (`tokenize = '...'`) as
   columns and refused the database as lacking them. A quoted column name with spaces and a constraint

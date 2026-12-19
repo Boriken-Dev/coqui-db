@@ -373,6 +373,7 @@ impl Step {
     pub fn add_index(table: &str, columns: &[&str]) -> Step;
     pub fn copy<T>(from: &Table<T>, into: &str,
                    convert: impl Fn(guatiao::Value) -> Result<guatiao::Value, guatiao::MapError> + Send + Sync + 'static) -> Step;
+    pub fn dropping(self, names: &[&str]) -> Step;   // a copy's leave to drop these indexes, constraints, generated columns
 }
 
 pub struct Filter;   // Debug, Clone, PartialEq, Default (all); #[must_use]
@@ -393,12 +394,17 @@ pub struct Store;   // Debug
 impl Store {
     pub fn open(location: Location, schema: &RecordSchema, settings: Settings) -> Result<Store>;
     pub fn with_database(database: Database, schema: &RecordSchema) -> Result<Store>;
+    pub fn attach(&mut self, schema: &RecordSchema) -> Result<()>;   // another schema's tables, in the same transactions
+    pub fn retire(&self, name: &str, rows: Retire) -> Result<Vec<Retired>>;   // drops a schema's tables and bookkeeping
     pub fn database(&self) -> Option<&Database>;
-    pub fn schema(&self) -> &RecordSchema;
+    pub fn schema(&self) -> &RecordSchema;   // the one opened with, at its current version
     pub fn read<T, E: From<Error>>(&self, work: impl FnOnce(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn write<T, E: From<Error>>(&self, work: impl FnMut(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;   // runs again when Contended
 }
-impl RecordTx<'_> {   // Debug
+pub enum Retire { IfEmpty, EvenWithRows }   // Debug, Clone, Copy, PartialEq, Eq
+#[non_exhaustive] pub struct Retired { pub table: String, pub rows: u64 }   // Debug, Clone, PartialEq, Eq
+impl<'a> RecordTx<'a> {   // Debug
+    pub fn within(tx: &'a mut Transaction<'_>, store: &'a Store) -> Result<RecordTx<'a>>;   // over the caller's transaction
     pub fn insert<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64>;   // the revision written
     pub fn insert_at<T: Walk>(&mut self, table: &Table<T>, key: &[Value], row: &T) -> Result<i64>;
     pub fn put<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64>;
@@ -406,10 +412,12 @@ impl RecordTx<'_> {   // Debug
     pub fn get<T: FromWalk>(&mut self, table: &Table<T>, key: &[Value]) -> Result<Option<Stored<T>>>;
     pub fn update_if<T: Walk>(&mut self, table: &Table<T>, key: &[Value], revision: i64, row: &T) -> Result<i64>;
     pub fn delete<T>(&mut self, table: &Table<T>, key: &[Value]) -> Result<bool>;
+    pub fn delete_where<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;   // the rows removed
     pub fn find<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
         -> Result<Vec<Stored<T>>>;
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
     pub fn now(&mut self) -> Result<f64>;   // the database's clock, Unix seconds
+    pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T>;   // SQL in this transaction
 }
 #[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
 ```
@@ -426,13 +434,17 @@ as its default. The schema's root is an object with properties.
 On SQL: `Int` is `INTEGER`/`BIGINT`, `Real` and `Timestamp` `REAL`/`DOUBLE PRECISION` (Unix seconds,
 read back to the microsecond), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
-`coqui_db_revision` column (`REVISION`), and the store keeps `coqui_db_schema` (each schema's version,
+`coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
+revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version,
 by its name) and `coqui_db_revisions` (a counter per table, and the schema that owns the table): a
 table, field or key column whose name starts with `coqui_db_` is refused, and a field may be called
 `revision`. Names are quoted as given and compared without case; at most 63 bytes.
 
 A table's revision moves on once per writing transaction, at its first write, and every row the
-transaction writes carries it; a write that ends in `Conflict` may still have moved it. `insert` is
+transaction writes carries it; a write that ends in `Conflict` may still have moved it. `delete_where`
+removes every row a filter answers (checked as for `find`, `Usage` before anything is sent) and moves
+the revision when it removed any; a keyed table's rows of one item are replaced as a set by a
+`delete_where` and the inserts in one transaction. `insert` is
 `Conflict` when the key is there, `update_if` when the row's revision is another or the row is gone;
 both leave the transaction usable. A key part that is a field of the record must equal the record's.
 A key's values are `Int`, `Text` or `Bytes` as the column is (`Usage` otherwise).
@@ -441,7 +453,10 @@ A transaction takes a table's counter at its first write to the table and holds 
 writers of one table queue, and two transactions writing the same tables in opposite orders wait on
 each other. On PostgreSQL the server then fails one with a deadlock, which is `Contended`;
 `Store::write` rolls that run back and runs `work` again, at most 4 runs in all, so `work` may run
-more than once and must not act outside the transaction. Writing tables in one order avoids the wait.
+more than once and must not act outside the transaction: what it does inside, SQL through
+`RecordTx::sql` included, is rolled back with the run that failed and done again by the next, so it
+takes effect once. A `Contended` failure of that SQL runs `work` again too. Writing tables in one
+order avoids the wait.
 SQLite admits one writer at a time and never deadlocks.
 
 Filters and orders name the table's columns or `REVISION` and are checked before anything is sent
@@ -454,6 +469,38 @@ empty columns. Ascending puts empty first, descending last; rows tie-break on th
 (serialized by an advisory lock on PostgreSQL). One database holds several schemas side by side, each
 with its own version under its name; a table belongs to the schema that made or adopted it, and
 another schema declaring it is `Usage`.
+
+`attach` brings another schema up to date on the store's database as `with_database` does, and makes
+its tables usable from the store's transactions, so one `write` changes tables of several schemas
+atomically: a failure in any rolls back all. A schema of a name the store already has at the same
+version is left as it is, nothing sent; at another version it is brought to it (`SchemaNewer` below
+the stored one) and replaces it. A table belongs to one schema through attach too: a schema
+declaring a table another owns, or with a step that changes one (a `copy` from it included), is
+`Usage` and changes nothing. A `RecordTx` refuses a table of no schema the store opened or attached
+(`Usage`, naming it, before anything is sent).
+
+`RecordTx::sql` runs `work` on the transaction the records are written in, so SQL beside them
+commits and rolls back with them (in `read`, a read transaction). The SQL may read any table, record
+tables included, and sees this transaction's writes; it may write tables of its own. It must not
+write a record table's rows (a row it writes keeps the revision it gives, 0 when left out, and no
+counter moves, so the store does not see the change), nor alter or drop a record table,
+`coqui_db_schema` or `coqui_db_revisions`.
+
+`RecordTx::within(tx, store)` makes the record operations of `store` over a transaction the caller
+began on the store's own handle (`store.database()`, through `Database::write` or `read`), so code
+that already runs its SQL that way adds records beside it and commits or rolls back both as one. A
+transaction of another `Database` handle is `Usage`, even on the same database. Make one per
+transaction: each moves a table's revision at its own first write to the table. Nothing runs the
+work again on `Contended`; that is `Store::write`'s.
+
+`retire(name, rows)` drops every table the database records as the schema `name`'s (by its counters'
+owner, never by name), with its rows, and removes its version and counters, in one transaction; it
+answers each table dropped with the rows it held, by name. `Retire::IfEmpty` refuses (`Usage`,
+naming each table that holds rows, nothing dropped) unless every table is empty;
+`Retire::EvenWithRows` drops them whatever they hold. A schema this store opened or attached is
+`Usage`; a name the database does not know drops nothing. The drop has no `CASCADE`: on PostgreSQL
+a table another schema or plain SQL depends on (a foreign key, a view) fails it and nothing changes;
+SQLite does not check a view. It is never a step.
 
 - A database the schema has never opened is new: its tables are made as declared and no step runs.
   But when the schema says where an existing database starts (`existing(version, tables)`) and the
@@ -471,6 +518,13 @@ the columns `from` declares, so a table made without this crate copies too) as a
 `convert`, and writes it into `into` (`from`'s name or another), keeping the key columns outside the
 record; then `from` is dropped. A row `convert` refuses or `into` cannot hold refuses the whole
 upgrade with `InvalidData` naming the table and the field, and every row stays. No step drops rows.
+The table a copy makes ends as one made fresh: its revision column defaults to 0 and, on PostgreSQL,
+its primary key is named `<table>_pkey`. `from` is dropped with all it holds: an index of it is
+carried over when `into` declares an index on the same columns, and any other index, unique index,
+UNIQUE constraint or generated column refuses the upgrade (`Usage`, naming each, nothing changed)
+unless the step names it in `dropping` (as the database names it; a name the table lacks is
+ignored). `dropping` on another step refuses the schema at `build`. A copy into another name drops
+`from`'s counter.
 A `files:` location is `Unsupported` here.
 
 Limits:
@@ -478,7 +532,9 @@ Limits:
 - No unique constraint outside the key: a value that must be unique is the key of a table of its own.
 - `copy` reads the whole source table into memory and inserts its rows one statement at a time; two
   rows converting to one key are `Conflict`, not `InvalidData`. A copy moves one table into one table:
-  no split or merge in a step. A copy into another name leaves the source's counter row behind.
+  no split or merge in a step. A copy checks the old table's indexes, UNIQUE constraints and
+  generated columns, not its CHECK constraints, triggers or foreign keys: those go with it.
+- `retire` cannot see a store open in another process: retire a schema nothing uses.
 - An opener waiting for another's upgrade waits within `lock_timeout` and `statement_timeout`
   (15 s by default), then fails `TimedOut`.
 - A write that ends in `Conflict` may still move the table's counter, so a reader of changes takes
