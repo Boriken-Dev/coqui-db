@@ -18,6 +18,7 @@ cargo add coqui-db --features sqlite,postgres
 | `postgres` | `Database` on PostgreSQL, `Listener`, TLS through rustls | PostgreSQL databases |
 | `testing` | `testing::TestSchema`, `testing::admin` | tests on a PostgreSQL server |
 | `guatiao` | guatiao's derives on `Settings` | settings read from a document |
+| `records` | `records`: tables of typed records on a store over SQLite or PostgreSQL | records without SQL text |
 
 ## How it works
 
@@ -43,6 +44,12 @@ cargo add coqui-db --features sqlite,postgres
   `Event::Reconnected`; `Transaction::notify` sends at commit. At most `listen_queue` events wait: past
   that the queue is dropped for one `Event::Lagged`, which, like `Reconnected`, means read your state
   again. SQLite answers `Unsupported`.
+- **Records.** A `records::Table` takes its columns from a guatiao schema: a Rust type's own, or
+  one known only at run time with rows as `guatiao::Value`. A scalar field is a column of its type,
+  a `Timestamp` is Unix seconds, and a struct, list or map is one bytes column in guatiao's wire
+  encoding. A `Store` checks filters against the table before sending them, stamps each write with
+  a revision for `update_if`, and runs a `RecordSchema`'s steps; a `copy` step that cannot convert
+  a row refuses the upgrade, naming the table and the field, and keeps every row.
 - **Testing.** `tools/test-postgres.sh` starts a plaintext and a TLS-only PostgreSQL in containers;
   the tests that need one are ignored unless `COQUI_SQL_TEST_POSTGRES_URL` and
   `COQUI_SQL_TEST_POSTGRES_TLS_URL` name them, and fail when run without.

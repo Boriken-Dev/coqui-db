@@ -11,6 +11,7 @@ package and is self-contained. Development documentation lives with the source a
 | `postgres` | `Database` on PostgreSQL (`tokio-postgres`, `tokio-rustls`, `rustls` with ring, `rustls-native-certs`, `tokio`), and the `tls` module | no |
 | `testing` | `testing::TestSchema` and `testing::admin`; implies `postgres` (`uuid`) | no |
 | `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` (`guatiao`) | no |
+| `records` | the `records` module: tables of records whose columns come from a guatiao schema; implies `guatiao`. `Store`, `RecordTx` and `Stored` need `sqlite` or `postgres` too | no |
 
 MSRV 1.89, edition 2024. A default build depends on `coqui-builder` and `thiserror` and has no
 driver: it reads a `Location`, a `Schema`'s text, a `Row` and the `Lease` rule. `Database`,
@@ -22,7 +23,7 @@ with a driver it emits `tracing` events at `debug`.
 The root re-exports `Database`, `DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`,
 `Isolation`, `Stats`, `Lease`, `Leases`, `Claims`, `Listener`, `Event`, `Notification`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
 `SchemaBuilder`, `Text`, `Settings`, `Row` and `Value`. The modules `location` (`redact`), `tls`
-(`postgres`) and `testing` (`testing`) are public.
+(`postgres`), `testing` (`testing`) and `records` (`records`) are public.
 
 ## Locations (`coqui_db::location`)
 
@@ -33,6 +34,7 @@ impl Location {
     pub fn dialect(&self) -> Dialect;
     pub fn tls_mode(&self) -> TlsMode;            // SQLite answers Disable
     pub fn sqlite_path(&self) -> Option<&str>;
+    pub fn files_path(&self) -> Option<&str>;     // a files: location's directory
     pub fn redacted(&self) -> String;
     pub fn as_str(&self) -> &str;                 // as given, password included
 }
@@ -40,8 +42,9 @@ pub enum TlsMode { VerifyFull, Require, Disable }   // non_exhaustive
 pub fn redact(text: &str) -> String;
 ```
 
-`parse` reads `sqlite:PATH`, `sqlite://PATH`, `postgres://…` and `postgresql://…`; anything else, an
-empty SQLite path, an `sslmode` other than `verify-full` (the default), `require` or `disable`, and
+`parse` reads `sqlite:PATH`, `sqlite://PATH`, `postgres://…`, `postgresql://…` and `files:PATH` (a
+directory of records, `Dialect::Files`, which runs no SQL: `Database` refuses it as `Unsupported`);
+anything else, an empty SQLite or files path, an `sslmode` other than `verify-full` (the default), `require` or `disable`, and
 a malformed `%` escape in a parameter are `InvalidLocation`. A PostgreSQL URL's other parameters
 pass to the server (`options=-c search_path=…`); `sslmode` and `sslrootcert` (a PEM file, or
 `system`) are read here. `redact` hides a password in the user info and in a `password` parameter of
@@ -300,7 +303,7 @@ does the work). Once another holder has taken the row, `renew` is 0 and `holds` 
 ## LISTEN and NOTIFY (`Database::listen`, `Transaction::notify`)
 
 ```rust
-impl Dialect { pub fn supports_listen(self) -> bool; }   // PostgreSQL true, SQLite false
+impl Dialect { pub fn supports_listen(self) -> bool; }   // PostgreSQL true, SQLite and Files false
 impl Database { pub fn listen(&self, channels: &[&str]) -> Result<Listener>; }
 impl Transaction<'_> { pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()>; }
 pub struct Listener;   // Debug, Send; #[must_use]; dropping it ends its connection
@@ -327,6 +330,124 @@ state again. Events that come after it queue in order behind it, and a reader th
 it. On SQLite,
 `listen` and `notify` are `Unsupported`: one process holds a SQLite database, so its events stay in
 process, and the crate offers no polling.
+
+## Records (`coqui_db::records`, `records`)
+
+```rust
+pub struct Table<T = guatiao::Value>;   // Clone, Debug; builders are #[must_use]
+impl Table {
+    pub fn new<T: guatiao::Schema>(name: &str) -> Table<T>;                   // Table::new::<Job>("jobs")
+    pub fn from_schema(name: &str, schema: guatiao::schema::SchemaRef<'_>) -> Table;   // rows as guatiao::Value
+}
+impl<T> Table<T> {
+    pub fn key(self, fields: &[&str]) -> Self;                     // fields of the record, in order
+    pub fn key_column(self, name: &str, kind: ColumnKind) -> Self; // a key part outside the record: Int, Text or Bytes
+    pub fn index(self, columns: &[&str]) -> Self;
+    pub fn name(&self) -> &str;
+    pub fn columns(&self) -> &[Column];
+    pub fn key_columns(&self) -> impl Iterator<Item = &Column>;
+}
+pub struct Column;   // Debug, Clone, PartialEq
+impl Column { pub fn name(&self) -> &str; pub fn kind(&self) -> ColumnKind; pub fn is_nullable(&self) -> bool;
+              pub fn default(&self) -> Option<&guatiao::Value>; pub fn is_field(&self) -> bool; }
+#[non_exhaustive] pub enum ColumnKind { Int, Real, Text, Bytes, Bool, Timestamp, Nested }   // Copy, Eq, Hash
+
+pub struct RecordSchema;   // Debug, Clone
+impl RecordSchema {
+    pub fn builder(version: i64) -> RecordSchemaBuilder;
+    pub fn version(&self) -> i64;
+    pub fn tables(&self) -> impl Iterator<Item = &str>;
+}
+impl RecordSchemaBuilder {   // #[must_use]
+    pub fn table<T>(self, table: &Table<T>) -> Self;
+    pub fn step(self, version: i64, step: Step) -> Self;   // 1..=version; run by version, then as given
+    pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
+}
+pub struct Step;   // Debug, Clone
+impl Step {
+    pub fn add_table(table: &str) -> Step;
+    pub fn add_column(table: &str, column: &str) -> Step;   // nullable, or with a default
+    pub fn add_index(table: &str, columns: &[&str]) -> Step;
+    pub fn copy<T>(from: &Table<T>, into: &str,
+                   convert: impl Fn(guatiao::Value) -> Result<guatiao::Value, guatiao::MapError> + Send + Sync + 'static) -> Step;
+}
+
+pub struct Filter;   // Debug, Clone, PartialEq, Default (all); #[must_use]
+impl Filter {
+    pub fn all() -> Filter;
+    pub fn eq(column: &str, value: impl Into<Value>) -> Filter;   // also ne, lt, le, gt, ge
+    pub fn in_list<V: Into<Value>>(column: &str, values: impl IntoIterator<Item = V>) -> Filter;
+    pub fn is_null(column: &str) -> Filter;
+    pub fn prefix(column: &str, prefix: &str) -> Filter;           // text, case kept
+    pub fn and(self, other: Filter) -> Filter;  pub fn or(self, other: Filter) -> Filter;
+}
+pub struct Order;   // Debug, Clone, PartialEq, Eq, Default (by key)
+impl Order { pub fn by_key() -> Order; pub fn asc(column: &str) -> Order; pub fn desc(column: &str) -> Order;
+             pub fn then_asc(self, column: &str) -> Order; pub fn then_desc(self, column: &str) -> Order; }
+
+// with `sqlite` or `postgres`:
+pub struct Store;   // Debug
+impl Store {
+    pub fn open(location: Location, schema: &RecordSchema, settings: Settings) -> Result<Store>;
+    pub fn with_database(database: Database, schema: &RecordSchema) -> Result<Store>;
+    pub fn database(&self) -> Option<&Database>;
+    pub fn schema(&self) -> &RecordSchema;
+    pub fn read<T, E: From<Error>>(&self, work: impl FnOnce(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;
+    pub fn write<T, E: From<Error>>(&self, work: impl FnOnce(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;
+}
+impl RecordTx<'_> {   // Debug
+    pub fn insert<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64>;   // the revision written
+    pub fn insert_at<T: Walk>(&mut self, table: &Table<T>, key: &[Value], row: &T) -> Result<i64>;
+    pub fn put<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64>;
+    pub fn put_at<T: Walk>(&mut self, table: &Table<T>, key: &[Value], row: &T) -> Result<i64>;
+    pub fn get<T: FromWalk>(&mut self, table: &Table<T>, key: &[Value]) -> Result<Option<Stored<T>>>;
+    pub fn update_if<T: Walk>(&mut self, table: &Table<T>, key: &[Value], revision: i64, row: &T) -> Result<i64>;
+    pub fn delete<T>(&mut self, table: &Table<T>, key: &[Value]) -> Result<bool>;
+    pub fn find<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
+        -> Result<Vec<Stored<T>>>;
+    pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
+    pub fn now(&mut self) -> Result<f64>;   // the database's clock, Unix seconds
+}
+#[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
+```
+
+`Walk` and `FromWalk` are guatiao's (`guatiao::value::visit`): a type deriving `ToValue` and
+`FromValue` has them, and so does `guatiao::Value`, so one mapping serves typed and run-time tables.
+Columns are a pure function of the record's schema: `integer` is `Int`, `number` `Real`, `string`
+`Text` (an enumeration of strings too), `bytes` `Bytes`, `boolean` `Bool`, a `string` of `format:
+date-time` (a guatiao `Timestamp`) `Timestamp`, and anything else (a struct, list, map, union, any
+value) `Nested`: one column of bytes holding guatiao's wire encoding of the field. A column is
+nullable when the field is nullable, or neither required nor defaulted; a field left out is written
+as its default. The schema's root is an object with properties.
+
+On SQL: `Int` is `INTEGER`/`BIGINT`, `Real` and `Timestamp` `REAL`/`DOUBLE PRECISION` (Unix seconds,
+read back to the microsecond), `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
+`Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
+`revision` column, and the store keeps `coqui_db_schema` (its version) and `coqui_db_revisions` (a
+counter per table): a field or key column named `revision` and a table named `coqui_db_…` are
+refused. Names are quoted as given and compared without case; at most 63 bytes.
+
+A table's revision moves on once per writing transaction, at its first write, and every row the
+transaction writes carries it; a write that ends in `Conflict` may still have moved it. `insert` is
+`Conflict` when the key is there, `update_if` when the row's revision is another or the row is gone;
+both leave the transaction usable. A key part that is a field of the record must equal the record's.
+A key's values are `Int`, `Text` or `Bytes` as the column is (`Usage` otherwise).
+
+Filters and orders name the table's columns or `revision` and are checked before anything is sent
+(`Usage`): an unknown column, a value of another kind, `Null` as a value, a nested column anywhere
+but `is_null`, `prefix` on a column that is not text. `Bool` compares as 0 and 1; `Real` and
+`Timestamp` take an `Int` too. An empty `in_list` matches nothing. `ne` and the comparisons skip
+empty columns. Ascending puts empty first, descending last; rows tie-break on the key.
+
+`Store::open` and `with_database` bring the store up to the schema in one write transaction
+(serialized by an advisory lock on PostgreSQL): a database with no `coqui_db_schema` is new and is
+made as declared, running no step; an older one runs each step above its version, in order;
+`SchemaNewer` for a newer version. Then a table, column or index the schema declares and no step made
+is `SchemaLacking`. `add_column` fills the rows already there with the default. `copy` reads every
+row of `from` as a map, runs `convert`, and writes it into `into` (`from`'s name or another), keeping
+the key columns outside the record; then `from` is dropped. A row `convert` refuses or `into` cannot
+hold refuses the whole upgrade with `InvalidData` naming the table and the field, and every row stays.
+No step drops rows. A `files:` location is `Unsupported` here.
 
 ## Settings (`Settings`)
 
@@ -425,5 +546,8 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
 - A PostgreSQL parameter of type `box`, `jsonb`, `timestamptz` or `float4` needs a cast in the SQL
   (`$1::text::jsonb`); see Values.
 - `Claims::renew` revives a lapsed claim nobody took; ask `holds` when that matters.
+- `Dialect` has a third variant, `Files`; a `Schema`'s text does not apply to it (`Unsupported`).
+- A record field that is a struct, list or map is one bytes column: filter it with `is_null` only,
+  and give it no index. Lift what you query into a scalar field.
 - A driver's message may quote what the statement said (PostgreSQL's `invalid input syntax for type
   integer: "…"`); the crate never adds a parameter or a password to one.

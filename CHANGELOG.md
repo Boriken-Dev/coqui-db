@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Records (`records`): a `Table` of a Rust type deriving guatiao's `ToValue`, `FromValue` and
+  `Schema`, or of a schema known at run time with rows as `guatiao::Value`, whose columns come
+  from the schema (a nested field is one bytes column in guatiao's wire encoding, a `Timestamp`
+  is Unix seconds), with key columns outside the record; a `Store` over SQLite or PostgreSQL
+  with `insert`, `put`, `get`, `update_if` on a revision, `delete`, `find` and `count` through
+  `Filter` and `Order`; a `RecordSchema` whose steps add tables, columns and indexes and copy rows
+  through a converter, refusing a row it cannot convert. `Location` reads `files:PATH`
+  (`Dialect::Files`), which a `Database` refuses.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,
   `read`, `read_lone`, `read_one`, `write` and `transaction(Access).isolation(Isolation).run`, with
   `$n` parameters on both and `Value` and `Row` for what crosses. PostgreSQL writes run `READ

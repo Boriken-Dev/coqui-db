@@ -44,6 +44,7 @@ cargo add coqui-db --features sqlite,postgres
 | `postgres` | `Database` on PostgreSQL with `Listener`, through `tokio-postgres`, `tokio-rustls`, `rustls` (ring), `rustls-native-certs` and `tokio` | PostgreSQL databases |
 | `testing` | `testing::TestSchema` and `testing::admin`; implies `postgres` | tests on a PostgreSQL server |
 | `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` | settings read from a document |
+| `records` | `records`: tables of typed records whose columns come from a guatiao schema, on a store over SQLite or PostgreSQL; implies `guatiao` | records without SQL text |
 
 ## Quick start
 
@@ -110,6 +111,7 @@ assert_eq!(found[0].setting, "statement_timeout");
 | `Error`, `ErrorKind` | one error type; what a caller can act on |
 | `tls::Roots` | the certificates `verify-full` trusts (`postgres`) |
 | `testing::TestSchema`, `testing::admin` | a schema of its own on a test server (`testing`) |
+| `records::{Table, RecordSchema, Step, Store, RecordTx, Filter, Order}` | records whose columns come from a guatiao schema, typed or known at run time; revisions, compare-and-swap and versioned steps (`records`) |
 
 ## Development
 
