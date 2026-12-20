@@ -3195,6 +3195,7 @@ fn wanted_sql(database: &coqui_db::Database) -> &'static str {
     }
 }
 
+#[allow(deprecated, reason = "in_select is kept working until it is removed")]
 pub fn in_select_asks_sql_for_the_values_and_composes(maker: &dyn Maker) {
     let jobs = jobs_table("jobs");
     let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
@@ -3359,6 +3360,7 @@ fn partial_items(only: &Filter) -> Table<Item> {
         )
 }
 
+#[allow(deprecated, reason = "in_select is kept working until it is removed")]
 pub fn a_partial_index_holds_the_rows_its_filter_answers(maker: &dyn Maker) {
     let table = partial_items(&Filter::eq("flag", false));
     let store = maker.store(&schema_of(1, &[&table])).unwrap();
@@ -3731,6 +3733,7 @@ pub fn a_declared_object_changes_only_with_the_version(maker: &dyn Maker) {
     }
 }
 
+#[allow(deprecated, reason = "in_select is kept working until it is removed")]
 pub fn in_select_text_stays_inside_its_parentheses(maker: &dyn Maker) {
     let jobs = jobs_table("jobs");
     let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
@@ -3801,6 +3804,7 @@ pub fn in_select_text_stays_inside_its_parentheses(maker: &dyn Maker) {
     assert_eq!(job_keys(&found), ["b", "c"]);
 }
 
+#[allow(deprecated, reason = "in_select is kept working until it is removed")]
 pub fn in_select_text_is_held_to_what_its_store_reads_one_way(maker: &dyn Maker) {
     let postgres = maker.database().unwrap().dialect() == coqui_db::Dialect::Postgres;
     let jobs = jobs_table("jobs");

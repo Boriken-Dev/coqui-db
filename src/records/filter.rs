@@ -207,6 +207,14 @@ impl Filter {
     /// and `-- note` are refused by design. On SQLite, no `?`, `:`, `@`, `#` or `[ ]`, each of
     /// which starts a parameter or a quoted name there. On PostgreSQL, `::` casts, `[ ]` and the
     /// operators `@@`, `@>` and `<@`, and no other `:` or `@`, no `?` and no `#`.
+    ///
+    /// Deprecated: [`in_query`](Self::in_query) takes a typed [`Query`], which needs no SQL.
+    ///
+    /// ```compile_fail
+    /// #![deny(deprecated)]
+    /// let _ = coqui_db::records::Filter::in_select("id", "SELECT 1", Vec::<coqui_db::Value>::new());
+    /// ```
+    #[deprecated(note = "use Filter::in_query, which takes a typed Query and needs no SQL")]
     pub fn in_select<V: Into<Value>>(
         column: &str,
         select: &str,
