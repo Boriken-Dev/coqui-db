@@ -10,7 +10,7 @@ use super::plan::{Answer, Counter, Plan, PlanStep, Statement, TxState, no_counte
 use super::render;
 use super::schema::RecordSchema;
 use super::sql::Sql;
-use super::table::{Def, sql_columns};
+use super::table::Def;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::transaction::Transaction;
@@ -225,10 +225,9 @@ fn named(def: &Def, error: &Error) -> Option<Error> {
         return None;
     }
     let reported = error.reported()?;
-    let columns = |indexes: &[usize]| -> Vec<String> {
-        indexes
+    let columns = |names: &[String]| -> Vec<String> {
+        def.stored_columns(names)
             .iter()
-            .flat_map(|index| sql_columns(&def.columns[*index]))
             .map(|name| name.to_ascii_lowercase())
             .collect()
     };
@@ -242,12 +241,17 @@ fn named(def: &Def, error: &Error) -> Option<Error> {
                     .to_ascii_lowercase()
             })
             .collect();
-        if found == columns(&def.key) {
+        let key: Vec<String> = def
+            .key
+            .iter()
+            .map(|index| def.columns[*index].name().to_owned())
+            .collect();
+        if found == columns(&key) {
             return Some(key_conflict(def));
         }
         def.uniques
             .iter()
-            .find(|unique| columns(&def.unique_columns(unique)) == found)
+            .find(|unique| columns(&unique.columns) == found)
     } else if reported == format!("{}_pkey", def.name) {
         return Some(key_conflict(def));
     } else {

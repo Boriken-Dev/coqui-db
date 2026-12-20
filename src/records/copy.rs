@@ -16,7 +16,7 @@ use super::sql::{
     index_name, keeps_microseconds, last_assigned, made_name, make_uniques, names, quote,
     refuse_case_twin, run_given, unique_sql_columns, written,
 };
-use super::table::{Def, Index, is_instant, nanoseconds_column, sql_columns};
+use super::table::{Def, Index, is_instant, nanoseconds_column};
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::lex::{Brackets, Skipped, skip};
@@ -333,7 +333,7 @@ fn refuse_losses(
         let columns = index
             .columns
             .iter()
-            .map(|column| def.columns[*column].name().to_ascii_lowercase())
+            .map(|column| column.to_ascii_lowercase())
             .collect();
         let only = index.only.as_ref().map(|only| written(def, only, dialect));
         (columns, only)
@@ -345,10 +345,8 @@ fn refuse_losses(
         .iter()
         .filter(|index| index.only.is_none())
         .map(|index| {
-            index
-                .columns
+            into.stored_columns(&index.columns)
                 .iter()
-                .flat_map(|column| sql_columns(&into.columns[*column]))
                 .map(|name| name.to_ascii_lowercase())
                 .collect()
         })

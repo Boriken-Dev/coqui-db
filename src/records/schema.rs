@@ -535,11 +535,7 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
             Ok(())
         }
         StepKind::AddIndex(_, columns) => {
-            let positions: Option<Vec<usize>> =
-                columns.iter().map(|column| def.position(column)).collect();
-            if positions
-                .is_some_and(|positions| def.indexes.iter().any(|index| index.columns == positions))
-            {
+            if def.indexes.iter().any(|index| &index.columns == columns) {
                 Ok(())
             } else {
                 Err(Error::usage(format!(

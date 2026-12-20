@@ -363,9 +363,9 @@ impl<T> Table<T> {
     pub fn assigned_key_field(self, field: &str) -> Self;          // the whole key: an Int field of the record the database assigns
     pub fn flatten(self, column: &str) -> Self;                    // a nested map of fixed fields as <column>_<field> columns
     pub fn native_timestamp(self, column: &str) -> Self;           // an instant column in the store's own type, to the microsecond
-    pub fn index(self, columns: &[&str]) -> Self;
+    pub fn index(self, columns: &[&str]) -> Self;                  // columns may include REVISION
     pub fn index_where(self, columns: &[&str], only: &Filter) -> Self;   // a partial index of the rows `only` answers
-    pub fn unique(self, name: &str, columns: &[&str]) -> Self;     // a UNIQUE constraint outside the key, named
+    pub fn unique(self, name: &str, columns: &[&str]) -> Self;     // a UNIQUE constraint outside the key, named; may include REVISION
     pub fn name(&self) -> &str;
     pub fn columns(&self) -> &[Column];
     pub fn key_columns(&self) -> impl Iterator<Item = &Column>;
@@ -696,8 +696,9 @@ and the kept version stands alone for it.
 (the name is what `Error::constraint` gives back): PostgreSQL `ALTER TABLE … ADD CONSTRAINT "name"
 UNIQUE (…)`, SQLite `CREATE UNIQUE INDEX "name"`, made with the table. Three shapes: one column
 that may be empty (empty values never collide), one column, and several columns none of which may
-be empty. A nested column, a nullable column among several, columns that include the whole key, a
-name starting `coqui_db_`, a name twice in the schema or equal to a table's is `Usage` at `build`.
+be empty. `REVISION` may be one of them (every write of a transaction stamps one revision). A
+nested column, a nullable column among several, columns that include the whole key, a name starting
+`coqui_db_`, a name twice in the schema or equal to a table's is `Usage` at `build`.
 A write that would break one is `Conflict` naming it (`constraint()`), nothing written, and the
 transaction goes on: on PostgreSQL a write to a table that declares a unique runs under a
 savepoint, which only those writes pay (reads, removals and other tables' writes never do); an
@@ -773,6 +774,12 @@ an index on those columns serves on both stores (SQLite `SEARCH … USING INDEX`
 `TimeSpec` is its two columns; a `Timestamp` value finer than a microsecond ends the comparison at
 its floor (`> floor` ascending, `<= floor` descending), so it keeps its meaning against what is
 stored. The page before is `past` in `order.reversed()`, read in that order and turned around.
+A feed of changes is ordered by `REVISION`: an index naming it (`index(&["to", REVISION, "id"])`,
+`index(&[REVISION, "id"])`, or in `index_where` or `unique`) serves
+`eq("to", x).and(past(&Order::asc(REVISION), &[rev, id]))` ordered by revision (SQLite `SEARCH …
+USING COVERING INDEX`, PostgreSQL an `Index Cond` on the `ROW`) instead of a scan and a sort. Such
+an index is made with the table, by `Step::add_index`, at adoption once the revision column is
+added, and carried by a `copy` into a table that declares it.
 
 `in_select(column, select, params)`, deprecated for `in_query`, is SQL `column IN (select)`: a set of any size, read by the
 database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes

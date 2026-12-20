@@ -121,12 +121,7 @@ pub(super) fn made_name(prefix: &str, parts: &[&str]) -> String {
 /// writes it, so a changed condition is another index.
 pub(super) fn index_name(def: &Def, index: &Index) -> String {
     let mut parts = vec![def.name.as_str()];
-    parts.extend(
-        index
-            .columns
-            .iter()
-            .map(|column| def.columns[*column].name()),
-    );
+    parts.extend(index.columns.iter().map(String::as_str));
     let only = index
         .only
         .as_ref()
@@ -229,27 +224,36 @@ pub(super) fn create_indexes(
     present: &BTreeSet<String>,
 ) -> Result<()> {
     for index in &def.indexes {
-        let name = index_name(def, index);
-        if present.contains(&name.to_ascii_lowercase()) {
-            continue;
-        }
-        let columns: Vec<String> = index
-            .columns
-            .iter()
-            .flat_map(|column| sql_columns(&def.columns[*column]))
-            .map(|name| quote(&name))
-            .collect();
-        let only = index.only.as_ref().map_or_else(String::new, |only| {
-            format!(" WHERE {}", written(def, only, tx.dialect()))
-        });
-        tx.batch(&format!(
-            "CREATE INDEX IF NOT EXISTS {} ON {} ({}){only}",
-            quote(&name),
-            quote(&def.name),
-            columns.join(", ")
-        ))?;
+        create_index(tx, def, index, present)?;
     }
     Ok(())
+}
+
+/// Makes `index` of `def` unless its name is among those `present`.
+fn create_index(
+    tx: &mut Transaction<'_>,
+    def: &Def,
+    index: &Index,
+    present: &BTreeSet<String>,
+) -> Result<()> {
+    let name = index_name(def, index);
+    if present.contains(&name.to_ascii_lowercase()) {
+        return Ok(());
+    }
+    let columns: Vec<String> = def
+        .stored_columns(&index.columns)
+        .iter()
+        .map(|name| quote(name))
+        .collect();
+    let only = index.only.as_ref().map_or_else(String::new, |only| {
+        format!(" WHERE {}", written(def, only, tx.dialect()))
+    });
+    tx.batch(&format!(
+        "CREATE INDEX IF NOT EXISTS {} ON {} ({}){only}",
+        quote(&name),
+        quote(&def.name),
+        columns.join(", ")
+    ))
 }
 
 /// Runs `statement`, whose parameters are all given, on `tx`: what a step runs. Answers its rows
@@ -355,6 +359,10 @@ impl Migration<'_, '_> {
                 ),
             ));
         }
+        if adopted {
+            // Before any step, which may name it.
+            add_revision_columns(tx, schema)?;
+        }
         if stored < schema.version {
             // Before any step: a writer of the version before that waits on these counters
             // reads the new version from the row it waited on, and is refused.
@@ -380,7 +388,7 @@ impl Migration<'_, '_> {
             record(tx, &schema.name, schema.version)?;
         }
         if adopted {
-            add_revision_columns(tx, schema)?;
+            index_revisions(tx, schema)?;
         }
         refuse_case_twins(tx, schema)?;
         add_counters(tx, schema)?;
@@ -659,6 +667,34 @@ fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     stamp_counters(tx, schema, false)?;
     check_present(tx, schema)?;
     make_objects(tx, schema, true)
+}
+
+/// Makes the indexes and unique constraints naming the revision that the declared tables of an
+/// adopted database lack, which no database could hold before it held the revision; one on a
+/// column the table lacks is left for the open's check to name.
+fn index_revisions(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    let tables = names(tx, &Catalog::Tables)?;
+    let indexes = names(tx, &Catalog::Indexes)?;
+    for def in &schema.tables {
+        if !tables.contains(&def.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let have = columns(tx, &def.name)?;
+        let held = |names: &[String]| {
+            names.iter().any(|name| name == REVISION)
+                && def
+                    .stored_columns(names)
+                    .iter()
+                    .all(|name| have.contains_key(&name.to_ascii_lowercase()))
+        };
+        for index in def.indexes.iter().filter(|index| held(&index.columns)) {
+            create_index(tx, def, index, &indexes)?;
+        }
+        for unique in def.uniques.iter().filter(|unique| held(&unique.columns)) {
+            make_unique(tx, def, unique)?;
+        }
+    }
+    Ok(())
 }
 
 /// Gives each declared table of an adopted database the revision column, its rows at 0.
@@ -1006,9 +1042,8 @@ pub(super) fn held_uniques(tx: &mut Transaction<'_>, table: &str) -> Result<Vec<
 
 /// The SQL columns `unique` of `def` is on, in order, in lower case.
 pub(super) fn unique_sql_columns(def: &Def, unique: &super::table::Unique) -> Vec<String> {
-    def.unique_columns(unique)
+    def.stored_columns(&unique.columns)
         .iter()
-        .flat_map(|index| sql_columns(&def.columns[*index]))
         .map(|name| name.to_ascii_lowercase())
         .collect()
 }
@@ -1074,10 +1109,9 @@ pub(super) fn take_unique(
 /// The statement that makes `unique` on `def`'s table.
 fn unique_statement(def: &Def, unique: &super::table::Unique, dialect: Dialect) -> String {
     let columns: Vec<String> = def
-        .unique_columns(unique)
+        .stored_columns(&unique.columns)
         .iter()
-        .flat_map(|index| sql_columns(&def.columns[*index]))
-        .map(|name| quote(&name))
+        .map(|name| quote(name))
         .collect();
     let (table, name, columns) = (quote(&def.name), quote(&unique.name), columns.join(", "));
     match dialect {
@@ -1110,10 +1144,9 @@ pub(super) fn make_unique(
         Taken::Missing => {}
     }
     let columns: Vec<String> = def
-        .unique_columns(unique)
+        .stored_columns(&unique.columns)
         .iter()
-        .flat_map(|index| sql_columns(&def.columns[*index]))
-        .map(|name| quote(&name))
+        .map(|name| quote(name))
         .collect();
     let filled: Vec<String> = columns
         .iter()
@@ -1511,11 +1544,7 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
         }
         for index in &def.indexes {
             if !indexes.contains(&index_name(def, index)) {
-                let names: Vec<&str> = index
-                    .columns
-                    .iter()
-                    .map(|c| def.columns[*c].name())
-                    .collect();
+                let names: Vec<&str> = index.columns.iter().map(String::as_str).collect();
                 let only = index.only.as_ref().map_or_else(String::new, |only| {
                     format!(" where {}", written(def, only, dialect))
                 });

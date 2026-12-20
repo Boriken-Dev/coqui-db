@@ -548,6 +548,21 @@ mod tests {
             "SELECT \"id\" FROM \"events\" WHERE (\"at\", \"at_nsec\", \"id\") > ($1, $2, $3) \
              ORDER BY \"at\" ASC, \"at_nsec\" ASC, \"id\" ASC LIMIT $4"
         );
+        // A feed by revision for one value: the statement whose plan the record suite checks
+        // reads an index naming the revision.
+        let by_revision = Order::asc(crate::records::REVISION);
+        let feed = Query::table(&events())
+            .filter(
+                Filter::eq("kind", "a")
+                    .and(Filter::past(&by_revision, &[Value::Int(3), Value::Int(5)])),
+            )
+            .order(by_revision)
+            .limit(10);
+        assert_eq!(
+            sql(&feed, Dialect::Postgres),
+            "SELECT \"id\" FROM \"events\" WHERE (\"kind\" = $1 AND (\"coqui_db_revision\", \"id\") \
+             > ($2, $3)) ORDER BY \"coqui_db_revision\" ASC, \"id\" ASC LIMIT $4"
+        );
         let back = up.reversed();
         assert_eq!(
             sql(

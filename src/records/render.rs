@@ -218,13 +218,25 @@ pub(crate) fn which_constraint(def: &Def, cells: &[Value], dialect: Dialect) -> 
         "WHEN EXISTS (SELECT 1 FROM {table} WHERE {key}) THEN 0"
     ));
     for (position, unique) in def.uniques.iter().enumerate() {
-        let columns = def.unique_columns(unique);
+        let columns: Vec<usize> = unique
+            .columns
+            .iter()
+            .filter_map(|name| def.position(name))
+            .collect();
         let unique_cells: Vec<&Value> = columns.iter().map(|index| &cells[*index]).collect();
         // An empty value meets no unique constraint.
         if unique_cells.iter().any(|cell| **cell == Value::Null) {
             continue;
         }
-        let condition = cells_condition(def, &columns, &unique_cells, dialect, &mut params)?;
+        let mut condition = cells_condition(def, &columns, &unique_cells, dialect, &mut params)?;
+        // The revision a write stamps is the transaction's, which its plan has moved by now.
+        if unique.columns.iter().any(|name| name == REVISION) {
+            let revision = place(&mut params, Param::Revision(def.name.clone()));
+            if !condition.is_empty() {
+                condition.push_str(" AND ");
+            }
+            condition.push_str(&format!("{} = {revision}", quote(REVISION)));
+        }
         cases.push(format!(
             "WHEN EXISTS (SELECT 1 FROM {table} WHERE {condition}) THEN {}",
             position + 1

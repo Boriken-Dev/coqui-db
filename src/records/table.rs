@@ -225,16 +225,17 @@ pub(crate) struct Unique {
 }
 
 impl Def {
-    /// The positions of `unique`'s columns, each known when the table was checked.
-    #[cfg_attr(
-        not(any(feature = "sqlite", feature = "postgres")),
-        allow(dead_code, reason = "only a store reads a unique's columns")
-    )]
-    pub(crate) fn unique_columns(&self, unique: &Unique) -> Vec<usize> {
-        unique
-            .columns
+    /// The SQL columns that keep the columns `names` (an index's or a unique's, each known when
+    /// the table was checked), in order: an instant's two for a `TimeSpec`, and [`REVISION`]
+    /// for itself.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn stored_columns(&self, names: &[String]) -> Vec<String> {
+        names
             .iter()
-            .filter_map(|name| self.position(name))
+            .flat_map(|name| match self.position(name) {
+                Some(index) => sql_columns(&self.columns[index]),
+                None => vec![name.clone()],
+            })
             .collect()
     }
 
@@ -244,11 +245,11 @@ impl Def {
     }
 }
 
-/// An index of a table: its columns, as positions in [`Def::columns`], and for a partial one the
-/// rows it holds.
+/// An index of a table: its columns by name, [`REVISION`] among them or not, and for a partial
+/// one the rows it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Index {
-    pub(crate) columns: Vec<usize>,
+    pub(crate) columns: Vec<String>,
     pub(crate) only: Option<Node>,
 }
 
@@ -488,13 +489,6 @@ impl<T> Table<T> {
                 *key += 1;
             }
         }
-        for index in &mut self.def.indexes {
-            for column in &mut index.columns {
-                if *column >= at {
-                    *column += 1;
-                }
-            }
-        }
         self.add_key(at);
         self
     }
@@ -577,7 +571,8 @@ impl<T> Table<T> {
     ///
     /// Three forms are taken: one nullable column, whose empty values never collide, so many rows
     /// may leave it empty; one column that may not be empty; several columns, none of which may
-    /// be empty. Refused when the table is checked (`Usage`): a nullable column among several, a
+    /// be empty. [`REVISION`] may be among them: every write of one transaction stamps the same
+    /// revision. Refused when the table is checked (`Usage`): a nullable column among several, a
     /// nested column, columns that hold the whole key (unique already), a column the table lacks,
     /// a name given twice in one schema, or one starting with `coqui_db_`.
     ///
@@ -613,7 +608,9 @@ impl<T> Table<T> {
         self
     }
 
-    /// An index on `columns`, in order. A nested column cannot be indexed.
+    /// An index on `columns`, in order. A nested column cannot be indexed; [`REVISION`] can, so
+    /// a page ordered by revision past a cursor (`.index(&["to", REVISION, "id"])` for one
+    /// addressee's) reads the index rather than sorting the table.
     pub fn index(self, columns: &[&str]) -> Self {
         self.add_index(columns, None)
     }
@@ -624,7 +621,8 @@ impl<T> Table<T> {
     /// `only` is a filter of this table as [`Filter`] describes it, written into the index as
     /// SQL with its values in place (a number that is not finite is refused);
     /// a filter comparing with a query ([`Filter::in_query`], [`Filter::in_select`]) and a
-    /// cursor ([`Filter::past`]) are refused. Each store reads it its own way, so a query uses the
+    /// cursor ([`Filter::past`]) are refused. `columns` may name [`REVISION`], as for
+    /// [`index`](Self::index). Each store reads it its own way, so a query uses the
     /// index when its own conditions name the same columns and values (SQLite asks that they
     /// appear in the query as they do in `only`). The index's name holds a hash of `only`:
     /// changing it makes another index, for a step to add.
@@ -649,18 +647,19 @@ impl<T> Table<T> {
     }
 
     fn add_index(mut self, columns: &[&str], only: Option<Node>) -> Self {
-        let mut positions = Vec::with_capacity(columns.len());
-        for name in columns {
+        let mut names = Vec::with_capacity(columns.len());
+        for &name in columns {
             match self.def.position(name) {
                 Some(index) if self.def.columns[index].kind == ColumnKind::Nested => {
                     self.fail(format!("column {name} is nested and cannot be indexed"));
                 }
-                Some(index) => positions.push(index),
+                Some(_) => names.push(name.to_owned()),
+                None if name == REVISION => names.push(name.to_owned()),
                 None => self.fail(format!("an index names column {name}, which it lacks")),
             }
         }
         let index = Index {
-            columns: positions,
+            columns: names,
             only,
         };
         if index.columns.is_empty() {
@@ -778,6 +777,12 @@ fn check_unique(def: &Def, unique: &Unique) -> core::result::Result<(), String> 
     }
     let mut positions = Vec::with_capacity(unique.columns.len());
     for name in &unique.columns {
+        if name == REVISION {
+            if unique.columns.iter().filter(|other| *other == name).count() > 1 {
+                return Err(format!("column {name} is named twice"));
+            }
+            continue;
+        }
         let Some(index) = def.position(name) else {
             return Err(format!("the table has no column {name}"));
         };

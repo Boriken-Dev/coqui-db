@@ -164,6 +164,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: an index (`index`, `index_where`) or a unique constraint may name `REVISION`, alone or
+  with other columns, so a page ordered by revision past a cursor reads the index on both stores
+  instead of scanning and sorting the table. It is made with the table, by `Step::add_index`, at
+  adoption once the revision column is added, and carried by a `copy`. Naming it was refused as a
+  column the table lacks.
+
 - Records: a copy reads a double of Unix seconds to its nearest microsecond exactly, from the
   double's mantissa and exponent, a tie going to the even microsecond as PostgreSQL's
   `to_timestamp` rounds one. Within about 8192 s of 1970 a double a hair from half a microsecond
