@@ -603,6 +603,67 @@ pub fn a_copy_converts_a_timestamp_column_of_unix_seconds_to_its_microsecond(mak
     );
 }
 
+/// A timestamp a copy cannot convert is refused naming the table, the row's key, the column
+/// and the value, whether the old column holds no instant at all or one past 2262.
+pub fn a_copy_refusing_an_instant_names_its_row_and_value(maker: &dyn Maker) {
+    let infinite = seconds_table(
+        maker,
+        "seconds_infinite",
+        "seen_infinite",
+        &[(1, at(1_766_000_000, 0), None)],
+    );
+    maker
+        .database()
+        .unwrap()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO seen_infinite (\"key\", \"at\") VALUES (5, $1)",
+                &[Value::Real(f64::INFINITY)],
+            )
+        })
+        .unwrap();
+    let schema = RecordSchema::builder("seconds_infinite", 2)
+        .table(&infinite)
+        .step(2, Step::copy(&infinite, "seen_infinite", Ok))
+        .build()
+        .unwrap();
+    let refused = maker.store(&schema).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    let said = refused.to_string();
+    for part in [
+        "table seen_infinite",
+        "row keyed 5",
+        "column at",
+        "inf Unix seconds",
+    ] {
+        assert!(said.contains(part), "{part} in {said}");
+    }
+
+    let late = seconds_table(
+        maker,
+        "seconds_past",
+        "seen_past",
+        &[
+            (1, at(0, 0), None),
+            (2, at(10_413_792_000, 500_000_000), None),
+        ],
+    );
+    let schema = RecordSchema::builder("seconds_past", 2)
+        .table(&late)
+        .step(2, Step::copy(&late, "seen_past", Ok))
+        .build()
+        .unwrap();
+    let refused = maker.store(&schema).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    let said = refused.to_string();
+    for part in [
+        "copying table seen_past, row keyed 2,",
+        "field at holds 2300-01-01T00:00:00.5Z",
+    ] {
+        assert!(said.contains(part), "{part} in {said}");
+    }
+}
+
 #[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
 pub struct Inner {
     pub name: String,

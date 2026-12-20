@@ -32,6 +32,7 @@ on_each_store!(
     filters_and_orders_compare_instants_by_their_nanoseconds,
     the_store_clock_is_nanoseconds_since_1970,
     the_store_clock_is_one_instant_per_transaction,
+    a_copy_refusing_an_instant_names_its_row_and_value,
     a_timestamp_column_of_unix_seconds_is_schema_lacking_without_a_copy,
     a_copy_converts_a_timestamp_column_of_unix_seconds_to_its_microsecond,
     an_assigned_key_follows_insertion_and_is_never_reused,

@@ -102,6 +102,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: a copy that refuses a row names the row's key, and a timestamp it cannot convert names
+  the value; a stored row that does not read names its key.
+
 - `Transaction::now` and `records::RecordTx::now` are one instant per transaction: PostgreSQL's
   transaction start (`transaction_timestamp()`, which `Dialect::now_expr` now reads too) and
   SQLite's clock read at the first call. Each call read the clock again

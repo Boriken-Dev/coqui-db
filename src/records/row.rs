@@ -252,10 +252,37 @@ pub(crate) fn decode<T: FromWalk>(def: &Def, cells: &[Value]) -> Result<T> {
     }
     read.map_err(|error| {
         Error::invalid_data(format!(
-            "table {}: a stored row does not read as its record: {error}",
-            def.name
+            "table {}{}: a stored row does not read as its record: {error}",
+            def.name,
+            row_named(def, cells)
         ))
     })
+}
+
+/// `, row keyed …` naming the row `cells` by its key, for a message.
+fn row_named(def: &Def, cells: &[Value]) -> String {
+    format!(", row keyed {}", shown_key(&key_of(def, cells)))
+}
+
+/// A key as a message shows it: its parts in order, text quoted and bytes in hexadecimal.
+pub(crate) fn shown_key(key: &[Value]) -> String {
+    let parts: Vec<String> = key
+        .iter()
+        .map(|part| match part {
+            Value::Null => "NULL".to_owned(),
+            Value::Int(value) => value.to_string(),
+            Value::Real(value) => format!("{value:?}"),
+            Value::Text(text) => format!("{text:?}"),
+            Value::Bytes(bytes) => {
+                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                format!("x'{hex}'")
+            }
+        })
+        .collect();
+    match &parts[..] {
+        [one] => one.clone(),
+        _ => format!("({})", parts.join(", ")),
+    }
 }
 
 /// The value column `index` of `def` takes when a row leaves it out: its default, else empty.
@@ -814,8 +841,9 @@ impl<'a> StoredFields<'a> {
     fn fail(&mut self, reason: String) -> MapError {
         if self.failure.is_none() {
             *self.failure = Some(Error::invalid_data(format!(
-                "table {}: {reason}",
-                self.def.name
+                "table {}{}: {reason}",
+                self.def.name,
+                row_named(self.def, self.cells)
             )));
         }
         MapError::stopped()
@@ -886,11 +914,17 @@ impl MapWalker for StoredFields<'_> {
             (ColumnKind::Bool, Value::Int(value)) => seed.read(Cell::Bool(*value != 0)),
             (ColumnKind::Timestamp, Value::Int(nanoseconds)) => match instant_of(*nanoseconds) {
                 Some(at) => seed.read(Cell::Text(&at.to_string())),
-                None => Err(self.fail(format!("column {name} holds an instant out of range"))),
+                None => Err(self.fail(format!(
+                    "column {name} holds {nanoseconds} nanoseconds, outside the instants a record \
+                     keeps, {INSTANTS}"
+                ))),
             },
             (ColumnKind::Timestamp, Value::Real(seconds)) => match instant_of_seconds(*seconds) {
                 Some(at) => seed.read(Cell::Text(&at.to_string())),
-                None => Err(self.fail(format!("column {name} holds an instant out of range"))),
+                None => Err(self.fail(format!(
+                    "column {name} holds {seconds:?} Unix seconds, outside the instants a record \
+                     keeps, {INSTANTS}"
+                ))),
             },
             _ => Err(self.fail(format!(
                 "column {name} holds a value of another kind than {}",

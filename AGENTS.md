@@ -643,7 +643,8 @@ key), and a row keyed 0 is `InvalidData` going into a field, where 0 marks a rec
 has not given its key; a key moving out of the record leaves its field for `convert` to remove. The
 new table's sequence moves past every key the old one assigned, whatever its key column is named. A row
 `convert` refuses or `into` cannot hold refuses the whole upgrade with `InvalidData` naming the
-table and the field, and every row stays. No step drops rows.
+table, the row's key and the field (and, for an instant, the value), and every row stays. No step
+drops rows.
 The table a copy makes ends as one made fresh: its revision column defaults to 0 and, on PostgreSQL,
 its primary key is named `<table>_pkey`. `from` is dropped with all it holds: an index of it is
 carried over when `into` declares an index on the same columns, and any other index, unique index,
