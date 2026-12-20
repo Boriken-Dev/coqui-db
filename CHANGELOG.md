@@ -112,6 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`session_setting` is PostgreSQL's).
 - The PostgreSQL parameter types are documented, with the cast that reaches `box`, `jsonb`,
   `timestamptz` and `float4`.
+- `Error::row_key` gives the whole key of the stored row a refusal names (a row that does not
+  read, a row a copy refuses), whose message shows a text or bytes key only by its length;
+  neither `Display` nor `Debug` shows it.
 
 ### Fixed
 

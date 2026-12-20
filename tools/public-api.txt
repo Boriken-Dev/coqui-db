@@ -295,8 +295,11 @@ pub fn coqui_db::DatabaseBuilder::tls_roots(self, coqui_db::tls::Roots) -> Self
 pub struct coqui_db::Error
 impl coqui_db::Error
 pub fn coqui_db::Error::kind(&self) -> coqui_db::ErrorKind
+pub fn coqui_db::Error::row_key(&self) -> core::option::Option<&[coqui_db::Value]>
 impl core::convert::From<coqui_db::Error> for core::io::error::Error
 pub fn core::io::error::Error::from(coqui_db::Error) -> Self
+impl core::fmt::Debug for coqui_db::Error
+pub fn coqui_db::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct coqui_db::Lease
 impl coqui_db::Lease
 pub fn coqui_db::Lease::expires(&self) -> f64

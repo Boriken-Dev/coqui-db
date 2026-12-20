@@ -102,12 +102,14 @@ pub(super) fn copy(
     for stored in tx.query(&read, &[])? {
         let cells = row::from_stored(from, &layouts, stored.into_values())?;
         let old: guatiao::Value = row::decode(from, &cells)?;
-        let keyed = row::shown_key(&row::key_of(from, &cells));
+        let key = row::key_of(from, &cells);
+        let keyed = row::shown_key(&key);
         let new = convert(old).map_err(|error| {
             Error::invalid_data(format!(
                 "copying table {}, row keyed {keyed}, into table {}: {error}",
                 from.name, into.name
             ))
+            .with_row_key(key.clone())
         })?;
         let encoded = match kept {
             Some(index) => row::encode(into, &new, KeyGiven::Kept(&cells[index])),
@@ -121,6 +123,7 @@ pub(super) fn copy(
                 "copying table {}, row keyed {keyed}, into {error}",
                 from.name
             ))
+            .with_row_key(key)
         })?;
         if insert(&mut *tx, into, &target, &cells, revision, false)? == 0 {
             return Err(Error::new(

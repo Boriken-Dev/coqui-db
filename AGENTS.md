@@ -691,8 +691,8 @@ has not given its key; a key moving out of the record leaves its field for `conv
 new table's sequence moves past every key the old one assigned, whatever its key column is named. A row
 `convert` refuses or `into` cannot hold refuses the whole upgrade with `InvalidData` naming the
 table, the row's key (an integer key as it is; a text or bytes key, which may be a secret, only by
-its length) and the field (and, for an instant, the value), and every row stays. No step
-drops rows.
+its length; `Error::row_key` gives it whole) and the field (and, for an instant, the value), and
+every row stays. No step drops rows.
 The table a copy makes ends as one made fresh: its revision column defaults to 0 and, on PostgreSQL,
 its primary key is named `<table>_pkey`. `from` is dropped with all it holds: an index of it is
 carried over when `into` declares an index on the same columns, and any other index, unique index,
@@ -809,7 +809,10 @@ builder.
 
 ```rust
 pub struct Error;   // Display, Debug, std::error::Error; kind(), source()
-impl Error { pub fn kind(&self) -> ErrorKind; }
+impl Error {
+    pub fn kind(&self) -> ErrorKind;
+    pub fn row_key(&self) -> Option<&[Value]>;   // the whole key of the stored row a refusal names
+}
 #[non_exhaustive] pub enum ErrorKind {
     Conflict, TimedOut, PermissionDenied, Unreachable, ConnectionLost, InvalidLocation,
     Unsupported, SchemaNewer, SchemaLacking, InvalidData, Contended, Usage, Other,
@@ -828,6 +831,12 @@ the server rolled back after a deadlock or a serialization failure (PostgreSQL's
 `40001`): running it again may work, and `records::Store::write` does. `Display` gives the failure
 and its cause chain; for a server's own error it gives the severity and message only, never its
 `DETAIL` or `HINT`, which can quote row values.
+
+A refusal naming a stored row (a row that does not read, a `TimeSpec` with one column empty, an
+instant out of range, a row a copy refuses) shows an integer key and only the length of a text or
+bytes key, which may be a secret. `row_key()` gives that key whole, its parts in key order as
+`records::Stored::key` gives them, for the caller who owns the data; neither `Display` nor `Debug`
+shows it (`Debug` gives only its number of parts). It is `None` for every other error.
 
 ## TLS (`coqui_db::tls`, `postgres`)
 

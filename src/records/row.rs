@@ -263,17 +263,24 @@ pub(crate) fn decode<T: FromWalk>(def: &Def, cells: &[Value]) -> Result<T> {
         return Err(failure);
     }
     read.map_err(|error| {
-        Error::invalid_data(format!(
-            "table {}{}: a stored row does not read as its record: {error}",
-            def.name,
-            row_named(def, cells)
-        ))
+        row_refused(
+            def,
+            cells,
+            format_args!("a stored row does not read as its record: {error}"),
+        )
     })
 }
 
-/// `, row keyed …` naming the row `cells` by its key, for a message.
-fn row_named(def: &Def, cells: &[Value]) -> String {
-    format!(", row keyed {}", shown_key(&key_of(def, cells)))
+/// `InvalidData` for the stored row `cells` of `def`, naming the table and the row by its key
+/// (as [`shown_key`] shows it) before `reason`, and carrying the whole key.
+fn row_refused(def: &Def, cells: &[Value], reason: impl core::fmt::Display) -> Error {
+    let key = key_of(def, cells);
+    Error::invalid_data(format!(
+        "table {}, row keyed {}: {reason}",
+        def.name,
+        shown_key(&key)
+    ))
+    .with_row_key(key)
 }
 
 /// A key as a message shows it: its parts in order, text quoted and bytes in hexadecimal.
@@ -425,11 +432,7 @@ pub(crate) fn from_stored(def: &Def, layouts: &[Layout], stored: Vec<Value>) -> 
         }
     }
     match failure {
-        Some(reason) => Err(Error::invalid_data(format!(
-            "table {}{}: {reason}",
-            def.name,
-            row_named(def, &cells)
-        ))),
+        Some(reason) => Err(row_refused(def, &cells, reason)),
         None => Ok(cells),
     }
 }
@@ -985,11 +988,7 @@ impl<'a> StoredFields<'a> {
 
     fn fail(&mut self, reason: String) -> MapError {
         if self.failure.is_none() {
-            *self.failure = Some(Error::invalid_data(format!(
-                "table {}{}: {reason}",
-                self.def.name,
-                row_named(self.def, self.cells)
-            )));
+            *self.failure = Some(row_refused(self.def, self.cells, reason));
         }
         MapError::stopped()
     }

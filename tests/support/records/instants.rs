@@ -1706,3 +1706,184 @@ pub fn add_column_adds_each_column_of_an_instant(maker: &dyn Maker) {
         drop(maker.store(&schema).unwrap());
     }
 }
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Held {
+    pub key: String,
+    pub at: Timestamp,
+    pub maybe: Option<Timestamp>,
+    pub tags: Vec<String>,
+}
+
+/// A text key that must not reach a log: a refusal shows it by its length only.
+const SECRET_KEY: &str = "tok-0123456789-secret";
+
+/// `refused` is `InvalidData` naming its row by the length of [`SECRET_KEY`], whose whole text
+/// `Error::row_key` gives and neither `Display` nor `Debug` shows.
+fn assert_names_the_secret_row(refused: &Error, parts: &[&str]) {
+    let shown = format!("row keyed <text of {} bytes>", SECRET_KEY.len());
+    let mut parts = parts.to_vec();
+    parts.push(&shown);
+    assert_refused(refused, ErrorKind::InvalidData, &parts);
+    assert_eq!(
+        refused.row_key(),
+        Some(&[text(SECRET_KEY)][..]),
+        "{refused}"
+    );
+    for said in [refused.to_string(), format!("{refused:?}")] {
+        assert!(!said.contains(SECRET_KEY), "{said}");
+    }
+}
+
+fn held(maker: &dyn Maker, schema: &str, table: &Table<Held>) -> Store {
+    let store = maker.store(&named(schema, 1, &[table])).unwrap();
+    store
+        .write(|tx| {
+            tx.insert(
+                table,
+                &Held {
+                    key: SECRET_KEY.to_owned(),
+                    at: at(5, 6),
+                    maybe: Some(at(-2, 500_000_000)),
+                    tags: vec!["a".to_owned()],
+                },
+            )
+        })
+        .unwrap();
+    store
+}
+
+/// A refusal that names a stored row carries the row's whole key, which `Error::row_key` gives:
+/// a stored row that does not read (an instant out of range, a `TimeSpec` half empty, a nested
+/// field that is no value) and a row a copy refuses (an instant it cannot convert, a converter's
+/// refusal, a converted record the new table cannot hold). The message shows a text key by its
+/// length only, and `Debug` does not show it either.
+pub fn a_refusal_naming_a_row_carries_its_whole_key(maker: &dyn Maker) {
+    let spans = Table::new::<Held>("held_spans").key(&["key"]);
+    let store = held(maker, "held", &spans);
+    let database = maker.database().unwrap();
+    for (broken, kept, said) in [
+        (
+            "\"at\" = 253402300800",
+            "\"at\" = 5",
+            "outside the instants a record keeps",
+        ),
+        (
+            "\"maybe_nsec\" = NULL",
+            "\"maybe_nsec\" = 500000000",
+            "one of its two columns empty",
+        ),
+    ] {
+        database
+            .write(|tx| tx.execute(&format!("UPDATE held_spans SET {broken}"), &[]))
+            .unwrap();
+        let got = store
+            .read(|tx| tx.get(&spans, &[text(SECRET_KEY)]))
+            .unwrap_err();
+        let found = store
+            .read(|tx| tx.find(&spans, &Filter::all(), &Order::by_key(), 9))
+            .unwrap_err();
+        for refused in [got, found] {
+            assert_names_the_secret_row(&refused, &["table held_spans", said]);
+        }
+        database
+            .write(|tx| tx.execute(&format!("UPDATE held_spans SET {kept}"), &[]))
+            .unwrap();
+    }
+    database
+        .write(|tx| {
+            tx.execute(
+                "UPDATE held_spans SET \"tags\" = $1",
+                &[Value::Bytes(vec![0xff, 0xff, 0xff])],
+            )
+        })
+        .unwrap();
+    let refused = store
+        .read(|tx| tx.get(&spans, &[text(SECRET_KEY)]))
+        .unwrap_err();
+    assert_names_the_secret_row(&refused, &["table held_spans"]);
+    drop(store);
+
+    if is_postgres(&database) {
+        let natives = Table::new::<Held>("held_natives")
+            .key(&["key"])
+            .native_timestamp("at")
+            .native_timestamp("maybe");
+        let store = held(maker, "held_native", &natives);
+        database
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE held_natives SET \"at\" = \
+                     '9999-12-31 23:59:59.999999+00'::timestamptz + interval '1 microsecond'",
+                    &[],
+                )
+            })
+            .unwrap();
+        let refused = store
+            .read(|tx| tx.get(&natives, &[text(SECRET_KEY)]))
+            .unwrap_err();
+        assert_names_the_secret_row(&refused, &["table held_natives", "column at"]);
+    }
+
+    for (name, said) in [
+        ("held_refused", "a record"),
+        ("held_unfit", "a record is a map of its fields"),
+    ] {
+        let copies = Table::new::<Held>(name).key(&["key"]);
+        drop(held(maker, name, &copies));
+        let step = if name == "held_refused" {
+            Step::copy(&copies, name, |_| Err(MapError::bad_value("a record")))
+        } else {
+            Step::copy(&copies, name, |_| Ok(guatiao::Value::null()))
+        };
+        let schema = RecordSchema::builder(name, 2)
+            .table(&copies)
+            .step(2, step)
+            .build()
+            .unwrap();
+        let refused = maker.store(&schema).unwrap_err();
+        assert_names_the_secret_row(&refused, &[&format!("copying table {name}"), said]);
+    }
+
+    // An earlier layout: Unix seconds in one column, which a copy reads.
+    let old = Table::new::<Held>("held_old").key(&["key"]);
+    drop(maker.store(&named("held_old", 1, &[&old])).unwrap());
+    let (real, strict) = if is_postgres(&database) {
+        ("DOUBLE PRECISION", "")
+    } else {
+        ("REAL", " STRICT")
+    };
+    let bytes = if is_postgres(&database) {
+        "BYTEA"
+    } else {
+        "BLOB"
+    };
+    database
+        .write(|tx| {
+            tx.batch("DROP TABLE held_old")?;
+            tx.batch(&format!(
+                "CREATE TABLE held_old (\"key\" TEXT NOT NULL, \"at\" {real} NOT NULL, \
+                 \"maybe\" {real}, \"tags\" {bytes} NOT NULL, \
+                 coqui_db_revision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\"key\")){strict}"
+            ))?;
+            tx.execute(
+                "INSERT INTO held_old (\"key\", \"at\", \"tags\") VALUES ($1, $2, $3)",
+                &[
+                    text(SECRET_KEY),
+                    Value::Real(f64::INFINITY),
+                    Value::Bytes(vec![0xff]),
+                ],
+            )
+        })
+        .unwrap();
+    let refused = maker
+        .store(
+            &RecordSchema::builder("held_old", 2)
+                .table(&old)
+                .step(2, Step::copy(&old, "held_old", Ok))
+                .build()
+                .unwrap(),
+        )
+        .unwrap_err();
+    assert_names_the_secret_row(&refused, &["table held_old", "column at", "inf"]);
+}

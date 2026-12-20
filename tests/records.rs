@@ -43,6 +43,7 @@ on_each_store!(
     a_copy_converts_unix_seconds_into_either_kind,
     a_copy_converts_between_the_two_kinds,
     a_copy_refusing_an_instant_names_its_row_and_value,
+    a_refusal_naming_a_row_carries_its_whole_key,
     a_nested_instant_is_kept_whole_flattened_or_not,
     plain_sql_writes_both_kinds_from_the_clock_and_from_parameters,
     add_column_adds_each_column_of_an_instant,
