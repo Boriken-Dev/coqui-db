@@ -22,17 +22,21 @@ use crate::error::{Error, Result};
 use crate::value::Value;
 
 /// A value computed from a row as stored: a column, a value given, the database's clock, and
-/// sums and differences of them. [`RecordTx::update_where`](super::RecordTx::update_where) sets
-/// columns from expressions, and [`eq`](Self::eq) and the other comparisons make a [`Filter`].
+/// arithmetic over them. [`RecordTx::update_where`](super::RecordTx::update_where) sets
+/// columns from expressions, [`eq`](Self::eq) and the other comparisons make a [`Filter`], and
+/// [`Query::select`](super::Query::select) answers them.
 ///
 /// An expression is checked against the table before anything is sent (`Usage` otherwise):
 ///
 /// - an integer and a number make a number; an instant (a column of either instant kind,
 ///   [`now`](Self::now), or a value given as a guatiao `Timestamp` or RFC 3339 text) plus or
 ///   minus an integer of nanoseconds ([`duration`](Self::duration) makes one) is an instant, and
-///   an instant minus an instant is an integer of nanoseconds; an instant with a number is
-///   refused, since a double cannot hold nanoseconds since 1970 exactly;
-/// - text, bytes and booleans are only compared and set, never added;
+///   an instant minus an instant is an integer of nanoseconds; an instant with a number, or
+///   multiplied or divided, is refused, since a double cannot hold nanoseconds since 1970
+///   exactly;
+/// - [`mul`](Self::mul), [`div`](Self::div), [`floor`](Self::floor) and
+///   [`least`](Self::least) take numbers, [`byte_length`](Self::byte_length) text or bytes;
+/// - text, bytes and booleans are otherwise only compared and set, never added;
 /// - a nested column is refused anywhere.
 ///
 /// Values are always parameters. The constant part of an expression (values, durations,
@@ -51,6 +55,11 @@ pub(crate) enum Term {
     Now,
     Add(Box<Term>, Box<Term>),
     Sub(Box<Term>, Box<Term>),
+    Mul(Box<Term>, Box<Term>),
+    Div(Box<Term>, Box<Term>),
+    Floor(Box<Term>),
+    Least(Box<Term>, Box<Term>),
+    ByteLength(Box<Term>),
     Coalesce(Box<Term>, Box<Term>),
 }
 
@@ -100,6 +109,46 @@ impl Expr {
     )]
     pub fn sub(self, other: Expr) -> Self {
         Self(Term::Sub(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// This times `other`: numbers only. An integer past 64 bits is not defined: PostgreSQL
+    /// refuses it, and SQLite answers a real number, which an integer cell does not read.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "an expression is built, never computed: `*` would read as arithmetic in Rust"
+    )]
+    pub fn mul(self, other: Expr) -> Self {
+        Self(Term::Mul(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// This divided by `other`: numbers only. Two integers divide to an integer, truncated
+    /// toward zero (`-7 / 2` is `-3`); with a number on either side the answer is a number. A
+    /// division by zero is empty on every store, so the quotient may be empty unless `other` is
+    /// a value other than zero.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "an expression is built, never computed: `/` would read as arithmetic in Rust"
+    )]
+    pub fn div(self, other: Expr) -> Self {
+        Self(Term::Div(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// The greatest integer at most this, toward the past (`-3.5` floors to `-4`): an integer.
+    /// An integer is its own floor, so `floor` of an integer division keeps its truncation.
+    pub fn floor(self) -> Self {
+        Self(Term::Floor(Box::new(self.0)))
+    }
+
+    /// The lesser of this and `other`: numbers that may not be empty, since the stores treat an
+    /// empty side differently. An integer beside a number makes a number.
+    pub fn least(self, other: Expr) -> Self {
+        Self(Term::Least(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// The length of this text or these bytes in bytes, never characters, so `"é"` is 2 on every
+    /// store: an integer.
+    pub fn byte_length(self) -> Self {
+        Self(Term::ByteLength(Box::new(self.0)))
     }
 
     /// This, or `other` where this is empty.
@@ -178,6 +227,14 @@ pub(crate) enum Lowered {
     Column(String, ColumnKind),
     /// `left + right` or `left - right`, of `kind`.
     Arith(bool, Box<Lowered>, Box<Lowered>, Kind),
+    /// `left * right`, or `left / right` when `true`, of `kind`, a number or an integer.
+    Product(bool, Box<Lowered>, Box<Lowered>, Kind),
+    /// The floor of a number, an integer.
+    Floor(Box<Lowered>),
+    /// The lesser of two numbers that may not be empty, of `kind`.
+    Least(Box<Lowered>, Box<Lowered>, Kind),
+    /// The length of text or bytes in bytes.
+    ByteLength(Box<Lowered>),
     Coalesce(Box<Lowered>, Box<Lowered>, Kind),
 }
 
@@ -188,7 +245,10 @@ impl Lowered {
             | Self::Value(_, kind)
             | Self::Null(kind)
             | Self::Arith(.., kind)
+            | Self::Product(.., kind)
+            | Self::Least(.., kind)
             | Self::Coalesce(.., kind) => *kind,
+            Self::Floor(_) | Self::ByteLength(_) => Kind::Int,
             Self::Column(_, kind) => kind_of(*kind).unwrap_or(Kind::Bytes),
         }
     }
@@ -264,6 +324,53 @@ fn lower(def: &Def, term: &Term) -> Result<Checked> {
         Term::Add(left, right) | Term::Sub(left, right) => {
             let add = matches!(term, Term::Add(..));
             arith(def, add, lower(def, left)?, lower(def, right)?)?
+        }
+        Term::Mul(left, right) | Term::Div(left, right) => {
+            let div = matches!(term, Term::Div(..));
+            product(def, div, lower(def, left)?, lower(def, right)?)?
+        }
+        Term::Floor(inner) => {
+            let inner = lower(def, inner)?;
+            match inner.lowered.kind() {
+                // An integer is its own floor.
+                Kind::Int => inner,
+                Kind::Real => Checked {
+                    lowered: Lowered::Floor(Box::new(inner.lowered)),
+                    nullable: inner.nullable,
+                },
+                kind => return Err(refused(def, format!("floor takes a number, not {kind:?}"))),
+            }
+        }
+        Term::Least(left, right) => {
+            let left = lower(def, left)?;
+            let right = lower(def, right)?;
+            if left.nullable || right.nullable {
+                return Err(refused(
+                    def,
+                    "least compares two sides that may not be empty, and one may be: the stores \
+                     treat an empty side differently",
+                ));
+            }
+            let kind = numbers(def, "least", left.lowered.kind(), right.lowered.kind())?;
+            Checked {
+                lowered: Lowered::Least(Box::new(left.lowered), Box::new(right.lowered), kind),
+                nullable: false,
+            }
+        }
+        Term::ByteLength(inner) => {
+            let inner = lower(def, inner)?;
+            match inner.lowered.kind() {
+                Kind::Text | Kind::Bytes => Checked {
+                    lowered: Lowered::ByteLength(Box::new(inner.lowered)),
+                    nullable: inner.nullable,
+                },
+                kind => {
+                    return Err(refused(
+                        def,
+                        format!("byte_length takes text or bytes, not {kind:?}"),
+                    ));
+                }
+            }
         }
         Term::Coalesce(left, right) => {
             let left = lower(def, left)?;
@@ -374,6 +481,43 @@ fn arith(def: &Def, add: bool, left: Checked, right: Checked) -> Result<Checked>
     Ok(Checked { lowered, nullable })
 }
 
+/// The kind two numbers make under `what`: an integer of two integers, else a number.
+fn numbers(def: &Def, what: &str, left: Kind, right: Kind) -> Result<Kind> {
+    match (left, right) {
+        (Kind::Int, Kind::Int) => Ok(Kind::Int),
+        (Kind::Int | Kind::Real, Kind::Int | Kind::Real) => Ok(Kind::Real),
+        (Kind::Instant, _) | (_, Kind::Instant) => Err(refused(
+            def,
+            format!(
+                "{what} takes numbers, and an instant is only moved by an integer of nanoseconds \
+                 (add or sub)"
+            ),
+        )),
+        (left, right) => Err(refused(
+            def,
+            format!("{what} takes numbers, not {left:?} and {right:?}"),
+        )),
+    }
+}
+
+fn product(def: &Def, div: bool, left: Checked, right: Checked) -> Result<Checked> {
+    let what = if div { "div" } else { "mul" };
+    let kind = numbers(def, what, left.lowered.kind(), right.lowered.kind())?;
+    // A division by zero is empty, so only a divisor given as a value other than zero keeps the
+    // quotient from being empty.
+    let nonzero = matches!(
+        right.lowered,
+        Lowered::Const(Const::Int(number), _) if number != 0
+    ) || matches!(
+        right.lowered,
+        Lowered::Const(Const::Real(number), _) if number != 0.0
+    );
+    Ok(Checked {
+        nullable: left.nullable || right.nullable || (div && !nonzero),
+        lowered: Lowered::Product(div, Box::new(left.lowered), Box::new(right.lowered), kind),
+    })
+}
+
 /// `lowered` as a value of `want`, or `Usage`.
 fn fit(def: &Def, lowered: Lowered, want: Kind) -> Result<Lowered> {
     let kind = lowered.kind();
@@ -453,9 +597,13 @@ pub(crate) fn check_order(def: &Def, term: &Term) -> Result<(Lowered, bool)> {
     fn reads_column(term: &Term) -> bool {
         match term {
             Term::Column(_) => true,
-            Term::Add(left, right) | Term::Sub(left, right) | Term::Coalesce(left, right) => {
-                reads_column(left) || reads_column(right)
-            }
+            Term::Add(left, right)
+            | Term::Sub(left, right)
+            | Term::Mul(left, right)
+            | Term::Div(left, right)
+            | Term::Least(left, right)
+            | Term::Coalesce(left, right) => reads_column(left) || reads_column(right),
+            Term::Floor(inner) | Term::ByteLength(inner) => reads_column(inner),
             Term::Value(_) | Term::Null | Term::Duration(_) | Term::Now => false,
         }
     }
@@ -537,9 +685,70 @@ impl Render<'_> {
                 let op = if *add { "+" } else { "-" };
                 format!("({} {op} {})", self.scalar(left), self.scalar(right))
             }
+            Lowered::Product(false, left, right, _) => {
+                format!("({} * {})", self.scalar(left), self.scalar(right))
+            }
+            // PostgreSQL refuses a division by zero, which SQLite answers as empty.
+            Lowered::Product(true, left, right, _) if self.postgres() => {
+                format!(
+                    "({} / NULLIF({}, 0))",
+                    self.scalar(left),
+                    self.scalar(right)
+                )
+            }
+            Lowered::Product(true, left, right, _) => {
+                format!("({} / {})", self.scalar(left), self.scalar(right))
+            }
+            Lowered::Floor(inner) => {
+                let inner = self.scalar(inner);
+                if self.postgres() {
+                    format!("floor({inner})::int8")
+                } else {
+                    // The bundled SQLite has no floor(); a cast truncates toward zero, and one
+                    // less where that went up.
+                    format!("(CAST({inner} AS INTEGER) - ({inner} < CAST({inner} AS INTEGER)))")
+                }
+            }
+            Lowered::Least(left, right, kind) => {
+                let (left, right) = (self.real(left, *kind), self.real(right, *kind));
+                if self.postgres() {
+                    format!("LEAST({left}, {right})")
+                } else {
+                    format!("min({left}, {right})")
+                }
+            }
+            Lowered::ByteLength(inner) => {
+                let inner = self.typed(inner);
+                if self.postgres() {
+                    format!("octet_length({inner})")
+                } else {
+                    format!("length(CAST({inner} AS BLOB))")
+                }
+            }
             Lowered::Coalesce(left, right, _) => {
                 format!("COALESCE({}, {})", self.scalar(left), self.scalar(right))
             }
+        }
+    }
+
+    /// `lowered` where a number of `kind` is wanted: SQLite's `min` answers whichever side is
+    /// least as it is, so an integer side beside a number is made a number first.
+    fn real(&mut self, lowered: &Lowered, kind: Kind) -> String {
+        let text = self.scalar(lowered);
+        if kind == Kind::Real && lowered.kind() == Kind::Int && !self.postgres() {
+            format!("CAST({text} AS REAL)")
+        } else {
+            text
+        }
+    }
+
+    /// `lowered` with its type said where PostgreSQL could not infer a parameter's.
+    pub(crate) fn typed(&mut self, lowered: &Lowered) -> String {
+        let text = self.scalar(lowered);
+        match lowered {
+            Lowered::Value(_, Kind::Text) if self.postgres() => format!("{text}::text"),
+            Lowered::Value(_, Kind::Bytes) if self.postgres() => format!("{text}::bytea"),
+            _ => text,
         }
     }
 
@@ -614,7 +823,13 @@ impl Render<'_> {
                     format!("COALESCE({left_nanos}, {right_nanos})"),
                 )
             }
-            Lowered::Null(_) | Lowered::Value(..) => ("NULL".to_owned(), "NULL".to_owned()),
+            // Only instants reach here; the rest answer no instant.
+            Lowered::Null(_)
+            | Lowered::Value(..)
+            | Lowered::Product(..)
+            | Lowered::Floor(_)
+            | Lowered::Least(..)
+            | Lowered::ByteLength(_) => ("NULL".to_owned(), "NULL".to_owned()),
         }
     }
 
@@ -655,8 +870,23 @@ impl Render<'_> {
             Lowered::Coalesce(left, right, _) => {
                 format!("COALESCE({}, {})", self.native(left), self.native(right))
             }
-            Lowered::Null(_) | Lowered::Value(..) if postgres => "NULL::timestamptz".to_owned(),
-            Lowered::Null(_) | Lowered::Value(..) => "NULL".to_owned(),
+            // Only instants reach here; the rest answer no instant.
+            Lowered::Null(_)
+            | Lowered::Value(..)
+            | Lowered::Product(..)
+            | Lowered::Floor(_)
+            | Lowered::Least(..)
+            | Lowered::ByteLength(_)
+                if postgres =>
+            {
+                "NULL::timestamptz".to_owned()
+            }
+            Lowered::Null(_)
+            | Lowered::Value(..)
+            | Lowered::Product(..)
+            | Lowered::Floor(_)
+            | Lowered::Least(..)
+            | Lowered::ByteLength(_) => "NULL".to_owned(),
         }
     }
 

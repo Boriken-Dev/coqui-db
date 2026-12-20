@@ -84,7 +84,11 @@ fn same(left: &Term, right: &Term) -> bool {
         (Term::Value(Value::Real(a)), Term::Value(Value::Real(b))) => a.to_bits() == b.to_bits(),
         (Term::Add(a, b), Term::Add(c, d))
         | (Term::Sub(a, b), Term::Sub(c, d))
+        | (Term::Mul(a, b), Term::Mul(c, d))
+        | (Term::Div(a, b), Term::Div(c, d))
+        | (Term::Least(a, b), Term::Least(c, d))
         | (Term::Coalesce(a, b), Term::Coalesce(c, d)) => same(a, c) && same(b, d),
+        (Term::Floor(a), Term::Floor(b)) | (Term::ByteLength(a), Term::ByteLength(b)) => same(a, b),
         _ => left == right,
     }
 }

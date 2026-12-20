@@ -1471,4 +1471,63 @@ mod tests {
             ]
         );
     }
+
+    /// The text of `filter` on `dialect`.
+    fn condition_of(filter: &Filter, dialect: Dialect) -> String {
+        condition(&def(false), &filter.0, dialect, &mut Vec::new())
+    }
+
+    #[test]
+    fn products_floor_least_and_byte_length_render_alike_on_both_stores() {
+        let n = || Expr::column("n");
+        let quotient = n().mul(Expr::value(3)).div(n()).gt(Expr::value(0));
+        assert_eq!(
+            condition_of(&quotient, Dialect::Sqlite),
+            "((\"n\" * $1) / \"n\") > $2"
+        );
+        assert_eq!(
+            condition_of(&quotient, Dialect::Postgres),
+            "((\"n\" * $1::int8) / NULLIF(\"n\", 0)) > $2::int8"
+        );
+        let floored = n().add(Expr::value(0.5)).floor().lt(Expr::value(0));
+        assert_eq!(
+            condition_of(&floored, Dialect::Sqlite),
+            "(CAST((\"n\" + $1) AS INTEGER) - ((\"n\" + $1) < CAST((\"n\" + $1) AS INTEGER))) < $2"
+        );
+        assert_eq!(
+            condition_of(&floored, Dialect::Postgres),
+            "floor((\"n\" + $1::float8))::int8 < $2::int8"
+        );
+        let least = n().least(Expr::value(2.5)).le(Expr::value(1));
+        assert_eq!(
+            condition_of(&least, Dialect::Sqlite),
+            "min(CAST(\"n\" AS REAL), $1) <= $2"
+        );
+        assert_eq!(
+            condition_of(&least, Dialect::Postgres),
+            "LEAST(\"n\", $1::float8) <= $2::int8"
+        );
+        let length = Expr::column("key")
+            .byte_length()
+            .eq(Expr::value("é").byte_length());
+        assert_eq!(
+            condition_of(&length, Dialect::Sqlite),
+            "length(CAST(\"key\" AS BLOB)) = length(CAST($1 AS BLOB))"
+        );
+        assert_eq!(
+            condition_of(&length, Dialect::Postgres),
+            "octet_length(\"key\") = octet_length($1::text)"
+        );
+        let spec = def(false);
+        let refused = |filter: Filter| filter.check(&spec, None).unwrap_err().to_string();
+        assert!(refused(Expr::column("expires").mul(Expr::value(2)).gt(n())).contains("instant"));
+        assert!(refused(Expr::column("key").floor().gt(n())).contains("floor takes a number"));
+        assert!(refused(n().byte_length().gt(n())).contains("text or bytes"));
+        assert!(refused(n().least(Expr::column("key")).gt(n())).contains("least takes numbers"));
+        // An integer's floor is the integer: nothing is sent for it.
+        assert_eq!(
+            condition_of(&n().floor().eq(Expr::value(1)), Dialect::Postgres),
+            "\"n\" = $1::int8"
+        );
+    }
 }
