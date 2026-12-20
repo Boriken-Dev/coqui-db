@@ -92,7 +92,7 @@ pub fn coqui_db::records::RecordTx<'a>::get<T: guatiao::value::visit::FromWalk>(
 pub fn coqui_db::records::RecordTx<'a>::insert<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::insert_assigned<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<coqui_db::records::Assigned>
 pub fn coqui_db::records::RecordTx<'a>::insert_at<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], &T) -> coqui_db::Result<i64>
-pub fn coqui_db::records::RecordTx<'a>::now(&mut self) -> coqui_db::Result<f64>
+pub fn coqui_db::records::RecordTx<'a>::now(&mut self) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::put<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::put_at<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::sql<T>(&mut self, impl core::ops::function::FnOnce(&mut coqui_db::Transaction<'_>) -> coqui_db::Result<T>) -> coqui_db::Result<T>

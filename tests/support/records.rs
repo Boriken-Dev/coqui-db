@@ -148,7 +148,8 @@ pub fn every_column_type_round_trips(maker: &dyn Maker) {
     assert_eq!(got.key, vec![text("full")]);
     assert_eq!(got.revision, first);
     assert_eq!(read("empty").row, empty);
-    // A timestamp is a number of Unix seconds in its column, so the database can compare it.
+    // A timestamp is a whole number of nanoseconds since 1970 in its column, so the database
+    // compares it exactly.
     let raw = store
         .database()
         .unwrap()
@@ -157,11 +158,11 @@ pub fn every_column_type_round_trips(maker: &dyn Maker) {
             &[],
         )
         .unwrap();
-    assert_eq!(raw[0].get(0), Some(&Value::Real(1_766_000_000.25)));
-    assert_eq!(raw[0].get(1), Some(&Value::Real(-86_399.999_999)));
+    assert_eq!(raw[0].get(0), Some(&Value::Int(1_766_000_000_250_000_000)));
+    assert_eq!(raw[0].get(1), Some(&Value::Int(-86_399_999_999_000)));
     assert_eq!(raw[0].get(2), Some(&Value::Int(1)));
     for (column, kinds) in [
-        ("at", ["real", "double precision"]),
+        ("at", ["integer", "bigint"]),
         ("int", ["integer", "bigint"]),
         ("bytes", ["blob", "bytea"]),
     ] {
@@ -208,53 +209,374 @@ pub struct Stamp {
     pub at: Timestamp,
 }
 
-/// The same instants read back the same on every store: each truncated to its microsecond, so
-/// the values below are what both SQLite and PostgreSQL answer.
-pub fn a_timestamp_reads_back_truncated_to_the_microsecond(maker: &dyn Maker) {
-    let table = Table::new::<Stamp>("stamps").key(&["key"]);
-    let store = maker.store(&schema_of(1, &[&table])).unwrap();
-    let largest = (1_i64 << 33) - 1;
+/// The first instant a timestamp column holds: `i64::MIN` nanoseconds since 1970.
+fn first_instant() -> Timestamp {
+    at(-9_223_372_037, 145_224_192)
+}
+
+/// The last instant a timestamp column holds: `i64::MAX` nanoseconds since 1970.
+fn last_instant() -> Timestamp {
+    at(9_223_372_036, 854_775_807)
+}
+
+/// The nanoseconds since 1970 a timestamp column holds for `at`.
+fn nanos(at: Timestamp) -> i64 {
+    let whole = i128::from(at.seconds()) * 1_000_000_000 + i128::from(at.nanoseconds());
+    i64::try_from(whole).expect("an instant a timestamp column holds")
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Moment {
+    pub at: Timestamp,
+    pub note: String,
+}
+
+/// An instant reads back exactly, to the nanosecond, the same on every store: in its column, as
+/// a key field of the record, and as a key column beside it.
+pub fn a_timestamp_is_kept_to_the_nanosecond_in_a_column_and_a_key(maker: &dyn Maker) {
+    let stamps = Table::new::<Stamp>("stamps").key(&["key"]);
+    let moments = Table::new::<Moment>("moments").key(&["at"]);
+    let beside = Table::new::<Stamp>("stamps_by_instant").key_column("seen", ColumnKind::Timestamp);
+    let schema = RecordSchema::builder("instants", 1)
+        .table(&stamps)
+        .table(&moments)
+        .table(&beside)
+        .build()
+        .expect("a timestamp may key a table");
+    let store = maker.store(&schema).unwrap();
     let cases = [
-        (
-            at(1_766_000_000, 123_456_789),
-            at(1_766_000_000, 123_456_000),
-        ),
-        (
-            at(1_766_000_000, 999_999_999),
-            at(1_766_000_000, 999_999_000),
-        ),
-        (at(1_766_000_000, 500), at(1_766_000_000, 0)),
-        (at(-1, 999_999_999), at(-1, 999_999_000)),
-        (at(-(1_i64 << 33) + 1, 1_999), at(-(1_i64 << 33) + 1, 1_000)),
-        (at(largest, 999_999_999), at(largest, 999_999_000)),
+        at(1_766_000_000, 123_456_789),
+        at(1_766_000_000, 999_999_999),
+        at(1_766_000_000, 1),
+        at(-1, 999_999_999),
+        at(0, 0),
+        first_instant(),
+        last_instant(),
     ];
     store
         .write(|tx| {
-            for (key, (written, _)) in (0..).zip(&cases) {
-                tx.insert(&table, &Stamp { key, at: *written })?;
+            for (key, written) in (0..).zip(cases) {
+                let stamp = Stamp { key, at: written };
+                tx.insert(&stamps, &stamp)?;
+                tx.insert(
+                    &moments,
+                    &Moment {
+                        at: written,
+                        note: format!("{key}"),
+                    },
+                )?;
+                tx.insert_at(&beside, &[Value::Int(nanos(written))], &stamp)?;
             }
             Ok::<_, Error>(())
         })
         .unwrap();
-    for (key, (written, kept)) in (0..).zip(&cases) {
-        let read = store
-            .read(|tx| tx.get(&table, &[Value::Int(key)]))
-            .unwrap()
-            .unwrap()
-            .row
-            .at;
-        assert_eq!(read, *kept, "{written} reads back as {read}");
-        let again = store
-            .write(|tx| {
-                tx.put(&table, &Stamp { key, at: read })?;
-                tx.get(&table, &[Value::Int(key)])
-            })
-            .unwrap()
-            .unwrap()
-            .row
-            .at;
-        assert_eq!(again, read, "a truncated instant is kept as it is");
+    store
+        .read(|tx| {
+            for (key, written) in (0..).zip(cases) {
+                let read = tx.get(&stamps, &[Value::Int(key)])?.unwrap();
+                assert_eq!(read.row.at, written, "column");
+                let read = tx.get(&moments, &[Value::Int(nanos(written))])?.unwrap();
+                assert_eq!(read.row.at, written, "key field");
+                assert_eq!(read.key, [Value::Int(nanos(written))]);
+                let read = tx.get(&beside, &[Value::Int(nanos(written))])?.unwrap();
+                assert_eq!(read.row, Stamp { key, at: written }, "key column");
+                assert_eq!(read.key, [Value::Int(nanos(written))]);
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let raw = store
+        .database()
+        .unwrap()
+        .read_one("SELECT \"at\" FROM stamps WHERE \"key\" = 0", &[])
+        .unwrap();
+    assert_eq!(raw[0].get(0), Some(&Value::Int(1_766_000_000_123_456_789)));
+    for (table, column) in [
+        ("stamps", "at"),
+        ("moments", "at"),
+        ("stamps_by_instant", "seen"),
+    ] {
+        let kind = stored_type(&store, table, column);
+        assert!(
+            ["integer", "bigint"].contains(&kind.as_str()),
+            "{table}.{column} is {kind}"
+        );
     }
+    let refused = store
+        .read(|tx| tx.get(&moments, &[text("2026-12-20T00:00:00Z")]))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(refused.to_string().contains("nanoseconds"), "{refused}");
+}
+
+/// Instants that differ by nanoseconds compare and sort by them, given as nanoseconds or as an
+/// RFC 3339 date-time.
+pub fn filters_and_orders_compare_instants_by_their_nanoseconds(maker: &dyn Maker) {
+    let table = Table::new::<Stamp>("close_stamps").key(&["key"]);
+    let store = maker.store(&named("close", 1, &[&table])).unwrap();
+    let base = 1_766_000_000;
+    let rows = [
+        (1, at(base, 3)),
+        (2, at(base, 1)),
+        (3, at(base, 2)),
+        (4, at(base - 1, 999_999_999)),
+        (5, at(base, 1_000)),
+    ];
+    store
+        .write(|tx| {
+            for (key, at) in rows {
+                tx.insert(&table, &Stamp { key, at })?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let as_text = |at: Timestamp| Value::from(at.to_string());
+    let cases: Vec<(&str, Filter, &[i64])> = vec![
+        ("eq", Filter::eq("at", nanos(at(base, 1))), &[2]),
+        ("gt", Filter::gt("at", nanos(at(base, 1))), &[1, 3, 5]),
+        (
+            "lt as text",
+            Filter::lt("at", as_text(at(base, 2))),
+            &[2, 4],
+        ),
+        ("le as text", Filter::le("at", as_text(at(base, 0))), &[4]),
+        (
+            "in_list",
+            Filter::in_list("at", [nanos(at(base, 3)), nanos(at(base, 1_000))]),
+            &[1, 5],
+        ),
+        (
+            "in_list as text",
+            Filter::in_list(
+                "at",
+                [as_text(at(base, 2)), as_text(at(base - 1, 999_999_999))],
+            ),
+            &[3, 4],
+        ),
+        ("ne", Filter::ne("at", as_text(at(base, 3))), &[2, 3, 4, 5]),
+    ];
+    let keys =
+        |rows: Vec<Stored<Stamp>>| rows.into_iter().map(|row| row.row.key).collect::<Vec<_>>();
+    store
+        .read(|tx| {
+            for (name, filter, expected) in &cases {
+                let found = tx.find(&table, filter, &Order::by_key(), 9)?;
+                assert_eq!(keys(found), *expected, "{name}");
+            }
+            let asc = tx.find(&table, &Filter::all(), &Order::asc("at"), 9)?;
+            assert_eq!(keys(asc), [4, 2, 3, 1, 5]);
+            let desc = tx.find(&table, &Filter::all(), &Order::desc("at"), 9)?;
+            assert_eq!(keys(desc), [5, 1, 3, 2, 4]);
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+}
+
+/// The store's clock is the database's, in the nanoseconds a timestamp column holds.
+pub fn the_store_clock_is_nanoseconds_since_1970(maker: &dyn Maker) {
+    let table = Table::new::<Stamp>("clock_stamps").key(&["key"]);
+    let store = maker.store(&named("clock", 1, &[&table])).unwrap();
+    let wall = || {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(since.as_nanos()).unwrap()
+    };
+    let before = wall();
+    let now = store.read(|tx| tx.now()).unwrap();
+    let after = wall();
+    let leeway = 10_000_000_000;
+    assert!(
+        (before - leeway..=after + leeway).contains(&now),
+        "the database's clock says {now}, the wall {before} to {after}"
+    );
+    let instant = at(
+        now.div_euclid(1_000_000_000),
+        u32::try_from(now.rem_euclid(1_000_000_000)).unwrap(),
+    );
+    store
+        .write(|tx| {
+            tx.insert(
+                &table,
+                &Stamp {
+                    key: 1,
+                    at: instant,
+                },
+            )
+        })
+        .unwrap();
+    let counted = store
+        .read(|tx| {
+            Ok::<_, Error>((
+                tx.count(&table, &Filter::eq("at", now))?,
+                tx.count(&table, &Filter::gt("at", now))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(counted, (1, 0));
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub key: i64,
+    pub at: Timestamp,
+    pub maybe: Option<Timestamp>,
+}
+
+/// Unix seconds as a double, as a build that kept a timestamp so wrote it: truncated to its
+/// microsecond.
+fn unix_seconds(at: Timestamp) -> f64 {
+    at.seconds() as f64 + f64::from(at.nanoseconds() / 1000) / 1e6
+}
+
+/// The table `name` of `Seen` as a build that kept a timestamp as Unix seconds in a double left
+/// it, at version 1 of the schema `schema`, holding `rows`.
+fn seconds_table(
+    maker: &dyn Maker,
+    schema: &str,
+    name: &str,
+    rows: &[(i64, Timestamp, Option<Timestamp>)],
+) -> Table<Seen> {
+    let table = Table::new::<Seen>(name).key(&["key"]);
+    drop(maker.store(&named(schema, 1, &[&table])).unwrap());
+    let database = maker.database().unwrap();
+    let (int, real, strict) = match database.dialect() {
+        coqui_db::Dialect::Postgres => ("BIGINT", "DOUBLE PRECISION", ""),
+        _ => ("INTEGER", "REAL", " STRICT"),
+    };
+    database
+        .write(|tx| {
+            tx.batch(&format!("DROP TABLE {name}"))?;
+            tx.batch(&format!(
+                "CREATE TABLE {name} (\"key\" {int} NOT NULL, \"at\" {real} NOT NULL, \
+                 \"maybe\" {real}, coqui_db_revision {int} NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (\"key\")){strict}"
+            ))?;
+            for (key, at, maybe) in rows {
+                tx.execute(
+                    &format!("INSERT INTO {name} (\"key\", \"at\", \"maybe\") VALUES ($1, $2, $3)"),
+                    &[
+                        Value::Int(*key),
+                        Value::Real(unix_seconds(*at)),
+                        Value::from(maybe.map(unix_seconds)),
+                    ],
+                )?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    table
+}
+
+/// A table whose timestamp column holds Unix seconds is not read as nanoseconds: the store
+/// refuses it, naming the column, until a copy converts it.
+pub fn a_timestamp_column_of_unix_seconds_is_schema_lacking_without_a_copy(maker: &dyn Maker) {
+    let table = seconds_table(
+        maker,
+        "seconds_kept",
+        "seen_seconds",
+        &[(1, at(1_766_000_000, 123_456_000), None)],
+    );
+    let refused = maker
+        .store(&named("seconds_kept", 1, &[&table]))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    let said = refused.to_string();
+    assert!(said.contains("column at of table seen_seconds"), "{said}");
+    assert!(
+        said.contains("column maybe of table seen_seconds"),
+        "{said}"
+    );
+}
+
+/// A copy from a table whose timestamp columns hold Unix seconds, declared as the table is now,
+/// converts each to the microsecond it held; one the new column cannot hold refuses the copy,
+/// every row kept.
+pub fn a_copy_converts_a_timestamp_column_of_unix_seconds_to_its_microsecond(maker: &dyn Maker) {
+    let largest = (1_i64 << 33) - 1;
+    let rows = [
+        (1, at(1_766_000_000, 123_456_000), None),
+        (2, at(-2, 999_999_000), Some(at(0, 1_000))),
+        (3, at(largest, 999_999_000), Some(at(-largest, 1_000))),
+        (4, at(0, 0), Some(at(1_766_000_000, 999_999_000))),
+    ];
+    let table = seconds_table(maker, "seconds_copied", "seen_copied", &rows);
+    let schema = RecordSchema::builder("seconds_copied", 2)
+        .table(&table)
+        .step(2, Step::copy(&table, "seen_copied", Ok))
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).unwrap();
+    store
+        .read(|tx| {
+            for (key, at, maybe) in rows {
+                let read = tx.get(&table, &[Value::Int(key)])?.unwrap().row;
+                assert_eq!(read, Seen { key, at, maybe });
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let raw = store
+        .database()
+        .unwrap()
+        .read_one("SELECT \"at\" FROM seen_copied WHERE \"key\" = 1", &[])
+        .unwrap();
+    assert_eq!(raw[0].get(0), Some(&Value::Int(1_766_000_000_123_456_000)));
+    let kind = stored_type(&store, "seen_copied", "at");
+    assert!(
+        ["integer", "bigint"].contains(&kind.as_str()),
+        "at is {kind}"
+    );
+    drop(store);
+
+    // The year 2300, which a double of seconds held and nanoseconds of 64 bits do not.
+    let late = seconds_table(
+        maker,
+        "seconds_late",
+        "seen_late",
+        &[
+            (1, at(0, 0), None),
+            (2, at(10_413_792_000, 500_000_000), None),
+        ],
+    );
+    let schema = RecordSchema::builder("seconds_late", 2)
+        .table(&late)
+        .step(2, Step::copy(&late, "seen_late", Ok))
+        .build()
+        .unwrap();
+    let refused = maker.store(&schema).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("1677-09-21T00:12:43.145224192Z"),
+        "{refused}"
+    );
+    let database = maker.database().unwrap();
+    let kept = database
+        .read_one("SELECT count(*) FROM seen_late", &[])
+        .unwrap();
+    assert_eq!(kept[0].get(0), Some(&Value::Int(2)));
+    let kind = database
+        .read_one(
+            match database.dialect() {
+                coqui_db::Dialect::Postgres => {
+                    "SELECT data_type::text FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = 'seen_late' \
+                     AND column_name = 'at'"
+                }
+                _ => "SELECT type FROM pragma_table_info('seen_late') WHERE name = 'at'",
+            },
+            &[],
+        )
+        .unwrap()[0]
+        .text(0)
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        ["real", "double precision"].contains(&kind.as_str()),
+        "at is {kind}"
+    );
 }
 
 #[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
@@ -530,10 +852,14 @@ pub fn every_filter_operator_answers_the_same_rows(maker: &dyn Maker) {
             Filter::ge("flag", false),
             &["a", "b", "c", "d", "e"],
         ),
-        ("gt timestamp", Filter::gt("at", 1_025.0), &["c", "d", "e"]),
         (
-            "le timestamp by an integer",
-            Filter::le("at", 1_020),
+            "gt timestamp",
+            Filter::gt("at", 1_025_000_000_000_i64),
+            &["c", "d", "e"],
+        ),
+        (
+            "le timestamp as text",
+            Filter::le("at", "1970-01-01T00:17:00Z"),
             &["a", "b"],
         ),
         (
@@ -3386,7 +3712,7 @@ fn partial_items(only: &Filter) -> Table<Item> {
             &["name"],
             &Filter::prefix("name", "it's")
                 .and(Filter::gt("x", 1))
-                .or(Filter::eq("blob", &[1u8, 0xff][..]).and(Filter::lt("at", -2.5))),
+                .or(Filter::eq("blob", &[1u8, 0xff][..]).and(Filter::lt("at", -2_500_000_000_i64))),
         )
 }
 
@@ -3865,7 +4191,7 @@ fn stamps(nanoseconds: u32) -> Stamps {
     }
 }
 
-pub fn a_nested_timestamp_is_truncated_as_a_column_is(maker: &dyn Maker) {
+pub fn a_nested_timestamp_is_kept_whole_flattened_or_not(maker: &dyn Maker) {
     let table = Table::new::<Stamps>("stamps").key(&["key"]);
     let store = maker.store(&named("stamps", 1, &[&table])).unwrap();
     store
@@ -3876,11 +4202,10 @@ pub fn a_nested_timestamp_is_truncated_as_a_column_is(maker: &dyn Maker) {
         .unwrap()
         .unwrap()
         .row;
-    assert_eq!(read, stamps(123_456_000));
+    assert_eq!(read, stamps(123_456_789));
 
     // Flattened or not, a field keeps the same instant.
-    let fine = thing("b", "stream", Some(1), Some("enricher"));
-    let mut fine = fine;
+    let mut fine = thing("b", "stream", Some(1), Some("enricher"));
     if let Some(part) = &mut fine.part_of {
         part.at = Some(at(1_766_000_005, 123_456_789));
     }
@@ -3904,63 +4229,81 @@ pub fn a_nested_timestamp_is_truncated_as_a_column_is(maker: &dyn Maker) {
             .unwrap()
             .row
     };
-    let (from_nested, from_flat) = (read(&nested), read(&flat));
-    assert_eq!(from_nested, from_flat);
-    assert_eq!(
-        from_nested.part_of.and_then(|part| part.at),
-        Some(at(1_766_000_005, 123_456_000))
-    );
+    assert_eq!(read(&nested), fine);
+    assert_eq!(read(&flat), fine);
+    let raw = store
+        .database()
+        .unwrap()
+        .read_one("SELECT part_of_at FROM flat_things WHERE id = 'b'", &[])
+        .unwrap();
+    assert_eq!(raw[0].get(0), Some(&Value::Int(1_766_000_005_123_456_789)));
 }
 
-pub fn a_timestamp_the_store_cannot_read_back_is_refused(maker: &dyn Maker) {
+/// The ends of the range a timestamp column holds are kept, and an instant one nanosecond past
+/// either is `InvalidData` naming the range, in a column, nested and in a filter.
+pub fn an_instant_outside_64_bit_nanoseconds_is_refused(maker: &dyn Maker) {
+    let (first, last) = (first_instant(), last_instant());
+    let before = at(first.seconds(), first.nanoseconds() - 1);
+    let after = at(last.seconds(), last.nanoseconds() + 1);
+    let range = "1677-09-21T00:12:43.145224192Z to 2262-04-11T23:47:16.854775807Z";
+    let refused_as_out_of_range = |refused: Error, what: &str| {
+        assert_eq!(refused.kind(), ErrorKind::InvalidData, "{what}: {refused}");
+        assert!(refused.to_string().contains(range), "{what}: {refused}");
+    };
+
     let table = Table::new::<Stamp>("stamp_edges").key(&["key"]);
     let store = maker.store(&named("edges", 1, &[&table])).unwrap();
-    // 9999-12-31T23:59:59Z, the last second a timestamp has.
-    let last = 253_402_300_799;
-    for nanoseconds in [999_999_999, 999_985_000] {
+    for (key, outside) in [(1, before), (2, after)] {
         let refused = store
-            .write(|tx| {
-                tx.insert(
-                    &table,
-                    &Stamp {
-                        key: 1,
-                        at: at(last, nanoseconds),
-                    },
-                )
-            })
+            .write(|tx| tx.insert(&table, &Stamp { key, at: outside }))
             .unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
-        assert!(
-            refused.to_string().contains("9999-12-31T23:59:59.999984Z"),
-            "{refused}"
-        );
+        refused_as_out_of_range(refused, &format!("column {outside}"));
     }
-    for (key, written, read) in [
-        (2, at(last, 999_984_000), at(last, 999_969_000)),
-        (3, at(last, 999_969_000), at(last, 999_969_000)),
-        (4, at(-62_167_219_200, 0), at(-62_167_219_200, 0)),
-    ] {
+    for (key, end) in [(3, first), (4, last)] {
         store
-            .write(|tx| tx.insert(&table, &Stamp { key, at: written }))
+            .write(|tx| tx.insert(&table, &Stamp { key, at: end }))
             .unwrap();
         let got = store
             .read(|tx| tx.get(&table, &[Value::Int(key)]))
             .unwrap()
             .unwrap();
-        assert_eq!(got.row.at, read, "{written}");
+        assert_eq!(got.row.at, end);
     }
+    assert_eq!(
+        store.read(|tx| tx.count(&table, &Filter::all())).unwrap(),
+        2
+    );
+    for outside in [before, after] {
+        let refused = store
+            .read(|tx| tx.count(&table, &Filter::lt("at", outside.to_string())))
+            .unwrap_err();
+        refused_as_out_of_range(refused, &format!("filter {outside}"));
+    }
+    let refused = store
+        .read(|tx| tx.count(&table, &Filter::lt("at", 1.5)))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
 
     // Nested, the same instants are refused, so flattening never meets one it cannot keep.
     let nested = Table::new::<Stamps>("stamps").key(&["key"]);
     let store = maker.store(&named("stamps", 1, &[&nested])).unwrap();
-    let mut late = stamps(0);
-    late.list.push(at(last, 999_985_000));
-    let refused = store.write(|tx| tx.insert(&nested, &late)).unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
-    assert!(refused.to_string().contains("field list"), "{refused}");
-    late.list.pop();
-    late.list.push(at(last, 999_984_999));
-    store.write(|tx| tx.insert(&nested, &late)).unwrap();
+    for outside in [before, after] {
+        let mut stamp = stamps(0);
+        stamp.list.push(outside);
+        let refused = store.write(|tx| tx.insert(&nested, &stamp)).unwrap_err();
+        assert!(refused.to_string().contains("field list"), "{refused}");
+        refused_as_out_of_range(refused, &format!("nested {outside}"));
+    }
+    let mut ends = stamps(0);
+    ends.list.extend([first, last]);
+    ends.named.insert("first".to_owned(), first);
+    store.write(|tx| tx.insert(&nested, &ends)).unwrap();
+    let read = store
+        .read(|tx| tx.get(&nested, &[Value::Int(1)]))
+        .unwrap()
+        .unwrap()
+        .row;
+    assert_eq!(read, ends);
 }
 
 pub fn in_select_text_is_held_to_what_its_store_reads_one_way(maker: &dyn Maker) {

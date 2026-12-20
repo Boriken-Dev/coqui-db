@@ -10,7 +10,7 @@ use core::fmt::Write as _;
 
 use super::clause;
 use super::copy;
-use super::filter::{Filter, Node, Op, Order, column_kind};
+use super::filter::{self, Filter, Node, Op, Order, column_kind};
 use super::row;
 use super::schema::{RecordSchema, Step, StepKind};
 use super::table::{ColumnKind, Def, Index, REVISION};
@@ -34,7 +34,8 @@ pub(crate) trait Sql {
     fn dialect(&self) -> Dialect;
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64>;
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>>;
-    fn now(&mut self) -> Result<f64>;
+    /// The database's clock, in nanoseconds since 1970-01-01T00:00:00Z.
+    fn now(&mut self) -> Result<i64>;
     fn require_write(&self, reason: &str) -> Result<()>;
     /// Runs `work` on the transaction underneath, when there is one.
     fn transaction(&mut self, work: &mut dyn FnMut(&mut Transaction<'_>));
@@ -50,8 +51,18 @@ impl Sql for Transaction<'_> {
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
         Transaction::query(self, sql, params)
     }
-    fn now(&mut self) -> Result<f64> {
-        Transaction::now(self)
+    fn now(&mut self) -> Result<i64> {
+        // SQLite's clock counts milliseconds and PostgreSQL's microseconds: each is scaled to
+        // nanoseconds by the database, with no double in between.
+        let sql = match Transaction::dialect(self) {
+            Dialect::Postgres => {
+                "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8 * 1000"
+            }
+            _ => "SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000000",
+        };
+        self.query_opt(sql, &[])?
+            .ok_or_else(|| Error::invalid_data("the database returned no time"))?
+            .int(0)
     }
     fn require_write(&self, reason: &str) -> Result<()> {
         Transaction::require_write(self, reason)
@@ -74,8 +85,10 @@ fn sql_type(kind: ColumnKind, dialect: Dialect) -> &'static str {
         ColumnKind::Int if postgres => "BIGINT",
         ColumnKind::Bool if postgres => "BOOLEAN",
         ColumnKind::Int | ColumnKind::Bool => "INTEGER",
-        ColumnKind::Real | ColumnKind::Timestamp if postgres => "DOUBLE PRECISION",
-        ColumnKind::Real | ColumnKind::Timestamp => "REAL",
+        ColumnKind::Timestamp if postgres => "BIGINT",
+        ColumnKind::Timestamp => "INTEGER",
+        ColumnKind::Real if postgres => "DOUBLE PRECISION",
+        ColumnKind::Real => "REAL",
         ColumnKind::Text if postgres => "TEXT COLLATE \"C\"",
         ColumnKind::Text => "TEXT",
         ColumnKind::Bytes | ColumnKind::Nested if postgres => "BYTEA",
@@ -533,13 +546,15 @@ enum Place<'a> {
 }
 
 impl Place<'_> {
-    /// The text that stands for `value` of a column of kind `kind`.
+    /// The text that stands for `value` of a column of kind `kind`: an instant given as text is
+    /// its nanoseconds, as the column holds it, so integers compare in the instants' order.
     fn put(&mut self, value: &Value, kind: ColumnKind, dialect: Dialect) -> String {
-        let value = match value {
-            Value::Int(number) if matches!(kind, ColumnKind::Real | ColumnKind::Timestamp) => {
-                Value::Real(*number as f64)
+        let value = match (kind, value) {
+            (ColumnKind::Real, Value::Int(number)) => Value::Real(*number as f64),
+            (ColumnKind::Timestamp, Value::Text(text)) => {
+                filter::nanoseconds_in(text).map_or_else(|| value.clone(), Value::Int)
             }
-            other => other.clone(),
+            _ => value.clone(),
         };
         match self {
             Place::Sent(params) => {
@@ -1128,8 +1143,10 @@ fn accepted(kind: ColumnKind, dialect: Dialect) -> &'static [&'static str] {
         ColumnKind::Int if postgres => &["int8", "int4", "int2"],
         ColumnKind::Bool if postgres => &["bool"],
         ColumnKind::Int | ColumnKind::Bool => &["INTEGER"],
-        ColumnKind::Real | ColumnKind::Timestamp if postgres => &["float8"],
-        ColumnKind::Real | ColumnKind::Timestamp => &["REAL"],
+        ColumnKind::Timestamp if postgres => &["int8"],
+        ColumnKind::Timestamp => &["INTEGER"],
+        ColumnKind::Real if postgres => &["float8"],
+        ColumnKind::Real => &["REAL"],
         ColumnKind::Text if postgres => &["text", "varchar"],
         ColumnKind::Text => &["TEXT"],
         ColumnKind::Bytes | ColumnKind::Nested if postgres => &["bytea"],

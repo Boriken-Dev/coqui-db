@@ -28,7 +28,11 @@ macro_rules! on_each_store {
 
 on_each_store!(
     every_column_type_round_trips,
-    a_timestamp_reads_back_truncated_to_the_microsecond,
+    a_timestamp_is_kept_to_the_nanosecond_in_a_column_and_a_key,
+    filters_and_orders_compare_instants_by_their_nanoseconds,
+    the_store_clock_is_nanoseconds_since_1970,
+    a_timestamp_column_of_unix_seconds_is_schema_lacking_without_a_copy,
+    a_copy_converts_a_timestamp_column_of_unix_seconds_to_its_microsecond,
     an_assigned_key_follows_insertion_and_is_never_reused,
     a_copy_keeps_assigned_keys_and_assigns_past_them,
     a_flattened_field_is_a_column_per_field,
@@ -73,8 +77,8 @@ on_each_store!(
     delete_where_refuses_no_criteria_and_delete_all_empties,
     a_declared_object_changes_only_with_the_version,
     in_select_text_stays_inside_its_parentheses,
-    a_nested_timestamp_is_truncated_as_a_column_is,
-    a_timestamp_the_store_cannot_read_back_is_refused,
+    a_nested_timestamp_is_kept_whole_flattened_or_not,
+    an_instant_outside_64_bit_nanoseconds_is_refused,
     in_select_text_is_held_to_what_its_store_reads_one_way,
     an_assigned_key_field_round_trips_the_record_whole,
     an_assigned_key_field_follows_insertion_and_is_never_reused,

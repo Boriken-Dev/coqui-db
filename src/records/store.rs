@@ -274,7 +274,7 @@ impl Sql for Watched<'_> {
         let result = self.sql.query(sql, params);
         self.note(result)
     }
-    fn now(&mut self) -> Result<f64> {
+    fn now(&mut self) -> Result<i64> {
         let result = self.sql.now();
         self.note(result)
     }
@@ -671,12 +671,15 @@ impl<'a> RecordTx<'a> {
         self.sql.note(answer)
     }
 
-    /// The store's clock, in Unix seconds: the database's own.
+    /// The store's clock, the database's own, in nanoseconds since 1970-01-01T00:00:00Z: the
+    /// unit a [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp) column holds, so it
+    /// compares with one in a [`Filter`](super::Filter). SQLite's clock counts milliseconds and
+    /// PostgreSQL's microseconds; the digits below are zero.
     ///
     /// # Errors
     ///
     /// When the database cannot be asked.
-    pub fn now(&mut self) -> Result<f64> {
+    pub fn now(&mut self) -> Result<i64> {
         self.sql.now()
     }
 }

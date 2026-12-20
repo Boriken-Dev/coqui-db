@@ -39,18 +39,17 @@ pub enum ColumnKind {
     Bytes,
     /// True or false: a schema's `boolean`.
     Bool,
-    /// An instant, kept as Unix seconds truncated to the microsecond on every store, so it reads
-    /// back the same from each: a `string` of `format: date-time`, which is how a guatiao
-    /// `Timestamp` describes itself. Exact to the microsecond within 2^33 seconds of 1970 (the
-    /// years 1698 to 2242), to a double's precision beyond. An instant after
-    /// 9999-12-31T23:59:59.999984Z, here or inside a nested field, is `InvalidData` when written:
-    /// the double nearest it would read back in the year 10000.
+    /// An instant, kept exactly as a whole number of 64 bits on every store: nanoseconds since
+    /// 1970-01-01T00:00:00Z. A `string` of `format: date-time`, which is how a guatiao
+    /// `Timestamp` describes itself. It holds 1677-09-21T00:12:43.145224192Z to
+    /// 2262-04-11T23:47:16.854775807Z; an instant outside, here or inside a nested field, is
+    /// `InvalidData` when written.
     Timestamp,
     /// Any other shape (a struct, a list, a map, a union, any value), kept as one column of
-    /// bytes in guatiao's wire encoding. An instant inside it, where its schema says so through
-    /// fields, items, map values, tuple positions and a tagged variant's arms, is truncated to
-    /// its microsecond as a `Timestamp` column is, so flattening a field keeps what it holds;
-    /// inside an untagged union it is kept as given.
+    /// bytes in guatiao's wire encoding. An instant inside it is kept whole; where its schema
+    /// says so through fields, items, map values, tuple positions and a tagged variant's arms, it
+    /// is held to the range a `Timestamp` column keeps, so a field can always be flattened
+    /// (inside an untagged union it is kept as given).
     Nested,
 }
 
@@ -356,8 +355,9 @@ impl<T> Table<T> {
     }
 
     /// A key column outside the record, named and typed by the caller, after any key named
-    /// before: [`ColumnKind::Int`], [`Text`](ColumnKind::Text) or [`Bytes`](ColumnKind::Bytes).
-    /// Its value is given beside the record, as part of the key.
+    /// before: [`ColumnKind::Int`], [`Text`](ColumnKind::Text), [`Bytes`](ColumnKind::Bytes) or
+    /// [`Timestamp`](ColumnKind::Timestamp). Its value is given beside the record, as part of
+    /// the key: a timestamp's as a [`Value::Int`] of nanoseconds since 1970-01-01T00:00:00Z.
     pub fn key_column(self, name: &str, kind: ColumnKind) -> Self {
         self.outside_key(name, kind, false)
     }
@@ -474,10 +474,10 @@ impl<T> Table<T> {
         let name = column.name.clone();
         if !matches!(
             column.kind,
-            ColumnKind::Int | ColumnKind::Text | ColumnKind::Bytes
+            ColumnKind::Int | ColumnKind::Text | ColumnKind::Bytes | ColumnKind::Timestamp
         ) {
             self.fail(format!(
-                "key column {name} is not an integer, text or bytes"
+                "key column {name} is not an integer, text, bytes or an instant"
             ));
         } else if column.nullable {
             self.fail(format!("key column {name} may be empty"));

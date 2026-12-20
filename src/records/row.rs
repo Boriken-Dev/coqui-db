@@ -56,16 +56,19 @@ pub(crate) fn check_key(def: &Def, key: &[Value]) -> Result<()> {
         let column = &def.columns[*index];
         let fits = matches!(
             (column.kind(), part),
-            (ColumnKind::Int, Value::Int(_))
+            (ColumnKind::Int | ColumnKind::Timestamp, Value::Int(_))
                 | (ColumnKind::Text, Value::Text(_))
                 | (ColumnKind::Bytes, Value::Bytes(_))
         );
         if !fits {
+            let takes = match column.kind() {
+                ColumnKind::Timestamp => "a whole number, nanoseconds since 1970-01-01T00:00:00Z",
+                kind => kind_name(kind),
+            };
             return Err(Error::usage(format!(
-                "table {}: key column {} takes {}",
+                "table {}: key column {} takes {takes}",
                 def.name,
                 column.name(),
-                kind_name(column.kind())
             )));
         }
     }
@@ -274,20 +277,26 @@ fn kind_name(kind: ColumnKind) -> &'static str {
     }
 }
 
-/// Unix seconds as a real number, as a timestamp column keeps them: the instant truncated to its
-/// microsecond, so every store reads back the same instant. A double holds a whole microsecond
-/// exactly enough to be read back within 2^33 seconds of 1970.
-pub(crate) fn seconds_of(at: Timestamp) -> f64 {
-    at.seconds() as f64 + f64::from(at.nanoseconds() / 1000) / 1e6
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+
+/// The instants a record keeps, in a timestamp column or nested: those whose nanoseconds since
+/// 1970-01-01T00:00:00Z fit in 64 bits.
+pub(crate) const INSTANTS: &str =
+    "1677-09-21T00:12:43.145224192Z to 2262-04-11T23:47:16.854775807Z";
+
+/// The nanoseconds since 1970-01-01T00:00:00Z a timestamp column holds for `at`, or `None` when
+/// `at` is outside [`INSTANTS`].
+pub(crate) fn nanoseconds_of(at: Timestamp) -> Option<i64> {
+    let nanoseconds =
+        i128::from(at.seconds()) * i128::from(NANOS_PER_SECOND) + i128::from(at.nanoseconds());
+    i64::try_from(nanoseconds).ok()
 }
 
-/// The instants a record keeps, in a timestamp column or nested: past the last, the double
-/// nearest an instant's seconds reads back in the year 10000, which no `Timestamp` holds.
-pub(crate) const INSTANTS: &str = "0000-01-01T00:00:00Z to 9999-12-31T23:59:59.999984Z";
-
-/// Whether the instant a record keeps of `at` reads back: whether it is within [`INSTANTS`].
-pub(crate) fn reads_back(at: Timestamp) -> bool {
-    timestamp_of(seconds_of(at)).is_some()
+/// The instant `nanoseconds` after 1970-01-01T00:00:00Z: every such instant is one a
+/// `Timestamp` holds.
+pub(crate) fn instant_of(nanoseconds: i64) -> Option<Timestamp> {
+    let below = u32::try_from(nanoseconds.rem_euclid(NANOS_PER_SECOND)).ok()?;
+    Timestamp::from_unix(nanoseconds.div_euclid(NANOS_PER_SECOND), below).ok()
 }
 
 /// Why `at`, a field `name` holds, is not written.
@@ -295,9 +304,9 @@ pub(crate) fn out_of_range(name: &str, at: Timestamp) -> String {
     format!("field {name} holds {at}, outside the instants a record keeps, {INSTANTS}")
 }
 
-/// The instant a timestamp column holds, to the nearest microsecond: what a double keeps of the
-/// truncated instant [`seconds_of`] wrote.
-fn timestamp_of(seconds: f64) -> Option<Timestamp> {
+/// The instant a double in a timestamp column names, to the nearest microsecond: the Unix
+/// seconds a table of an earlier layout holds, read so that a copy converts it.
+fn instant_of_seconds(seconds: f64) -> Option<Timestamp> {
     let whole = seconds.floor();
     let mut micros = ((seconds - whole) * 1e6).round();
     let mut whole = whole;
@@ -583,9 +592,9 @@ fn cell_of<W: Walk + ?Sized>(
             Some(instants) => {
                 let mut sink = TreeSink::new();
                 value.walk(Flat(&mut sink))?;
-                let mut tree = sink.into_value()?;
+                let tree = sink.into_value()?;
                 instants
-                    .truncate(&mut tree)
+                    .check(&tree)
                     .map_err(|at| Refusal::Field(out_of_range(name, at)))?;
                 wire::to_bytes(&tree)?
             }
@@ -626,8 +635,10 @@ fn cell_of<W: Walk + ?Sized>(
         (ColumnKind::Bytes, Scalar::Bytes(bytes)) => Value::Bytes(bytes),
         (ColumnKind::Bool, Scalar::Bool(flag)) => Value::from(flag),
         (ColumnKind::Timestamp, Scalar::Text(text)) => match text.parse::<Timestamp>() {
-            Ok(at) if reads_back(at) => Value::Real(seconds_of(at)),
-            Ok(at) => return Err(Refusal::Field(out_of_range(name, at))),
+            Ok(at) => match nanoseconds_of(at) {
+                Some(nanoseconds) => Value::Int(nanoseconds),
+                None => return Err(Refusal::Field(out_of_range(name, at))),
+            },
             Err(_) => return Err(refused("text that is not a date-time")),
         },
         (_, other) => return Err(refused(other.what())),
@@ -865,7 +876,11 @@ impl MapWalker for StoredFields<'_> {
             (ColumnKind::Text, Value::Text(text)) => seed.read(Cell::Text(text)),
             (ColumnKind::Bytes, Value::Bytes(bytes)) => seed.read(Cell::Bytes(bytes)),
             (ColumnKind::Bool, Value::Int(value)) => seed.read(Cell::Bool(*value != 0)),
-            (ColumnKind::Timestamp, Value::Real(seconds)) => match timestamp_of(*seconds) {
+            (ColumnKind::Timestamp, Value::Int(nanoseconds)) => match instant_of(*nanoseconds) {
+                Some(at) => seed.read(Cell::Text(&at.to_string())),
+                None => Err(self.fail(format!("column {name} holds an instant out of range"))),
+            },
+            (ColumnKind::Timestamp, Value::Real(seconds)) => match instant_of_seconds(*seconds) {
                 Some(at) => seed.read(Cell::Text(&at.to_string())),
                 None => Err(self.fail(format!("column {name} holds an instant out of range"))),
             },
@@ -908,17 +923,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_last_instant_kept_is_the_last_that_reads_back() {
-        let last: Timestamp = INSTANTS.rsplit(' ').next().unwrap().parse().unwrap();
-        assert!(reads_back(last));
+    fn the_instants_kept_are_the_nanoseconds_of_64_bits() {
+        let (first, last) = INSTANTS.split_once(" to ").unwrap();
+        let (first, last): (Timestamp, Timestamp) = (first.parse().unwrap(), last.parse().unwrap());
+        assert_eq!(nanoseconds_of(first), Some(i64::MIN));
+        assert_eq!(nanoseconds_of(last), Some(i64::MAX));
+        assert_eq!(instant_of(i64::MIN), Some(first));
+        assert_eq!(instant_of(i64::MAX), Some(last));
+        let before = Timestamp::from_unix(first.seconds(), first.nanoseconds() - 1).unwrap();
+        let after = Timestamp::from_unix(last.seconds(), last.nanoseconds() + 1).unwrap();
+        assert_eq!(nanoseconds_of(before), None);
+        assert_eq!(nanoseconds_of(after), None);
+        let just_before_1970 = Timestamp::from_unix(-1, 999_999_999).unwrap();
+        assert_eq!(nanoseconds_of(just_before_1970), Some(-1));
+        assert_eq!(instant_of(-1), Some(just_before_1970));
+    }
+
+    #[test]
+    fn a_double_of_unix_seconds_reads_to_its_microsecond() {
+        let seconds = -2.0 + 999_999.0 / 1e6;
         assert_eq!(
-            timestamp_of(seconds_of(last)).map(|at| at.seconds()),
-            Some(last.seconds())
+            instant_of_seconds(seconds),
+            Some(Timestamp::from_unix(-2, 999_999_000).unwrap())
         );
-        let next = Timestamp::from_unix(last.seconds(), last.nanoseconds() + 1000).unwrap();
-        assert!(!reads_back(next));
-        let first: Timestamp = INSTANTS.split(' ').next().unwrap().parse().unwrap();
-        assert!(reads_back(first));
-        assert!(Timestamp::from_unix(first.seconds() - 1, 999_999_999).is_err());
+        assert_eq!(instant_of_seconds(f64::NAN), None);
     }
 }
