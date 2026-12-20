@@ -27,6 +27,16 @@ macro_rules! on_each_store {
 }
 
 on_each_store!(
+    a_set_operation_answers_by_its_method_chain,
+    a_search_of_all_any_and_not_terms_is_one_query,
+    in_query_compares_with_what_a_query_answers,
+    in_query_over_many_rows_is_read_by_the_database,
+    not_answers_what_its_filter_does_not_empty_columns_included,
+    an_order_sorts_by_expressions_and_places_empty_values,
+    distinct_and_typed_cells_read_what_a_query_answers,
+    a_query_is_usage_before_anything_is_sent,
+    a_trim_removes_exactly_the_oldest_rows,
+    a_claim_reads_the_busy_pairs_once,
     every_column_type_round_trips,
     a_time_spec_is_kept_to_the_nanosecond_in_two_columns_and_a_key,
     a_time_spec_compares_and_orders_as_its_seconds_then_nanoseconds,

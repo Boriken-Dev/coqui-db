@@ -13,11 +13,14 @@
 use alloc::collections::BTreeSet;
 
 use super::clause;
-use super::expr::{self, Lowered, Render};
-use super::filter::{Filter, Node, Op, Order, column_kind};
+use super::expr::{self, Kind, Lowered, Render};
+use super::filter::{Filter, Node, Op, column_kind};
 use super::instant;
+use super::order::{By, Order, Sortable, nullable};
 use super::plan::{Param, Statement};
+use super::query::Body;
 use super::row;
+use super::select;
 use super::table::{Column, ColumnKind, Def, REVISION, nanoseconds_column, sql_columns};
 use crate::dialect::Dialect;
 use crate::error::Result;
@@ -77,7 +80,7 @@ fn column_names(def: &Def) -> String {
 
 /// What a query reads each SQL column of `def` with, then the revision: what
 /// [`row::from_stored`] reads, with the revision last.
-fn select_list(def: &Def, dialect: Dialect) -> String {
+pub(crate) fn select_list(def: &Def, dialect: Dialect) -> String {
     let mut names: Vec<String> = def
         .columns
         .iter()
@@ -374,32 +377,103 @@ pub(crate) fn delete_where(def: &Def, filter: &Filter, dialect: Dialect) -> Stat
     )
 }
 
-/// `ORDER BY` for a checked `order` of `def`, then the key: a time spec by its seconds, then its
-/// nanoseconds.
-fn order_by(def: &Def, order: &Order) -> String {
-    let mut by: Vec<String> = order
-        .0
-        .iter()
-        .flat_map(|(column, descending)| {
-            let names = match column_kind(def, column) {
-                Ok(ColumnKind::TimeSpec) => vec![column.clone(), nanoseconds_column(column)],
-                _ => vec![column.clone()],
-            };
-            names.into_iter().map(move |name| {
-                if *descending {
-                    format!("{} DESC NULLS LAST", quote(&name))
-                } else {
-                    format!("{} ASC NULLS FIRST", quote(&name))
+/// One term of an `ORDER BY`: its SQL, its direction, and where empty values go for a term that
+/// may be empty (`None` for one that may not, so PostgreSQL serves it from a plain index).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sorted {
+    pub(crate) sql: String,
+    pub(crate) descending: bool,
+    pub(crate) empty_first: Option<bool>,
+}
+
+impl Sorted {
+    fn text(&self) -> String {
+        let direction = if self.descending { "DESC" } else { "ASC" };
+        match self.empty_first {
+            Some(true) => format!("{} {direction} NULLS FIRST", self.sql),
+            Some(false) => format!("{} {direction} NULLS LAST", self.sql),
+            None => format!("{} {direction}", self.sql),
+        }
+    }
+}
+
+/// The terms a checked `order` of `def` sorts by, then the key columns it does not name: a
+/// time spec by its seconds, then its nanoseconds, and an instant expression likewise. The
+/// values of its expressions are pushed onto `params`.
+pub(crate) fn sorted(
+    def: &Def,
+    order: &Order,
+    dialect: Dialect,
+    params: &mut Vec<Param>,
+) -> Vec<Sorted> {
+    let mut terms = Vec::new();
+    for key in &order.keys {
+        let descending = key.descending;
+        match &key.by {
+            By::Column(column) => {
+                let empty_first = nullable(def, column).then(|| key.empty_first());
+                for name in column_parts(def, column) {
+                    terms.push(Sorted {
+                        sql: name,
+                        descending,
+                        empty_first,
+                    });
                 }
-            })
-        })
-        .collect();
-    by.extend(
-        key_columns(def)
-            .into_iter()
-            .map(|name| format!("{name} ASC")),
-    );
-    by.join(", ")
+            }
+            By::Expr(Sortable(term)) => {
+                // Checked before: an expression that does not check sorts nothing.
+                let Ok((lowered, may_be_empty)) = expr::check_order(def, term) else {
+                    continue;
+                };
+                let empty_first = may_be_empty.then(|| key.empty_first());
+                let mut render = Render { dialect, params };
+                let parts = if lowered.kind() == Kind::Instant {
+                    let (seconds, nanoseconds) = render.pair(&lowered);
+                    vec![seconds, nanoseconds]
+                } else {
+                    vec![render.scalar(&lowered)]
+                };
+                terms.extend(parts.into_iter().map(|sql| Sorted {
+                    sql,
+                    descending,
+                    empty_first,
+                }));
+            }
+        }
+    }
+    for index in order.tie(def) {
+        let column = &def.columns[index];
+        let empty_first = column.is_nullable().then_some(!order.tie_descending);
+        for name in sql_columns(column) {
+            terms.push(Sorted {
+                sql: quote(&name),
+                descending: order.tie_descending,
+                empty_first,
+            });
+        }
+    }
+    terms
+}
+
+/// `terms` as the text after `ORDER BY`.
+pub(crate) fn order_by(terms: &[Sorted]) -> String {
+    terms
+        .iter()
+        .map(Sorted::text)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The SQL columns, quoted, that keep the column `name` of `def`: a time spec's two, the
+/// revision's one.
+pub(crate) fn column_parts(def: &Def, name: &str) -> Vec<String> {
+    match def.position(name) {
+        Some(index) => sql_columns(&def.columns[index])
+            .iter()
+            .map(|part| quote(part))
+            .collect(),
+        None => vec![quote(name)],
+    }
 }
 
 /// At most `limit` rows of `def` a checked `filter` answers, in `order`, as
@@ -413,13 +487,13 @@ pub(crate) fn find(
 ) -> Statement {
     let mut params = Vec::new();
     let condition = condition(def, &filter.0, dialect, &mut params);
+    let by = order_by(&sorted(def, order, dialect, &mut params));
     let limit = push(&mut params, Value::from(limit));
     Statement::rows(
         format!(
-            "SELECT {} FROM {} WHERE {condition} ORDER BY {} LIMIT {limit}",
+            "SELECT {} FROM {} WHERE {condition} ORDER BY {by} LIMIT {limit}",
             select_list(def, dialect),
             quote(&def.name),
-            order_by(def, order),
         ),
         params,
     )
@@ -528,69 +602,73 @@ pub(crate) fn take(
 ) -> Statement {
     let mut params = Vec::new();
     let condition = condition(def, &filter.0, dialect, &mut params);
+    let terms = sorted(def, order, dialect, &mut params);
+    let by = order_by(&terms);
     let limit = push(&mut params, Value::from(limit));
     let key = key_columns(def).join(", ");
     let table = quote(&def.name);
-    let by = order_by(def, order);
     let removed = format!(
         "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE {condition} \
          ORDER BY {by} LIMIT {limit})"
     );
     let select = select_list(def, dialect);
-    // SQLite takes RETURNING only at the top of a statement: `sort_taken` orders its rows.
+    // SQLite takes RETURNING only at the top of a statement, in no order: it answers what each
+    // row sorts by after its columns, and `sort_taken` orders the rows by them.
     let sql = if dialect == Dialect::Postgres {
         format!("WITH taken AS ({removed} RETURNING *) SELECT {select} FROM taken ORDER BY {by}")
     } else {
-        format!("{removed} RETURNING {select}")
+        let keys: Vec<&str> = terms.iter().map(|term| term.sql.as_str()).collect();
+        format!("{removed} RETURNING {select}, {}", keys.join(", "))
     };
     Statement::rows(sql, params)
 }
 
-/// Sorts `rows` of `def`, as [`take`] answers them on SQLite, in `order` then by key, as
-/// SQLite's `ORDER BY` would: empty first ascending and last descending, numbers before text
-/// before bytes, text bytewise.
-pub(crate) fn sort_taken(def: &Def, order: &Order, rows: &mut [crate::value::Row]) {
-    let mut names: Vec<String> = def.columns.iter().flat_map(sql_columns).collect();
-    names.push(REVISION.to_owned());
-    let place = |name: &str| {
-        names
-            .iter()
-            .position(|held| held.eq_ignore_ascii_case(name))
-    };
-    let mut by: Vec<(usize, bool)> = Vec::new();
-    for (column, descending) in &order.0 {
-        let parts = match column_kind(def, column) {
-            Ok(ColumnKind::TimeSpec) => vec![column.clone(), nanoseconds_column(column)],
-            _ => vec![column.clone()],
-        };
-        by.extend(
-            parts
-                .iter()
-                .filter_map(|name| place(name))
-                .map(|at| (at, *descending)),
-        );
-    }
-    for index in &def.key {
-        by.extend(
-            sql_columns(&def.columns[*index])
-                .iter()
-                .filter_map(|name| place(name))
-                .map(|at| (at, false)),
-        );
-    }
+/// Sorts `rows` of `def`, as [`take`] answers them on SQLite, by what each answers after its
+/// columns, as SQLite's `ORDER BY` would: numbers before text before bytes, text bytewise, empty
+/// values where the order puts them; then drops those values.
+pub(crate) fn sort_taken(
+    def: &Def,
+    order: &Order,
+    dialect: Dialect,
+    rows: Vec<crate::value::Row>,
+) -> Vec<crate::value::Row> {
+    use core::cmp::Ordering;
+    let terms = sorted(def, order, dialect, &mut Vec::new());
+    let width = def
+        .columns
+        .iter()
+        .map(|column| sql_columns(column).len())
+        .sum::<usize>()
+        + 1;
+    let mut rows = rows;
     rows.sort_by(|left, right| {
-        by.iter()
-            .map(|(at, descending)| {
-                let ordered = sqlite_order(left.get(*at), right.get(*at));
-                if *descending {
-                    ordered.reverse()
-                } else {
-                    ordered
+        terms
+            .iter()
+            .enumerate()
+            .map(|(at, term)| {
+                let (a, b) = (left.get(width + at), right.get(width + at));
+                let empty = |value: Option<&Value>| matches!(value, None | Some(Value::Null));
+                let first = term.empty_first.unwrap_or(!term.descending);
+                match (empty(a), empty(b)) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) if first => Ordering::Less,
+                    (true, false) => Ordering::Greater,
+                    (false, true) if first => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) if term.descending => sqlite_order(a, b).reverse(),
+                    (false, false) => sqlite_order(a, b),
                 }
             })
             .find(|ordered| ordered.is_ne())
-            .unwrap_or(core::cmp::Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
     });
+    rows.into_iter()
+        .map(|row| {
+            let mut values = row.into_values();
+            values.truncate(width);
+            crate::value::Row::new(values)
+        })
+        .collect()
 }
 
 /// SQLite's order of two values of one column.
@@ -728,12 +806,24 @@ pub(crate) fn condition(
     dialect: Dialect,
     params: &mut Vec<Param>,
 ) -> String {
-    render(def, node, dialect, &mut Place::Sent(params))
+    condition_in(def, node, dialect, params, &quote(&def.name))
+}
+
+/// A checked filter as SQL, of rows of a source named `scope` in the statement (its alias, or its
+/// table's quoted name): what a correlated subquery inside it refers to.
+pub(crate) fn condition_in(
+    def: &Def,
+    node: &Node,
+    dialect: Dialect,
+    params: &mut Vec<Param>,
+    scope: &str,
+) -> String {
+    render(def, node, dialect, &mut Place::Sent(params), scope)
 }
 
 /// `node` as SQL with its values written in place, as an index's condition holds them.
 pub(crate) fn written(def: &Def, node: &Node, dialect: Dialect) -> String {
-    render(def, node, dialect, &mut Place::Written)
+    render(def, node, dialect, &mut Place::Written, &quote(&def.name))
 }
 
 /// Where a filter's values go: sent as parameters, or written into the text.
@@ -865,7 +955,61 @@ fn literal(value: &Value, kind: ColumnKind, dialect: Dialect) -> String {
     }
 }
 
-fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>) -> String {
+/// SQL columns as one value: a column alone, or several as a row.
+fn row_of(parts: impl IntoIterator<Item = String>) -> String {
+    let parts: Vec<String> = parts.into_iter().collect();
+    match &parts[..] {
+        [one] => one.clone(),
+        _ => format!("({})", parts.join(", ")),
+    }
+}
+
+/// The alias of a subquery's table correlated with the source named `scope`: one `scope` is not.
+fn alias_beside(scope: &str) -> &'static str {
+    let named = |alias: &str| {
+        scope.eq_ignore_ascii_case(alias) || scope.eq_ignore_ascii_case(&format!("\"{alias}\""))
+    };
+    if named("s1") { "s2" } else { "s1" }
+}
+
+/// The rows of the source `scope` whose `columns` hold none of the rows a plain query of one
+/// table answers, as a correlated `NOT EXISTS`, which both stores plan as an anti-join. Its
+/// columns may not be empty, so it answers what `NOT IN` would.
+fn not_exists(
+    def: &Def,
+    columns: &[String],
+    query: &super::query::Query,
+    dialect: Dialect,
+    params: &mut Vec<Param>,
+    scope: &str,
+) -> String {
+    let Body::Select(inner) = &query.body else {
+        return "1 = 0".to_owned();
+    };
+    let Ok(inner_def) = inner.def() else {
+        return "1 = 0".to_owned();
+    };
+    let alias = alias_beside(scope);
+    let condition = condition_in(inner_def, &inner.filter.0, dialect, params, alias);
+    let outer = columns.iter().flat_map(|column| column_parts(def, column));
+    let answered = inner
+        .names(inner_def)
+        .iter()
+        .flat_map(|name| column_parts(inner_def, name))
+        .collect::<Vec<_>>();
+    let pairs: Vec<String> = answered
+        .iter()
+        .zip(outer)
+        .map(|(theirs, ours)| format!("{alias}.{theirs} = {scope}.{ours}"))
+        .collect();
+    format!(
+        "NOT EXISTS (SELECT 1 FROM {} AS {alias} WHERE {condition} AND {})",
+        quote(&inner_def.name),
+        pairs.join(" AND ")
+    )
+}
+
+fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope: &str) -> String {
     let kind = |column: &str| column_kind(def, column).unwrap_or(ColumnKind::Nested);
     match node {
         Node::All => "1 = 1".to_owned(),
@@ -910,6 +1054,7 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>) -> St
             format!("{} IN ({})", quote(column), places.join(", "))
         }
         Node::IsNull(column) => format!("{} IS NULL", quote(column)),
+        Node::NotNull(column) => format!("{} IS NOT NULL", quote(column)),
         Node::Prefix(column, prefix) => {
             let at = place.put(&Value::from(prefix.as_str()), ColumnKind::Text, dialect);
             match dialect {
@@ -940,15 +1085,32 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>) -> St
             };
             Render { dialect, params }.compare(*op, &left, &right)
         }
+        Node::InQuery(columns, query) => {
+            // Refused in an index, the one place values are written.
+            let Place::Sent(params) = place else {
+                return "1 = 0".to_owned();
+            };
+            let outer = row_of(columns.iter().flat_map(|column| column_parts(def, column)));
+            format!("{outer} IN ({})", select::subquery(query, dialect, params))
+        }
+        Node::Not(inner) => match (&**inner, place) {
+            (Node::InQuery(columns, query), Place::Sent(params)) if query.is_plain() => {
+                not_exists(def, columns, query, dialect, params, scope)
+            }
+            (inner, place) => format!(
+                "({}) IS NOT TRUE",
+                render(def, inner, dialect, place, scope)
+            ),
+        },
         Node::And(left, right) => format!(
             "({} AND {})",
-            render(def, left, dialect, place),
-            render(def, right, dialect, place)
+            render(def, left, dialect, place, scope),
+            render(def, right, dialect, place, scope)
         ),
         Node::Or(left, right) => format!(
             "({} OR {})",
-            render(def, left, dialect, place),
-            render(def, right, dialect, place)
+            render(def, left, dialect, place, scope),
+            render(def, right, dialect, place, scope)
         ),
     }
 }
@@ -1141,10 +1303,10 @@ mod tests {
         assert_eq!(
             taken.sql,
             "WITH taken AS (DELETE FROM \"leases\" WHERE (\"key\") IN (SELECT \"key\" FROM \
-             \"leases\" WHERE 1 = 1 ORDER BY \"n\" ASC NULLS FIRST, \"key\" ASC LIMIT $1) \
+             \"leases\" WHERE 1 = 1 ORDER BY \"n\" ASC, \"key\" ASC LIMIT $1) \
              RETURNING *) SELECT \"key\", \"n\", \
              \"expires\", \"expires_nsec\", \"until\", \"until_nsec\", \"coqui_db_revision\" FROM \
-             taken ORDER BY \"n\" ASC NULLS FIRST, \"key\" ASC"
+             taken ORDER BY \"n\" ASC, \"key\" ASC"
         );
         assert!(taken.rows);
         let cells = [

@@ -447,6 +447,28 @@ pub(crate) fn check_set(
     })
 }
 
+/// `term` as a key to sort by, and whether it may be empty: it reads a column, since a
+/// constant orders nothing.
+pub(crate) fn check_order(def: &Def, term: &Term) -> Result<(Lowered, bool)> {
+    fn reads_column(term: &Term) -> bool {
+        match term {
+            Term::Column(_) => true,
+            Term::Add(left, right) | Term::Sub(left, right) | Term::Coalesce(left, right) => {
+                reads_column(left) || reads_column(right)
+            }
+            Term::Value(_) | Term::Null | Term::Duration(_) | Term::Now => false,
+        }
+    }
+    if !reads_column(term) {
+        return Err(refused(
+            def,
+            "an order's expression reads a column: a constant orders nothing",
+        ));
+    }
+    let checked = lower(def, term)?;
+    Ok((checked.lowered, checked.nullable))
+}
+
 /// The two sides of a comparison, checked and of one kind.
 pub(crate) fn check_compare(def: &Def, left: &Term, right: &Term) -> Result<(Lowered, Lowered)> {
     let left = lower(def, left)?;

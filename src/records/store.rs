@@ -8,14 +8,18 @@ use core::fmt;
 
 use guatiao::value::visit::{FromWalk, Walk};
 
+use super::cell::{self, Cells};
 use super::exec::{Exec, key_conflict, unique_conflict};
 use super::expr::{Expr, check_set};
-use super::filter::{Filter, Order};
+use super::filter::Filter;
+use super::order::Order;
 use super::plan::{Param, Plan, PlanStep, Statement, no_counter};
+use super::query::{Body, Query};
 use super::render::{self, OnConflict};
 use super::retire::{self, Retire, Retired};
 use super::row::{self, KeyGiven};
 use super::schema::RecordSchema;
+use super::select;
 use super::sql::{self, Sql};
 use super::table::{ColumnKind, Def, Table};
 use crate::database::Database;
@@ -273,7 +277,11 @@ impl<T> AnyTable for Table<T> {}
 
 /// `table` as `schemas` declare it.
 fn declared<'s, T>(table: &Table<T>, schemas: &'s [RecordSchema]) -> Result<&'s Def> {
-    let def = table.checked()?;
+    declared_def(table.checked()?, schemas)
+}
+
+/// `def` as `schemas` declare it, the same.
+fn declared_def<'s>(def: &Def, schemas: &'s [RecordSchema]) -> Result<&'s Def> {
     match schemas.iter().find_map(|schema| schema.def(&def.name)) {
         Some(declared) if declared == def => Ok(declared),
         Some(_) => Err(Error::usage(format!(
@@ -348,6 +356,120 @@ impl<'a> RecordTx<'a> {
     /// The table as the store's schemas declare it.
     fn def<T>(&self, table: &Table<T>) -> Result<&'a Def> {
         declared(table, self.exec.schemas)
+    }
+
+    /// Refuses a filter of `def` this store cannot run: one it cannot answer, or one comparing
+    /// with a query of a table the store has not opened or declares otherwise.
+    fn known_filter(&self, def: &Def, filter: &Filter) -> Result<()> {
+        filter.check(def, Some(self.exec.dialect()))?;
+        for query in filter.queries() {
+            self.known_tables(query)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a query this store cannot run, and answers what it answers.
+    fn known_query(&self, query: &Query) -> Result<Vec<super::query::Output>> {
+        let outputs = query.check(Some(self.exec.dialect()))?;
+        self.known_tables(query)?;
+        Ok(outputs)
+    }
+
+    fn known_tables(&self, query: &Query) -> Result<()> {
+        query
+            .selects()
+            .into_iter()
+            .try_for_each(|select| declared_def(select.def()?, self.exec.schemas).map(|_| ()))
+    }
+
+    /// The answers of a read the store runs, with no table's counter taken.
+    fn answer(&mut self, statement: Statement) -> Result<Vec<Row>> {
+        Ok(self.exec.unguarded(&[PlanStep::Run(statement)])?.rows)
+    }
+
+    /// The rows `query` answers, each read into `R`, a tuple with a [`Cell`](super::Cell) per
+    /// column it answers: `i64`, `f64`, `bool`, `String`, `Vec<u8>`, a guatiao `Timestamp`, a
+    /// [`Value`], or an `Option` of one for a column that may be empty. A read of one table
+    /// with no order answers in key order; a compound query, unordered, in the store's order.
+    ///
+    /// ```no_run
+    /// # use coqui_db::records::{Filter, Order, Query, RecordTx, Table};
+    /// # fn run(tx: &mut RecordTx<'_>, items: &Table<()>) -> coqui_db::Result<()> {
+    /// let names: Vec<(i64, String)> = tx.select(
+    ///     &Query::table(items)
+    ///         .columns(&["id", "name"])
+    ///         .filter(Filter::prefix("name", "a"))
+    ///         .order(Order::asc("name"))
+    ///         .limit(10),
+    /// )?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `Usage`, before anything is sent, for a query the store's tables cannot answer, and for
+    /// an `R` of another width or a cell that does not take its column's kind; `InvalidData`
+    /// for an empty value read into a cell that is not an `Option`.
+    pub fn select<R: Cells>(&mut self, query: &Query) -> Result<Vec<R>> {
+        let outputs = self.known_query(query)?;
+        cell::fits::<R>(&outputs)?;
+        let rows = self.answer(select::select(query, self.exec.dialect()))?;
+        cell::decode(&outputs, rows)
+    }
+
+    /// The whole rows a query of `table` answers, as [`find`](Self::find) reads them, in its
+    /// order then by key, its limit and offset applied: `query` reads `table` alone, with no
+    /// set operation, chosen columns or `distinct`.
+    ///
+    /// # Errors
+    ///
+    /// `Usage`, before anything is sent, for a query of another shape or another table, or one
+    /// the store's tables cannot answer; `InvalidData` for a stored row that does not read as
+    /// `T`.
+    pub fn rows<T: FromWalk>(&mut self, table: &Table<T>, query: &Query) -> Result<Vec<Stored<T>>> {
+        let def = self.def(table)?;
+        let select = match &query.body {
+            Body::Select(select)
+                if select.name == def.name && select.columns.is_none() && !select.distinct =>
+            {
+                select
+            }
+            _ => {
+                return Err(Error::usage(format!(
+                    "rows reads whole rows of table {}, from a query of it alone with no                      columns chosen, set operation or distinct",
+                    def.name
+                )));
+            }
+        };
+        self.known_query(query)?;
+        let rows = self.answer(select::rows(def, query, select, self.exec.dialect()))?;
+        stored_rows(def, rows)
+    }
+
+    /// How many rows `query` answers.
+    ///
+    /// # Errors
+    ///
+    /// `Usage`, before anything is sent, for a query the store's tables cannot answer.
+    pub fn count_of(&mut self, query: &Query) -> Result<u64> {
+        self.known_query(query)?;
+        let rows = self.answer(select::count_of(query, self.exec.dialect()))?;
+        let counted = rows.first().map(|row| row.int(0)).transpose()?.unwrap_or(0);
+        Ok(u64::try_from(counted).unwrap_or(0))
+    }
+
+    /// Whether `query` answers a row; the database stops at the first.
+    ///
+    /// # Errors
+    ///
+    /// As [`count_of`](Self::count_of).
+    pub fn exists(&mut self, query: &Query) -> Result<bool> {
+        self.known_query(query)?;
+        let rows = self.answer(select::exists(query, self.exec.dialect()))?;
+        match rows.first().and_then(|row| row.get(0)) {
+            Some(Value::Int(found)) => Ok(*found != 0),
+            _ => Err(Error::invalid_data("an exists answered no boolean")),
+        }
     }
 
     /// Refuses a write to `def` this transaction may not make: in a read transaction, to a table
@@ -667,7 +789,7 @@ impl<'a> RecordTx<'a> {
                 def.name
             )));
         }
-        filter.check(def, Some(self.exec.dialect()))?;
+        self.known_filter(def, filter)?;
         self.removing_where(def, filter)
     }
 
@@ -719,7 +841,7 @@ impl<'a> RecordTx<'a> {
         limit: usize,
     ) -> Result<Vec<Stored<T>>> {
         let def = self.def(table)?;
-        filter.check(def, Some(self.exec.dialect()))?;
+        self.known_filter(def, filter)?;
         order.check(def)?;
         let statement = render::find(def, filter, order, limit, self.exec.dialect());
         let rows = self.exec.run(def, &Plan::read(statement))?.rows;
@@ -733,7 +855,7 @@ impl<'a> RecordTx<'a> {
     /// As [`find`](Self::find).
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64> {
         let def = self.def(table)?;
-        filter.check(def, Some(self.exec.dialect()))?;
+        self.known_filter(def, filter)?;
         let statement = render::count(def, filter, self.exec.dialect());
         let counted = self
             .exec
@@ -772,7 +894,7 @@ impl<'a> RecordTx<'a> {
     ) -> Result<u64> {
         let def = self.def(table)?;
         self.exec.sql.require_write(WRITE)?;
-        filter.check(def, Some(self.exec.dialect()))?;
+        self.known_filter(def, filter)?;
         if set.is_empty() {
             return Err(Error::usage(format!(
                 "an update_where on table {} sets no column",
@@ -879,7 +1001,7 @@ impl<'a> RecordTx<'a> {
         self.exec
             .sql
             .require_write("a record is removed in a write transaction")?;
-        filter.check(def, Some(self.exec.dialect()))?;
+        self.known_filter(def, filter)?;
         order.check(def)?;
         self.writing(def)?;
         let take = render::take(def, filter, order, limit, self.exec.dialect());
@@ -893,7 +1015,7 @@ impl<'a> RecordTx<'a> {
         };
         let mut rows = self.exec.run(def, &plan)?.rows;
         if self.exec.dialect() != Dialect::Postgres {
-            render::sort_taken(def, order, &mut rows);
+            rows = render::sort_taken(def, order, self.exec.dialect(), rows);
         }
         stored_rows(def, rows)
     }

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Which rows a query answers, and in what order: typed conditions over a table's columns.
+//! Which rows a query answers: typed conditions over a table's columns.
 
 #![cfg_attr(
     not(any(feature = "sqlite", feature = "postgres")),
@@ -11,6 +11,8 @@
 
 use super::clause;
 use super::expr::{self, Term};
+use super::order::nullable;
+use super::query::Query;
 use super::row;
 use super::table::{ColumnKind, Def, REVISION};
 use crate::dialect::Dialect;
@@ -34,16 +36,20 @@ pub(crate) enum Node {
     Compare(String, Op, Value),
     In(String, Vec<Value>),
     IsNull(String),
+    NotNull(String),
     Prefix(String, String),
     InSelect(String, String, Vec<Value>),
+    /// Columns compared with the rows a query answers, as a row when there are several.
+    InQuery(Vec<String>, Box<Query>),
     /// Two expressions compared, as [`Expr::eq`](super::Expr::eq) and the others make them.
     Expr(Op, Term, Term),
+    Not(Box<Node>),
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
 }
 
 /// The rows a query answers: conditions on columns, joined with [`and`](Self::and) and
-/// [`or`](Self::or).
+/// [`or`](Self::or) and turned around with [`not`](Self::not).
 ///
 /// A column is named as the table has it, or [`REVISION`](super::REVISION) for the revision of a
 /// row's last write.
@@ -57,16 +63,17 @@ pub(crate) enum Node {
 /// the values stored: with `f` the value floored to its microsecond, `lt` and `le` are `<= f`,
 /// `gt` and `ge` are `> f`, `eq` matches no row, `ne` every row whose column is not empty, and
 /// `in_list` leaves such a value out. [`floor_microseconds`](super::floor_microseconds) is
-/// what a write keeps. A nested column takes [`is_null`](Self::is_null) only. Text and bytes
-/// compare by their bytes, the same on every store. A condition on a column is false for a row
-/// where the column is empty, except `is_null`.
+/// what a write keeps. A nested column takes [`is_null`](Self::is_null) and
+/// [`not_null`](Self::not_null) only. Text and bytes compare by their bytes, the same on every
+/// store. A condition on a column is false for a row where the column is empty, except
+/// `is_null`; [`not`](Self::not) answers every row its filter does not, those included.
 ///
 /// [`TimeSpec`]: super::ColumnKind::TimeSpec
 /// [`Timestamp`]: super::ColumnKind::Timestamp
 ///
-/// [`in_select`](Self::in_select) asks SQL which values a column may hold; a `TimeSpec`, kept
-/// in two columns, is refused there. [`Expr`](super::Expr)'s comparisons compare expressions
-/// over a row, such as a column with [`Expr::now`](super::Expr::now).
+/// [`in_query`](Self::in_query) compares a column with what a [`Query`] answers, read by the
+/// database, so a set of any size is never sent. [`Expr`](super::Expr)'s comparisons compare
+/// expressions over a row, such as a column with [`Expr::now`](super::Expr::now).
 ///
 /// What a filter names is checked against the table before anything is sent: an unknown
 /// column, a value of another kind and `NULL` as a value are `Usage`.
@@ -133,9 +140,40 @@ impl Filter {
         Self(Node::IsNull(column.to_owned()))
     }
 
+    /// Rows whose `column` is not empty.
+    pub fn not_null(column: &str) -> Self {
+        Self(Node::NotNull(column.to_owned()))
+    }
+
     /// Rows whose text `column` starts with `prefix`, compared by bytes, case and all.
     pub fn prefix(column: &str, prefix: &str) -> Self {
         Self(Node::Prefix(column.to_owned(), prefix.to_owned()))
+    }
+
+    /// Rows whose `column` is one of the values `query` answers, read by the database in the
+    /// same statement: no set is sent as parameters, whatever its size.
+    ///
+    /// `query` answers one column, of `column`'s kind (an instant column of the same kind, so a
+    /// [`TimeSpec`](super::ColumnKind::TimeSpec) compares both of its columns). It may read any
+    /// table the store has opened or attached, this one included, and may be ordered and
+    /// limited ("the oldest 100") or compound. Its values join the statement's parameters.
+    ///
+    /// Negated with [`not`](Self::not), it answers the rows whose `column` is none of the
+    /// values; a plain query of one table is then sent as a correlated `NOT EXISTS`. A negated
+    /// `in_query` compares columns that may not be empty, `column` and the query's: `Usage`
+    /// otherwise.
+    pub fn in_query(column: &str, query: Query) -> Self {
+        Self(Node::InQuery(vec![column.to_owned()], Box::new(query)))
+    }
+
+    /// Rows whose `columns`, as a row, are one of the rows `query` answers: SQL `(a, b) IN
+    /// (query)`. `query` answers as many columns, each of the kind of the column at its
+    /// position. As [`in_query`](Self::in_query) otherwise.
+    pub fn tuple_in_query(columns: &[&str], query: Query) -> Self {
+        Self(Node::InQuery(
+            columns.iter().map(|&column| column.to_owned()).collect(),
+            Box::new(query),
+        ))
     }
 
     /// Rows whose `column` is one of the values the query `select` answers: SQL `column IN
@@ -178,24 +216,54 @@ impl Filter {
         Self(Node::Or(Box::new(self.0), Box::new(other.0)))
     }
 
+    /// Rows this filter does not answer: every one where it is false, a row whose column is
+    /// empty included, so `Filter::eq("c", 1).not()` answers the rows whose `c` is empty too.
+    /// The negation of [`Filter::all`] answers nothing and is `Usage`.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "a filter is built, never computed: `!` would read as a Rust boolean"
+    )]
+    pub fn not(self) -> Self {
+        Self(Node::Not(Box::new(self.0)))
+    }
+
     /// Refuses a filter `def` cannot answer, before anything is sent to a store of `dialect`
     /// (`None` for a filter no store runs, such as a partial index's).
     pub(crate) fn check(&self, def: &Def, dialect: Option<Dialect>) -> Result<()> {
-        check(&self.0, def, dialect)
+        check(&self.0, def, dialect, false)
     }
 
     /// Whether the filter has no criteria: [`all`](Self::all), alone or joined only with
     /// itself, or `or`-ed with anything.
     pub(crate) fn is_all(&self) -> bool {
-        fn all(node: &Node) -> bool {
+        is_all(&self.0)
+    }
+
+    /// The queries the filter compares columns with, each once, outermost first.
+    pub(crate) fn queries(&self) -> Vec<&Query> {
+        fn gather<'f>(node: &'f Node, found: &mut Vec<&'f Query>) {
             match node {
-                Node::All => true,
-                Node::And(left, right) => all(left) && all(right),
-                Node::Or(left, right) => all(left) || all(right),
-                _ => false,
+                Node::InQuery(_, query) => found.push(query),
+                Node::Not(inner) => gather(inner, found),
+                Node::And(left, right) | Node::Or(left, right) => {
+                    gather(left, found);
+                    gather(right, found);
+                }
+                _ => {}
             }
         }
-        all(&self.0)
+        let mut found = Vec::new();
+        gather(&self.0, &mut found);
+        found
+    }
+}
+
+fn is_all(node: &Node) -> bool {
+    match node {
+        Node::All => true,
+        Node::And(left, right) => is_all(left) && is_all(right),
+        Node::Or(left, right) => is_all(left) || is_all(right),
+        _ => false,
     }
 }
 
@@ -209,7 +277,8 @@ pub(crate) fn column_kind(def: &Def, name: &str) -> Result<ColumnKind> {
         .ok_or_else(|| Error::usage(format!("table {} has no column {name}", def.name)))
 }
 
-fn check(node: &Node, def: &Def, dialect: Option<Dialect>) -> Result<()> {
+/// `node` checked against `def`; `negated` when an odd number of `not`s stand over it.
+fn check(node: &Node, def: &Def, dialect: Option<Dialect>, negated: bool) -> Result<()> {
     match node {
         Node::All => Ok(()),
         Node::Compare(column, _, value) => check_value(def, column, value),
@@ -219,7 +288,7 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>) -> Result<()> {
                 .iter()
                 .try_for_each(|value| check_value(def, column, value))
         }
-        Node::IsNull(column) => column_kind(def, column).map(|_| ()),
+        Node::IsNull(column) | Node::NotNull(column) => column_kind(def, column).map(|_| ()),
         Node::Prefix(column, _) => match column_kind(def, column)? {
             ColumnKind::Text => Ok(()),
             _ => Err(Error::usage(format!(
@@ -231,7 +300,8 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>) -> Result<()> {
             match column_kind(def, column)? {
                 ColumnKind::Nested => {
                     return Err(Error::usage(format!(
-                        "table {}: a nested column takes is_null only, and {column} is one",
+                        "table {}: a nested column takes is_null and not_null only, and {column} \
+                         is one",
                         def.name
                     )));
                 }
@@ -257,12 +327,71 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>) -> Result<()> {
             }
             Ok(())
         }
+        Node::InQuery(columns, query) => check_in_query(def, columns, query, dialect, negated),
         Node::Expr(_, left, right) => expr::check_compare(def, left, right).map(|_| ()),
+        Node::Not(inner) => {
+            if is_all(inner) {
+                return Err(Error::usage(format!(
+                    "a filter on table {} negates one of no criteria, which answers no row",
+                    def.name
+                )));
+            }
+            check(inner, def, dialect, !negated)
+        }
         Node::And(left, right) | Node::Or(left, right) => {
-            check(left, def, dialect)?;
-            check(right, def, dialect)
+            check(left, def, dialect, negated)?;
+            check(right, def, dialect, negated)
         }
     }
+}
+
+/// Refuses `columns` of `def` compared with what `query` answers, unless they match one for
+/// one; negated, none of them may be empty.
+fn check_in_query(
+    def: &Def,
+    columns: &[String],
+    query: &Query,
+    dialect: Option<Dialect>,
+    negated: bool,
+) -> Result<()> {
+    if columns.is_empty() {
+        return Err(Error::usage(format!(
+            "table {}: a tuple_in_query names no column",
+            def.name
+        )));
+    }
+    let outputs = query.check(dialect)?;
+    if outputs.len() != columns.len() {
+        return Err(Error::usage(format!(
+            "table {}: {} columns are compared with a query of {}",
+            def.name,
+            columns.len(),
+            outputs.len()
+        )));
+    }
+    for (column, output) in columns.iter().zip(&outputs) {
+        let kind = column_kind(def, column)?;
+        if kind == ColumnKind::Nested {
+            return Err(Error::usage(format!(
+                "table {}: a nested column takes is_null and not_null only, and {column} is one",
+                def.name
+            )));
+        }
+        if kind != output.kind {
+            return Err(Error::usage(format!(
+                "table {}: column {column} holds {kind:?}, and the query's column {} holds {:?}",
+                def.name, output.name, output.kind
+            )));
+        }
+        if negated && (nullable(def, column) || output.nullable) {
+            return Err(Error::usage(format!(
+                "table {}: a negated in_query compares columns that may not be empty, and \
+                 {column} or the query's column {} may be",
+                def.name, output.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_parameters(def: &Def, found: &[clause::Parameter], given: usize) -> Result<()> {
@@ -312,7 +441,7 @@ fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
             "table {}: {column} cannot be compared with that value: {}",
             def.name,
             match kind {
-                ColumnKind::Nested => "a nested column takes is_null only",
+                ColumnKind::Nested => "a nested column takes is_null and not_null only",
                 ColumnKind::Timestamp | ColumnKind::TimeSpec => {
                     "give a Timestamp or RFC 3339 text: an instant column takes an instant, never \
                      a number"
@@ -320,54 +449,5 @@ fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
                 _ => "it is of another kind",
             }
         )))
-    }
-}
-
-/// The order of the rows a query answers: columns, each ascending or descending, then the key
-/// ascending, so the order is the same every time. An empty column comes first ascending and
-/// last descending.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[must_use]
-pub struct Order(pub(crate) Vec<(String, bool)>);
-
-impl Order {
-    /// By key, ascending.
-    pub fn by_key() -> Self {
-        Self(Vec::new())
-    }
-
-    /// By `column`, ascending.
-    pub fn asc(column: &str) -> Self {
-        Self::by_key().then_asc(column)
-    }
-
-    /// By `column`, descending.
-    pub fn desc(column: &str) -> Self {
-        Self::by_key().then_desc(column)
-    }
-
-    /// Then by `column`, ascending.
-    pub fn then_asc(mut self, column: &str) -> Self {
-        self.0.push((column.to_owned(), false));
-        self
-    }
-
-    /// Then by `column`, descending.
-    pub fn then_desc(mut self, column: &str) -> Self {
-        self.0.push((column.to_owned(), true));
-        self
-    }
-
-    /// Refuses an order `def` cannot sort by, before anything is sent.
-    pub(crate) fn check(&self, def: &Def) -> Result<()> {
-        for (column, _) in &self.0 {
-            if column_kind(def, column)? == ColumnKind::Nested {
-                return Err(Error::usage(format!(
-                    "table {}: nested column {column} has no order",
-                    def.name
-                )));
-            }
-        }
-        Ok(())
     }
 }

@@ -11,9 +11,12 @@ use guatiao::schema::SchemaRef;
 use guatiao::{FromValue, List, Map, MapError, Schema, Timestamp, ToValue};
 
 mod instants;
+mod queries;
 mod writes;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use instants::*;
+#[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
+pub use queries::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use writes::*;
 

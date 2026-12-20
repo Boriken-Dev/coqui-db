@@ -16,11 +16,15 @@ mod expr;
 mod filter;
 mod flat;
 mod instant;
+mod order;
 mod plan;
+mod query;
 mod row;
 mod schema;
 mod table;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod cell;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod copy;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -30,13 +34,19 @@ mod render;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod retire;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod select;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod sql;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod store;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use cell::{Cell, Cells};
 pub use expr::Expr;
-pub use filter::{Filter, Order};
+pub use filter::Filter;
 pub use instant::floor_microseconds;
+pub use order::Order;
+pub use query::Query;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use retire::{Retire, Retired};
 pub use schema::{RecordSchema, RecordSchemaBuilder, Step};

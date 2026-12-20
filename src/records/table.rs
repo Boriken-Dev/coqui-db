@@ -623,7 +623,8 @@ impl<T> Table<T> {
     ///
     /// `only` is a filter of this table as [`Filter`] describes it, written into the index as
     /// SQL with its values in place (a number that is not finite is refused);
-    /// [`Filter::in_select`] is refused. Each store reads it its own way, so a query uses the
+    /// a filter comparing with a query ([`Filter::in_query`], [`Filter::in_select`]) is
+    /// refused. Each store reads it its own way, so a query uses the
     /// index when its own conditions name the same columns and values (SQLite asks that they
     /// appear in the query as they do in `only`). The index's name holds a hash of `only`:
     /// changing it makes another index, for a step to add.
@@ -827,6 +828,8 @@ fn fixed(node: &Node) -> core::result::Result<(), String> {
     };
     match node {
         Node::InSelect(..) => Err("an in_select filter is refused".to_owned()),
+        Node::InQuery(..) => Err("an in_query filter is refused".to_owned()),
+        Node::Not(inner) => fixed(inner),
         Node::Compare(_, _, value) => writable(value),
         Node::In(_, values) => values.iter().try_for_each(writable),
         Node::Prefix(_, prefix) => writable(&Value::from(prefix.as_str())),
@@ -835,7 +838,7 @@ fn fixed(node: &Node) -> core::result::Result<(), String> {
             fixed(right)
         }
         Node::Expr(..) => Err("an expression is refused".to_owned()),
-        Node::All | Node::IsNull(_) => Ok(()),
+        Node::All | Node::IsNull(_) | Node::NotNull(_) => Ok(()),
     }
 }
 
