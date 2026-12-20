@@ -421,6 +421,13 @@ mod tests {
         let wrong = Query::table(&events()).filter(Filter::in_query("kind", items("t")));
         assert!(refused(wrong).contains("holds Text"));
         assert!(refused(items("a").filter(Filter::all().not())).contains("no criteria"));
+        // A compound answers under its left side's names: the refusal names the side's column
+        // that may be empty.
+        let sides = Query::table(&events())
+            .columns(&["id"])
+            .union(Query::table(&events()).columns(&["score"]));
+        let either = refused(Query::table(&events()).filter(Filter::in_query("id", sides).not()));
+        assert!(either.contains("score"), "{either}");
     }
 
     #[test]

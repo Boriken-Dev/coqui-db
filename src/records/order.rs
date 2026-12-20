@@ -43,6 +43,16 @@ pub(crate) struct Key {
 }
 
 impl Key {
+    /// A key whose empty values come first or not: kept only where that is not the default for
+    /// its direction, so two keys that sort alike are equal.
+    fn placed(by: By, descending: bool, first: bool) -> Self {
+        Self {
+            by,
+            descending,
+            empty: (first == descending).then_some(first),
+        }
+    }
+
     /// Whether empty values come first: as said, else first ascending and last descending.
     pub(crate) fn empty_first(&self) -> bool {
         self.empty.unwrap_or(!self.descending)
@@ -145,17 +155,13 @@ impl Order {
     }
 
     /// The reverse of this order: every key's direction and empty placement turned around, and
-    /// the key columns added at the end descending.
+    /// the key columns added at the end descending. Reversed twice, it equals this order.
     pub fn reversed(&self) -> Self {
         Self {
             keys: self
                 .keys
                 .iter()
-                .map(|key| Key {
-                    by: key.by.clone(),
-                    descending: !key.descending,
-                    empty: Some(!key.empty_first()),
-                })
+                .map(|key| Key::placed(key.by.clone(), !key.descending, !key.empty_first()))
                 .collect(),
             tie_descending: !self.tie_descending,
         }
@@ -172,7 +178,7 @@ impl Order {
 
     fn placed(mut self, first: bool) -> Self {
         if let Some(key) = self.keys.last_mut() {
-            key.empty = Some(first);
+            *key = Key::placed(key.by.clone(), key.descending, first);
         }
         self
     }
@@ -319,5 +325,20 @@ mod tests {
         assert_eq!(Order::asc_by(Expr::column("a")), Order::asc("a"));
         let real = Order::asc_by(Expr::column("a").add(Expr::value(f64::NAN)));
         assert_eq!(real, real.clone(), "an order equals itself");
+        for order in [
+            Order::by_key(),
+            Order::asc("a"),
+            Order::desc("a").then_asc("b").empty_first(),
+            Order::desc("a").empty_last(),
+            Order::asc_by(Expr::column("a").add(Expr::value(1))).empty_last(),
+            real,
+        ] {
+            assert_eq!(order.reversed().reversed(), order, "{order:?}");
+        }
+        assert_eq!(
+            Order::desc("a").empty_last(),
+            Order::desc("a"),
+            "a placement that is the default is no placement"
+        );
     }
 }

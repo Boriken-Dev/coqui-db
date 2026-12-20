@@ -763,7 +763,8 @@ the store has opened or attached, be ordered and limited, or be compound. Negate
 one table (no set operation, `distinct`, limit or offset) is sent as `NOT EXISTS (SELECT 1 FROM t2 AS
 s1 WHERE … AND s1."c2" = "t"."c")`, an anti-join on both stores; any other as `(… IN (…)) IS NOT TRUE`.
 A negated `in_query` compares columns that may not be empty, the outer and the query's (`Usage`
-otherwise), so it answers what `NOT IN` would.
+otherwise, naming the column that may be: of a compound query, the side's), so it answers what
+`NOT IN` would.
 
 `past(order, cursor)` and `at_or_past` are keyset cursors. `cursor` holds a row's values of the
 order's columns, in order, then of the key columns the order does not name; every one of them may
@@ -773,7 +774,8 @@ an index on those columns serves on both stores (SQLite `SEARCH … USING INDEX`
 `Index Cond` on the `ROW`); mixed directions expand it, `a < $1 OR (a = $1 AND (b > $2 OR …))`. A
 `TimeSpec` is its two columns; a `Timestamp` value finer than a microsecond ends the comparison at
 its floor (`> floor` ascending, `<= floor` descending), so it keeps its meaning against what is
-stored. The page before is `past` in `order.reversed()`, read in that order and turned around.
+stored. The page before is `past` in `order.reversed()`, read in that order and turned around
+(reversed twice, an order is equal to itself).
 A feed of changes is ordered by `REVISION`: an index naming it (`index(&["to", REVISION, "id"])`,
 `index(&[REVISION, "id"])`, or in `index_where` or `unique`) serves
 `eq("to", x).and(past(&Order::asc(REVISION), &[rev, id]))` ordered by revision (SQLite `SEARCH …

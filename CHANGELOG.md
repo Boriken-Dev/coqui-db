@@ -170,6 +170,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   adoption once the revision column is added, and carried by a `copy`. Naming it was refused as a
   column the table lacks.
 
+- Records: a negated `in_query` of a compound query whose side may answer an empty value is refused
+  naming that side's column; it named the first side's. `Order::reversed` twice is equal to the
+  order (`==`), as an explicit placement that is the default for its direction is none.
+
 - Records: a copy reads a double of Unix seconds to its nearest microsecond exactly, from the
   double's mantissa and exponent, a tie going to the even microsecond as PostgreSQL's
   `to_timestamp` rounds one. Within about 8192 s of 1970 a double a hair from half a microsecond

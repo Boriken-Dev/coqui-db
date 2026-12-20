@@ -436,11 +436,18 @@ fn check_in_query(
                 def.name, output.name, output.kind
             )));
         }
-        if negated && (nullable(def, column) || output.nullable) {
+        if negated && nullable(def, column) {
             return Err(Error::usage(format!(
                 "table {}: a negated in_query compares columns that may not be empty, and \
-                 {column} or the query's column {} may be",
-                def.name, output.name
+                 {column} may be",
+                def.name
+            )));
+        }
+        if let (true, Some(empty)) = (negated, &output.empty) {
+            return Err(Error::usage(format!(
+                "table {}: a negated in_query compares columns that may not be empty, and the \
+                 query's column {empty} may be",
+                def.name
             )));
         }
     }

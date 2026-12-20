@@ -104,7 +104,8 @@ impl fmt::Debug for Select {
 pub(crate) struct Output {
     pub(crate) name: String,
     pub(crate) kind: ColumnKind,
-    pub(crate) nullable: bool,
+    /// The column of a side that may be empty, by its own name, or `None` when none may be.
+    pub(crate) empty: Option<String>,
 }
 
 impl Select {
@@ -152,7 +153,7 @@ impl Select {
                 )));
             }
             outputs.push(Output {
-                nullable: nullable(def, &name),
+                empty: nullable(def, &name).then(|| name.clone()),
                 name,
                 kind,
             });
@@ -306,7 +307,9 @@ impl Query {
                             position + 1
                         )));
                     }
-                    output.nullable |= other.nullable;
+                    if output.empty.is_none() {
+                        output.empty.clone_from(&other.empty);
+                    }
                 }
                 if let Some(order) = &self.order {
                     let names: Vec<String> =
