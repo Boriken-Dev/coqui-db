@@ -6,7 +6,8 @@
 //! groups with each aggregate as a column of their own, and the answer over those columns.
 //! Pure: a query in, its levels out, so the text of each is written by name and a `GROUP BY`
 //! never repeats an expression (PostgreSQL tells `$1` from `$5`, and reads a name as an input
-//! column before an output one).
+//! column before an output one). A read with running sums is checked here too: the rows with
+//! each sum a column, and the answer over them.
 
 #![cfg_attr(
     not(any(feature = "sqlite", feature = "postgres")),
@@ -80,13 +81,237 @@ fn node_has_aggregate(node: &Node) -> bool {
 /// Whether a read of one table is grouped: it names a grouping, or answers or filters by an
 /// aggregate.
 pub(crate) fn is_grouped(select: &Select) -> bool {
-    select.group.is_some()
-        || select.having.is_some()
+    !is_windowed(select)
+        && (select.group.is_some()
+            || select.having.is_some()
+            || select
+                .exprs
+                .iter()
+                .flatten()
+                .any(|expr| has_aggregate(&expr.0)))
+}
+
+/// Whether `term` holds a running sum.
+fn has_window(term: &Term) -> bool {
+    let mut found = false;
+    term.visit(&mut |term| found |= matches!(term, Term::RunningSum(..)));
+    found
+}
+
+fn node_has_window(node: &Node) -> bool {
+    match node {
+        Node::Expr(_, left, right) => has_window(left) || has_window(right),
+        Node::Not(inner) => node_has_window(inner),
+        Node::And(left, right) | Node::Or(left, right) => {
+            node_has_window(left) || node_has_window(right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a read of one table answers or filters by a running sum.
+pub(crate) fn is_windowed(select: &Select) -> bool {
+    select
+        .exprs
+        .iter()
+        .flatten()
+        .any(|expr| has_window(&expr.0))
         || select
-            .exprs
-            .iter()
-            .flatten()
-            .any(|expr| has_aggregate(&expr.0))
+            .having
+            .as_ref()
+            .is_some_and(|having| node_has_window(&having.0))
+}
+
+/// A read of one table with running sums, as two levels: the rows the filter keeps, each sum
+/// a column of them, and the answer over those columns.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Windowed {
+    pub(crate) windows: Vec<Window>,
+    /// The table with each sum a column, keyed as the table is.
+    pub(crate) answer: Def,
+    pub(crate) items: Vec<(String, Term)>,
+    pub(crate) having: Option<Filter>,
+    pub(crate) order: Option<Order>,
+    pub(crate) outputs: Vec<Output>,
+}
+
+/// A running sum answered as a column of the rows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Window {
+    pub(crate) name: String,
+    pub(crate) column: String,
+    pub(crate) order: Order,
+    pub(crate) kind: ColumnKind,
+}
+
+/// The prefix of the name of a running sum's column the caller did not name.
+const WINDOW: &str = "coqui_db_w";
+
+/// The levels of a read of `def` with running sums, checked before anything is sent to a store
+/// of `dialect`, in `order` when it has one.
+pub(crate) fn windowed(
+    select: &Select,
+    def: &Def,
+    order: Option<&Order>,
+    dialect: Option<Dialect>,
+) -> Result<Windowed> {
+    let aggregates = select
+        .exprs
+        .iter()
+        .flatten()
+        .any(|expr| has_aggregate(&expr.0))
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|having| node_has_aggregate(&having.0));
+    if select.group.is_some() || aggregates {
+        return Err(refused(
+            def,
+            "a query is grouped or sums over an order, never both",
+        ));
+    }
+    if select.distinct {
+        return Err(refused(
+            def,
+            "a query summing over an order takes no distinct",
+        ));
+    }
+    let mut windows = Vec::new();
+    let mut items = Vec::new();
+    for (name, term) in select.items(def) {
+        let term = match &term {
+            Term::Named(inner, named) if matches!(**inner, Term::RunningSum(..)) => Term::Named(
+                Box::new(lift_window(def, inner, Some(named), &mut windows)?),
+                named.clone(),
+            ),
+            term => lift_window(def, term, None, &mut windows)?,
+        };
+        items.push((name, term));
+    }
+    let having = match &select.having {
+        Some(having) => Some(Filter(lift_window_node(def, &having.0, &mut windows)?)),
+        None => None,
+    };
+    let order = match order {
+        Some(order) => {
+            let mut lifted = order.clone();
+            for key in &mut lifted.keys {
+                if let By::Expr(Sortable(term)) = &key.by {
+                    key.by = match lift_window(def, term, None, &mut windows)? {
+                        Term::Column(name) => By::Column(name),
+                        term => By::Expr(Sortable(term)),
+                    };
+                }
+            }
+            Some(lifted)
+        }
+        None => None,
+    };
+    let mut answer = def.clone();
+    for window in &windows {
+        if is_table_column(def, &window.name) {
+            return Err(refused(
+                def,
+                format!(
+                    "a running sum is named {}, a column of the table",
+                    window.name
+                ),
+            ));
+        }
+        let nullable = super::order::nullable(def, &window.column);
+        answer
+            .columns
+            .push(made(&window.name, window.kind, nullable));
+    }
+    let mut outputs = Vec::with_capacity(items.len());
+    for (name, term) in &items {
+        let (lowered, nullable) = expr::check_output(&answer, term)?;
+        if outputs.iter().any(|output: &Output| output.name == *name) {
+            return Err(refused(def, format!("a query answers column {name} twice")));
+        }
+        outputs.push(Output {
+            kind: expr::output_kind(&lowered),
+            empty: nullable.then(|| name.clone()),
+            name: name.clone(),
+        });
+    }
+    if outputs.is_empty() {
+        return Err(refused(def, "a query answers no column"));
+    }
+    if let Some(having) = &having {
+        having.check(&answer, dialect)?;
+    }
+    if let Some(order) = &order {
+        order.check(&answer)?;
+    }
+    Ok(Windowed {
+        windows,
+        answer,
+        items,
+        having,
+        order,
+        outputs,
+    })
+}
+
+/// `term` with each running sum in it the column that answers it, `named` naming the column of
+/// one standing alone.
+fn lift_window(
+    def: &Def,
+    term: &Term,
+    named: Option<&str>,
+    windows: &mut Vec<Window>,
+) -> Result<Term> {
+    let Term::RunningSum(column, order) = term else {
+        return term.map(&mut |inner| lift_window(def, inner, None, windows));
+    };
+    if let Some(found) = windows
+        .iter()
+        .find(|window| window.column == *column && window.order == **order)
+    {
+        return Ok(Term::Column(found.name.clone()));
+    }
+    let kind = super::filter::column_kind(def, column)?;
+    if !matches!(kind, ColumnKind::Int | ColumnKind::Real) || column == REVISION {
+        return Err(refused(
+            def,
+            format!("running_sum takes a number column, and {column} is {kind:?}"),
+        ));
+    }
+    order.check(def)?;
+    order.cursor_keys(def)?;
+    let taken = |name: &str| windows.iter().any(|window| window.name == name);
+    let name = match named {
+        Some(name) if !taken(name) => name.to_owned(),
+        _ => format!("{WINDOW}{}", windows.len() + 1),
+    };
+    windows.push(Window {
+        name: name.clone(),
+        column: column.clone(),
+        order: (**order).clone(),
+        kind,
+    });
+    Ok(Term::Column(name))
+}
+
+fn lift_window_node(def: &Def, node: &Node, windows: &mut Vec<Window>) -> Result<Node> {
+    Ok(match node {
+        Node::Expr(op, left, right) => Node::Expr(
+            *op,
+            lift_window(def, left, None, windows)?,
+            lift_window(def, right, None, windows)?,
+        ),
+        Node::Not(inner) => Node::Not(Box::new(lift_window_node(def, inner, windows)?)),
+        Node::And(left, right) => Node::And(
+            Box::new(lift_window_node(def, left, windows)?),
+            Box::new(lift_window_node(def, right, windows)?),
+        ),
+        Node::Or(left, right) => Node::Or(
+            Box::new(lift_window_node(def, left, windows)?),
+            Box::new(lift_window_node(def, right, windows)?),
+        ),
+        other => other.clone(),
+    })
 }
 
 /// The levels of a grouped read of `def`, checked before anything is sent to a store of

@@ -5,9 +5,9 @@
 //! The text of a checked [`Query`], per store: a read of one table, or a set operation whose
 //! text depends on neither store's precedence. Pure: a query and a dialect in, a statement out.
 
-use super::expr::{self, Aggregate, Kind, Lowered, Render};
+use super::expr::{self, Aggregate, Kind, Lowered, Render, Term};
 use super::filter::column_kind;
-use super::group::{self, Grouped, Lifted};
+use super::group::{self, Lifted};
 use super::instant;
 use super::order::Order;
 use super::plan::{Param, Statement};
@@ -132,6 +132,9 @@ fn body(query: &Query, text: &mut Text<'_>, top: bool) -> String {
             let Ok(def) = select.def() else {
                 return "SELECT NULL WHERE 1 = 0".to_owned();
             };
+            if group::is_windowed(select) {
+                return windowed_body(query, select, def, text, top);
+            }
             if group::is_grouped(select) {
                 return grouped_body(query, select, def, text, top);
             }
@@ -236,7 +239,7 @@ fn grouped_body(
         groups.push_str(&keys.join(", "));
     }
     let groups_alias = text.alias();
-    let outputs = answer_list(&grouped, text);
+    let outputs = answer_list(&grouped.answer, &grouped.items, text);
     let having = match &grouped.having {
         Some(having) => render::condition_in(
             &grouped.answer,
@@ -263,16 +266,78 @@ fn grouped_body(
     sql
 }
 
-/// What a grouped read answers, each over the columns of its groups, as `text` reads them.
-fn answer_list(grouped: &Grouped, text: &mut Text<'_>) -> Vec<String> {
+/// A checked read of `def` with running sums, in two levels: the rows the filter keeps, each
+/// sum a column named, its frame written out so no store's default decides it; and the
+/// answer, filtered by `having` and ordered by those names.
+fn windowed_body(
+    query: &Query,
+    select: &Select,
+    def: &Def,
+    text: &mut Text<'_>,
+    top: bool,
+) -> String {
+    let dialect = text.dialect;
+    let Ok(windowed) = group::windowed(select, def, query.order.as_ref(), Some(dialect)) else {
+        return "SELECT NULL WHERE 1 = 0".to_owned();
+    };
+    let mut row_items = vec!["*".to_owned()];
+    for window in &windowed.windows {
+        let terms = render::sorted(def, &window.order, dialect, text.params);
+        let sum = format!(
+            "sum({}) OVER (ORDER BY {} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+            quote(&window.column),
+            render::order_by(&terms)
+        );
+        let sum = match (dialect, window.kind) {
+            (Dialect::Postgres, ColumnKind::Int) => format!("({sum})::int8"),
+            (Dialect::Sqlite, ColumnKind::Real) => format!("CAST({sum} AS REAL)"),
+            _ => sum,
+        };
+        row_items.push(format!("{sum} AS {}", quote(&window.name)));
+    }
+    let condition = render::condition(def, &select.filter.0, dialect, text.params);
+    let rows = format!(
+        "SELECT {} FROM {} WHERE {condition}",
+        row_items.join(", "),
+        quote(&def.name)
+    );
+    let rows_alias = text.alias();
+    let outputs = answer_list(&windowed.answer, &windowed.items, text);
+    let having = match &windowed.having {
+        Some(having) => render::condition_in(
+            &windowed.answer,
+            &having.0,
+            dialect,
+            text.params,
+            &rows_alias,
+        ),
+        None => "1 = 1".to_owned(),
+    };
+    let mut sql = format!(
+        "SELECT {} FROM ({rows}) AS {rows_alias} WHERE {having}",
+        outputs.join(", ")
+    );
+    let order = windowed.order.clone().or_else(|| top.then(Order::default));
+    if let Some(order) = order {
+        let terms = render::sorted(&windowed.answer, &order, dialect, text.params);
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&render::order_by(&terms));
+    }
+    sql.push_str(&paging(query, text));
+    sql
+}
+
+/// What a grouped or windowed read answers, each item over the columns of `answer`, as `text`
+/// reads them.
+fn answer_list(answer: &Def, items: &[(String, Term)], text: &mut Text<'_>) -> Vec<String> {
     let mut columns = Vec::new();
-    for (_, term) in &grouped.items {
-        let Ok((lowered, _)) = expr::check_output(&grouped.answer, term) else {
+    for (_, term) in items {
+        let Ok((lowered, _)) = expr::check_output(answer, term) else {
             continue;
         };
         match &lowered {
             Lowered::Column(name, _) => {
-                columns.extend(answered(&grouped.answer, name, text.read, text.dialect));
+                columns.extend(answered(answer, name, text.read, text.dialect));
             }
             _ => {
                 let mut render = Render {
@@ -1174,5 +1239,99 @@ mod tests {
         let unrevised = grouped().select([col(crate::records::REVISION), Expr::count()]);
         assert!(refused(unrevised).contains("coqui_db_revision is neither grouped"));
         assert!(refused(items("a").union(items("b")).group_by(&["item"])).contains("sides"));
+    }
+
+    #[test]
+    fn a_running_sum_writes_its_frame_and_breaks_ties_by_the_key() {
+        let col = Expr::column;
+        let newest = Order::desc("at");
+        let before = Expr::running_sum("score", &newest).sub(col("score"));
+        let fitting = Query::table(&events())
+            .columns(&["id", "kind"])
+            .filter(Filter::eq("kind", "talk"))
+            .having(before.lt(Expr::value(100)))
+            .order(Order::asc("at"));
+        let outputs = fitting
+            .check(Some(Dialect::Postgres))
+            .expect("the query checks");
+        assert_eq!(outputs.len(), 2);
+        // The frame is written out, and the order of the sum ends with the key it does not
+        // name, so tied instants are summed in one order on every store.
+        assert_eq!(
+            select(&fitting, Dialect::Sqlite).sql,
+            "SELECT \"id\", \"kind\" FROM (SELECT *, sum(\"score\") OVER (ORDER BY \"at\" DESC, \
+             \"at_nsec\" DESC, \"id\" ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS \
+             \"coqui_db_w1\" FROM \"events\" WHERE \"kind\" = $1) AS s1 WHERE (\"coqui_db_w1\" - \
+             \"score\") < $2 ORDER BY \"at\" ASC, \"at_nsec\" ASC, \"id\" ASC"
+        );
+        assert_eq!(
+            select(&fitting, Dialect::Postgres).sql,
+            "SELECT \"id\", \"kind\" FROM (SELECT *, (sum(\"score\") OVER (ORDER BY \"at\" DESC, \
+             \"at_nsec\" DESC, \"id\" ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT \
+             ROW))::int8 AS \"coqui_db_w1\" FROM \"events\" WHERE \"kind\" = $1) AS s1 WHERE \
+             (\"coqui_db_w1\" - \"score\") < $2::int8 ORDER BY \"at\" ASC, \"at_nsec\" ASC, \
+             \"id\" ASC"
+        );
+        // Answered under its name, the key named descending in the order of the sum.
+        let shown = Query::table(&events()).select([
+            col("id"),
+            Expr::running_sum("id", &Order::desc("at").then_desc("id")).named("total"),
+        ]);
+        let outputs = shown
+            .check(Some(Dialect::Sqlite))
+            .expect("the query checks");
+        assert_eq!(
+            (
+                outputs[1].name.as_str(),
+                outputs[1].kind,
+                outputs[1].empty.is_some()
+            ),
+            ("total", ColumnKind::Int, false)
+        );
+        assert_eq!(
+            sent(&shown, Dialect::Sqlite).0,
+            "SELECT \"id\", \"total\" FROM (SELECT *, sum(\"id\") OVER (ORDER BY \"at\" DESC, \
+             \"at_nsec\" DESC, \"id\" DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS \
+             \"total\" FROM \"events\" WHERE 1 = 1) AS s1 WHERE 1 = 1 ORDER BY \"id\" ASC"
+        );
+        let refused = |query: Query| query.check(Some(Dialect::Sqlite)).unwrap_err().to_string();
+        let sum = || Expr::running_sum("id", &Order::desc("at"));
+        assert!(
+            refused(Query::table(&events()).filter(sum().gt(Expr::value(1))))
+                .contains("running_sum stands only")
+        );
+        assert!(
+            refused(
+                Query::table(&events())
+                    .select([col("kind"), sum()])
+                    .group_by(&["kind"])
+            )
+            .contains("grouped or sums over an order, never both")
+        );
+        assert!(
+            refused(Query::table(&events()).select([sum(), Expr::count()])).contains("never both")
+        );
+        assert!(refused(Query::table(&events()).select([sum()]).distinct()).contains("distinct"));
+        assert!(
+            refused(Query::table(&events()).select([Expr::running_sum("kind", &newest)]))
+                .contains("running_sum takes a number column")
+        );
+        assert!(
+            refused(
+                Query::table(&events()).select([Expr::running_sum("id", &Order::asc("score"))])
+            )
+            .contains("a cursor's columns may not be empty")
+        );
+        assert!(
+            refused(Query::table(&events()).select([Expr::running_sum(
+                "id",
+                &Order::asc_by(col("id").add(Expr::value(1)))
+            )]))
+            .contains("sorts by an expression")
+        );
+        assert!(
+            refused(Query::table(&events()).select([sum().named("kind")]))
+                .contains("named kind, a column of the table")
+        );
     }
 }

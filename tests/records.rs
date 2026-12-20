@@ -38,6 +38,7 @@ on_each_store!(
     a_sweep_deletes_old_groups_but_those_held_elsewhere,
     separate_reads_in_one_read_transaction_see_one_snapshot,
     a_grouped_query_composes_like_any_query,
+    a_running_sum_reads_and_prunes_within_a_budget,
     a_set_operation_answers_by_its_method_chain,
     a_search_of_all_any_and_not_terms_is_one_query,
     in_query_compares_with_what_a_query_answers,

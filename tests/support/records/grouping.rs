@@ -1356,3 +1356,201 @@ pub fn a_grouped_query_composes_like_any_query(maker: &dyn Maker) {
     assert_eq!(second, [("d".to_owned(), 2), ("c".to_owned(), 1)]);
     assert!(page(Some((1, "c"))).is_empty());
 }
+
+/// The lines of `conversation` in `rows` that fit in `budget` bytes counted from the newest,
+/// newest first by instant then by `id` (descending when `id_descending`), as Rust works it
+/// out: a line fits when the bytes of the lines after it, without its own, are below the budget.
+fn fitting(rows: &[Logged], conversation: &str, budget: i64, id_descending: bool) -> Vec<i64> {
+    let mut lines: Vec<&Logged> = rows
+        .iter()
+        .filter(|row| row.conversation == conversation)
+        .collect();
+    lines.sort_by(|a, b| {
+        b.at.cmp(&a.at).then(if id_descending {
+            b.id.cmp(&a.id)
+        } else {
+            a.id.cmp(&b.id)
+        })
+    });
+    let mut total = 0;
+    let mut kept = Vec::new();
+    for line in lines {
+        total += line.bytes;
+        if total - line.bytes < budget {
+            kept.push(line.id);
+        }
+    }
+    kept
+}
+
+/// The latest lines of a conversation within a budget of bytes, read and pruned by a running
+/// sum, against Rust over random rows whose instants tie.
+pub fn a_running_sum_reads_and_prunes_within_a_budget(maker: &dyn Maker) {
+    let log = Table::new::<Logged>("log").key(&["id"]);
+    let table = readings();
+    let schema = RecordSchema::builder("test", 1)
+        .table(&log)
+        .table(&table)
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).unwrap();
+    let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+    // Few instants, so many lines share one; some share its second but not its nanoseconds.
+    let instants = [
+        at(100, 0),
+        at(100, 1),
+        at(100, 999_999_999),
+        at(101, 0),
+        at(-1, 500),
+        at(5, 0),
+    ];
+    let rows: Vec<Logged> = (1..=120)
+        .map(|id| {
+            logged(
+                id,
+                ["c1", "c2"][usize::try_from(rng.below(2)).unwrap()],
+                "p",
+                instants[usize::try_from(rng.below(6)).unwrap()],
+                rng.range(1, 60),
+            )
+        })
+        .collect();
+    put_all(&store, &log, &rows);
+    let col = Expr::column;
+    // Newest first, and whether ties go to the greater id: named, added ascending, or added
+    // descending by turning an order around.
+    let newest = |variant: usize| match variant {
+        0 => (Order::desc("at").then_desc("id"), true),
+        1 => (Order::desc("at"), false),
+        _ => (Order::asc("at").reversed(), true),
+    };
+    let window = |conversation: &str, budget: i64, variant: usize, fits: bool| {
+        let before = Expr::running_sum("bytes", &newest(variant).0).sub(col("bytes"));
+        let budget = Expr::value(budget);
+        Query::table(&log)
+            .columns(&["id"])
+            .filter(Filter::eq("conversation", conversation))
+            .having(if fits {
+                before.lt(budget)
+            } else {
+                before.ge(budget)
+            })
+    };
+    let ids = |query: Query| -> Vec<i64> {
+        store
+            .read(|tx| tx.select::<(i64,)>(&query))
+            .unwrap()
+            .into_iter()
+            .map(|row| row.0)
+            .collect()
+    };
+    let mut cut_between_ties = false;
+    for budget in [0, 1, 30, 100, 250, 400, 777, 1_000, 5_000] {
+        for variant in 0..3 {
+            let id_descending = newest(variant).1;
+            for conversation in ["c1", "c2"] {
+                let mut expected = fitting(&rows, conversation, budget, id_descending);
+                let kept: std::collections::BTreeSet<i64> = expected.iter().copied().collect();
+                let dropped: Vec<&Logged> = rows
+                    .iter()
+                    .filter(|row| row.conversation == conversation && !kept.contains(&row.id))
+                    .collect();
+                cut_between_ties |= dropped.iter().any(|row| {
+                    rows.iter()
+                        .any(|other| kept.contains(&other.id) && other.at == row.at)
+                });
+                // Oldest first: by instant, then by id.
+                expected.sort_by_key(|id| {
+                    let row = rows.iter().find(|row| row.id == *id).unwrap();
+                    (row.at, row.id)
+                });
+                let before = statements(&store);
+                let read = ids(window(conversation, budget, variant, true).order(Order::asc("at")));
+                assert_eq!(statements(&store) - before, 1, "one statement");
+                assert_eq!(
+                    read, expected,
+                    "{conversation} within {budget}, order {variant}"
+                );
+            }
+        }
+    }
+    assert!(
+        cut_between_ties,
+        "a budget falls between lines of one instant"
+    );
+    // The sums themselves, answered: the running total in the order of the sum.
+    let totals: Vec<(i64, i64)> = store
+        .read(|tx| {
+            tx.select(
+                &Query::table(&log)
+                    .select([
+                        col("id"),
+                        Expr::running_sum("bytes", &newest(0).0).named("total"),
+                    ])
+                    .filter(Filter::eq("conversation", "c1"))
+                    .order(Order::desc("total")),
+            )
+        })
+        .unwrap();
+    let mut lines: Vec<&Logged> = rows.iter().filter(|row| row.conversation == "c1").collect();
+    lines.sort_by(|a, b| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
+    let mut total = 0;
+    let mut expected: Vec<(i64, i64)> = lines
+        .into_iter()
+        .map(|line| {
+            total += line.bytes;
+            (line.id, total)
+        })
+        .collect();
+    expected.reverse();
+    assert_eq!(totals, expected);
+    // Pruning: removes what is past the budget, by the key of each line.
+    for (budget, variant) in [(300, 0), (120, 1), (200, 2), (0, 0)] {
+        let id_descending = newest(variant).1;
+        let gone = store
+            .write(|tx| {
+                tx.delete_where(
+                    &log,
+                    &Filter::in_query("id", window("c2", budget, variant, false)),
+                )
+            })
+            .unwrap();
+        let mut kept = fitting(&rows, "c2", budget, id_descending);
+        kept.sort_unstable();
+        let left = ids(Query::table(&log)
+            .columns(&["id"])
+            .filter(Filter::eq("conversation", "c2")));
+        let all = rows.iter().filter(|row| row.conversation == "c2").count();
+        assert_eq!(left, kept, "c2 pruned to {budget}, order {variant}");
+        assert_eq!(usize::try_from(gone).unwrap(), all - kept.len());
+        // c1 is untouched; the rows return for the next budget.
+        assert_eq!(
+            ids(Query::table(&log)
+                .columns(&["id"])
+                .filter(Filter::eq("conversation", "c1")))
+            .len(),
+            rows.iter().filter(|row| row.conversation == "c1").count()
+        );
+        put_all(&store, &log, &rows);
+    }
+    // A running sum of numbers is a number on every store.
+    put_all(
+        &store,
+        &table,
+        &[
+            reading(1, "a", 0, -3.5, None, ""),
+            reading(2, "a", 0, 3.5, None, ""),
+            reading(3, "a", 0, -0.5, None, ""),
+            reading(4, "a", 0, 2.0, None, ""),
+        ],
+    );
+    let quarters: Vec<(i64, f64)> = store
+        .read(|tx| {
+            tx.select(
+                &Query::table(&table)
+                    .select([col("id"), Expr::running_sum("x", &Order::asc("id"))]),
+            )
+        })
+        .unwrap();
+    assert_eq!(quarters, [(1, -3.5), (2, 0.0), (3, -0.5), (4, 1.5)]);
+}

@@ -15,6 +15,7 @@ use core::time::Duration;
 use guatiao::Timestamp;
 
 use super::filter::{Filter, Node as FilterNode, Op, column_kind};
+use super::order::Order;
 use super::plan::{Const, Param, Part};
 use super::table::{ColumnKind, Def, REVISION, nanoseconds_column};
 use crate::dialect::Dialect;
@@ -65,6 +66,8 @@ pub(crate) enum Term {
     Named(Box<Term>, String),
     /// An aggregate of a group's rows, of a term over them (none for `count()`).
     Aggregate(Aggregate, Option<Box<Term>>),
+    /// The sum of a column over a row and every row before it in an order.
+    RunningSum(String, Box<Order>),
 }
 
 /// What an aggregate computes over a group's rows.
@@ -115,7 +118,8 @@ impl Term {
             | Self::Null
             | Self::Duration(_)
             | Self::Now
-            | Self::Aggregate(_, None) => {}
+            | Self::Aggregate(_, None)
+            | Self::RunningSum(..) => {}
         }
     }
 
@@ -284,6 +288,35 @@ impl Expr {
     /// Empty as [`min`](Self::min) is.
     pub fn sum(of: Expr) -> Self {
         Self::aggregate(Aggregate::Sum, Some(of))
+    }
+
+    /// The sum of the number column `column` over a row and every row before it in `order`,
+    /// among the rows the query's filter keeps: an integer of integers, else a number.
+    ///
+    /// `order` is a cursor's: of columns that may not be empty, then the table's key columns it
+    /// does not name, so each row has one place and ties between rows are broken the same way
+    /// on every store. This stands only in [`Query::select`](super::Query::select) and
+    /// [`Query::having`](super::Query::having), of a query neither grouped nor distinct;
+    /// anywhere else it is `Usage`. In `having` it filters the rows after the sums are
+    /// worked out, where `filter` chooses the rows they are worked out over.
+    ///
+    /// ```no_run
+    /// # use coqui_db::records::{Expr, Filter, Order, Query, RecordTx, Table};
+    /// # fn run(tx: &mut RecordTx<'_>, log: &Table<()>, budget: i64) -> coqui_db::Result<()> {
+    /// // The latest lines of a conversation that fit in a budget of bytes, oldest first.
+    /// let newest = Order::desc("at").then_desc("id");
+    /// let before = Expr::running_sum("bytes", &newest).sub(Expr::column("bytes"));
+    /// let lines: Vec<(i64, String)> = tx.select(
+    ///     &Query::table(log)
+    ///         .columns(&["id", "text"])
+    ///         .filter(Filter::eq("conversation", "c1"))
+    ///         .having(before.lt(Expr::value(budget)))
+    ///         .order(Order::asc("at")),
+    /// )?;
+    /// # Ok(()) }
+    /// ```
+    pub fn running_sum(column: &str, order: &Order) -> Self {
+        Self(Term::RunningSum(column.to_owned(), Box::new(order.clone())))
     }
 
     fn compare(self, op: Op, other: Expr) -> Filter {
@@ -458,6 +491,13 @@ fn lower(def: &Def, term: &Term) -> Result<Checked> {
         Term::Named(inner, _) => lower(def, inner)?,
         // A grouped query answers each aggregate as a column before its expressions are
         // lowered, so one met here stands where no group is.
+        Term::RunningSum(..) => {
+            return Err(refused(
+                def,
+                "running_sum stands only in the select or having of a query neither grouped \
+                 nor distinct",
+            ));
+        }
         Term::Aggregate(aggregate, _) => {
             return Err(refused(
                 def,
@@ -740,7 +780,10 @@ pub(crate) fn check_order(def: &Def, term: &Term) -> Result<(Lowered, bool)> {
     // An aggregate reads its group's rows; out of a group, lowering refuses it.
     let mut reads_column = false;
     term.visit(&mut |term| {
-        reads_column |= matches!(term, Term::Column(_) | Term::Aggregate(..));
+        reads_column |= matches!(
+            term,
+            Term::Column(_) | Term::Aggregate(..) | Term::RunningSum(..)
+        );
     });
     if !reads_column {
         return Err(refused(

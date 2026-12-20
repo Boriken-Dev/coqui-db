@@ -165,6 +165,9 @@ impl Select {
     /// The columns it answers, each a column of the table that is not nested or an expression
     /// over its columns, named once.
     pub(crate) fn outputs(&self, def: &Def) -> Result<Vec<Output>> {
+        if group::is_windowed(self) {
+            return group::windowed(self, def, None, None).map(|windowed| windowed.outputs);
+        }
         if group::is_grouped(self) {
             return group::grouped(self, def, None, None).map(|grouped| grouped.outputs);
         }
@@ -364,8 +367,10 @@ impl Query {
 
     /// Only the groups `filter` answers, and-ed with a filter given before: a filter over what a
     /// grouped query's groups hold, its grouping and its aggregates (`Expr::count().gt(..)`),
-    /// as [`filter`](Self::filter) is over a table's rows. A query with no grouping and no
-    /// aggregate is filtered with `filter`, and `having` is `Usage`.
+    /// as [`filter`](Self::filter) is over a table's rows. In a query with a
+    /// [running sum](Expr::running_sum) it is over the rows with their sums, after `filter`
+    /// chose the rows summed. A query with neither is filtered with `filter`, and `having` is
+    /// `Usage`.
     pub fn having(mut self, filter: Filter) -> Self {
         if let Some(select) = self.select_mut("is filtered") {
             select.having = Some(match select.having.take() {
@@ -428,6 +433,11 @@ impl Query {
         match &self.body {
             Body::Select(select) => {
                 let def = select.def()?;
+                if group::is_windowed(select) {
+                    select.filter.check(def, dialect)?;
+                    let windowed = group::windowed(select, def, self.order.as_ref(), dialect)?;
+                    return Ok(windowed.outputs);
+                }
                 if group::is_grouped(select) {
                     select.filter.check(def, dialect)?;
                     let grouped = group::grouped(select, def, self.order.as_ref(), dialect)?;
