@@ -110,7 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   adopted one that is not is `SchemaLacking` until a copy into its own name remakes it.
 
 - Records: a copy that refuses a row names the row's key, and a timestamp it cannot convert names
-  the value; a stored row that does not read names its key.
+  the value; a stored row that does not read names its key. An integer key is shown; a text or
+  bytes key, which may be a secret, is shown only by its length.
 
 - `Transaction::now` and `records::RecordTx::now` are one instant per transaction: PostgreSQL's
   transaction start (`transaction_timestamp()`, which `Dialect::now_expr` now reads too) and

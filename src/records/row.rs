@@ -283,11 +283,10 @@ pub(crate) fn shown_key(key: &[Value]) -> String {
             Value::Null => "NULL".to_owned(),
             Value::Int(value) => value.to_string(),
             Value::Real(value) => format!("{value:?}"),
-            Value::Text(text) => format!("{text:?}"),
-            Value::Bytes(bytes) => {
-                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                format!("x'{hex}'")
-            }
+            // A text or bytes key may be a secret (a token, a digest): its length locates the row
+            // without quoting it.
+            Value::Text(text) => format!("<text of {} bytes>", text.len()),
+            Value::Bytes(bytes) => format!("<{} bytes>", bytes.len()),
         })
         .collect();
     match &parts[..] {
@@ -1022,5 +1021,16 @@ mod tests {
             Some(Timestamp::from_unix(-2, 999_999_000).unwrap())
         );
         assert_eq!(instant_of_seconds(f64::NAN), None);
+    }
+
+    #[test]
+    fn a_message_shows_an_integer_key_and_only_the_length_of_a_text_or_bytes_key() {
+        assert_eq!(shown_key(&[Value::Int(7)]), "7");
+        let secret = shown_key(&[
+            Value::Text("tok-secret".to_owned()),
+            Value::Bytes(vec![1, 2]),
+        ]);
+        assert_eq!(secret, "(<text of 10 bytes>, <2 bytes>)");
+        assert!(!secret.contains("secret"), "{secret}");
     }
 }
