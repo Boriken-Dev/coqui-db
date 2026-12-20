@@ -534,7 +534,9 @@ strings and `"…"` names with a doubled quote as the only escape; no comments, 
 (PostgreSQL ends `--` at a carriage return, SQLite reads `:a(…)` as one token) that would let such
 text end the clause. SQLite: no `?`, `:`, `@`, `#` or `[ ]`. PostgreSQL: `::` casts, `[ ]`, and `@`
 only in `@@`, `@>` and `<@` (`to_tsvector('simple', words) @@ plainto_tsquery('simple', $1)`); no
-other `:`, no `?` or `#`. A nested column is `Usage`; a mistake in the query itself is the
+other `:`, no `?` or `#`. Two valid forms fall outside it too: an array slice `a[1:2]` (its lone
+`:`), which has no form inside it, and a quote right after a word (`')'AND"key"`), which needs a
+space before the quote. A nested column is `Usage`; a mistake in the query itself is the
 database's error.
 
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
