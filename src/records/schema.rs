@@ -444,6 +444,19 @@ impl RecordSchemaBuilder {
     /// schema did not make. A [`copy`](Step::copy) drops the declared views over the tables it
     /// remakes, and the declared indexes go with the old table; the store makes them again once
     /// the steps are done.
+    ///
+    /// Deprecated: [`Table::text_index`], [`Table::bounds_index`] and [`Table::hash_index`]
+    /// declare the indexes this was for, kept by the store on every database with no SQL, and
+    /// a step's [`replacing`](Step::replacing) takes over or drops one made here.
+    ///
+    /// ```compile_fail
+    /// #![deny(deprecated)]
+    /// let _ = coqui_db::records::RecordSchema::builder("s", 1).objects(coqui_db::Text::new());
+    /// ```
+    #[deprecated(
+        note = "declare Table::text_index, bounds_index or hash_index, and take an object over \
+                with Step::replacing"
+    )]
     pub fn objects(mut self, text: Text) -> Self {
         self.objects.push(text);
         self

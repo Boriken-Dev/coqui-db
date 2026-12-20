@@ -3503,6 +3503,7 @@ fn words_index_used(database: &coqui_db::Database) -> bool {
     plan.contains("jobs_key_words")
 }
 
+#[allow(deprecated, reason = "objects is kept working until it is removed")]
 pub fn declared_objects_are_made_at_open_and_outlive_a_copy(maker: &dyn Maker) {
     let database = maker.database().unwrap();
     let postgres = database.dialect() == coqui_db::Dialect::Postgres;
@@ -3636,6 +3637,7 @@ fn job_objects_as(index: &str, view: &str) -> Text {
         ))
 }
 
+#[allow(deprecated, reason = "objects is kept working until it is removed")]
 fn jobs_with(version: i64, objects: &[Text]) -> RecordSchema {
     objects
         .iter()
@@ -3667,6 +3669,7 @@ fn index_columns(database: &coqui_db::Database, name: &str) -> Vec<String> {
         .collect()
 }
 
+#[allow(deprecated, reason = "objects is kept working until it is removed")]
 pub fn a_declared_object_changes_only_with_the_version(maker: &dyn Maker) {
     let database = maker.database().unwrap();
     let keys = "SELECT \"key\" FROM jobs";
