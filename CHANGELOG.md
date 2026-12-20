@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Records (`records`): a `Table` of a Rust type deriving guatiao's `ToValue`, `FromValue` and
   `Schema`, or of a schema known at run time with rows as `guatiao::Value`, whose columns come
-  from the schema (a nested field is one bytes column in guatiao's wire encoding, a `Timestamp`
-  is Unix seconds), with key columns outside the record; a `Store` over SQLite or PostgreSQL
+  from the schema (a nested field is one bytes column in guatiao's wire encoding), with key columns
+  outside the record; a `Store` over SQLite or PostgreSQL
   with `insert`, `put`, `get`, `update_if` on a revision, `delete`, `find` and `count` through
   `Filter` and `Order`; a `RecordSchema` whose steps add tables, columns and indexes and copy rows
   through a converter, refusing a row it cannot convert. Several named schemas share a database,
@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   collation. The revision the store keeps is the column `coqui_db_revision` (`REVISION`), so a
   record may have a field `revision`. `Store::write` runs its work again when the database fails
   it for contention. `Location` reads `files:PATH` (`Dialect::Files`), which a `Database` refuses.
+- Record timestamps are exact: a `Timestamp` column is a 64-bit integer of nanoseconds since
+  1970-01-01T00:00:00Z on both stores, holding 1677-09-21T00:12:43.145224192Z to
+  2262-04-11T23:47:16.854775807Z, and an instant outside is `InvalidData` naming the range, in a
+  column, a key, a filter, a copy or inside a nested field, where an instant is kept whole, so
+  flattening a field never changes it. A timestamp may be a key column; a filter compares it with
+  nanoseconds or an RFC 3339 date-time; `RecordTx::now` answers the database's clock in the same
+  nanoseconds. A table whose timestamp column holds Unix seconds as a double, as commit 9037993 and
+  earlier kept it, is `SchemaLacking` until a copy step converts it, each row to its microsecond.
 - Records across schemas: `Store::attach` brings another named schema up to date on the store's
   database and lets one `Store::write` change its tables and the store's own atomically, each table
   kept with the one schema that owns it; `RecordTx::sql` runs SQL in the records' transaction, and
@@ -108,14 +116,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `retire`, on both databases, and a declared name or a copy's source that differs only by case
   from a table in the database is refused; on SQLite a schema could take another's table by
   spelling it in other case, then `retire` or a copy dropped it.
-
-- A record `Timestamp` is truncated to its microsecond when written, on every store, where its
-  nanoseconds were rounded to the nearest microsecond: an instant reads back as its microsecond,
-  never the next one. One inside a nested field is truncated alike, where it kept its nanoseconds,
-  so flattening a field no longer changes the instant it holds.
-
-- A record `Timestamp` after 9999-12-31T23:59:59.999984Z is `InvalidData` when written, naming the
-  range a record keeps, where it was written and then could not be read back.
 
 - A record table's `coqui_db_revision` defaults to 0 whether the table was made, copied or adopted
   (a made or copied one had no default), and a table a copy remade on PostgreSQL has its primary key

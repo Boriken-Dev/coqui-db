@@ -46,9 +46,9 @@ cargo add coqui-db --features sqlite,postgres
   again. SQLite answers `Unsupported`.
 - **Records.** A `records::Table` takes its columns from a guatiao schema: a Rust type's own, or
   one known only at run time with rows as `guatiao::Value`. A scalar field is a column of its type,
-  a `Timestamp` is Unix seconds to the microsecond on every store, and a struct, list or map is one
-  bytes column in guatiao's wire encoding, unless `flatten` makes a struct's fields columns of
-  their own. A key may be an integer the database assigns in order, beside the record
+  a `Timestamp` is exact, nanoseconds since 1970 in a 64-bit integer on every store, and a struct,
+  list or map is one bytes column in guatiao's wire encoding, unless `flatten` makes a struct's
+  fields columns of their own. A key may be an integer the database assigns in order, beside the record
   (`assigned_key`) or as its own field (`assigned_key_field`). A `Store` checks filters against
   the table before sending them (`in_select` hands a set of any size to an SQL query instead),
   stamps each write with a revision for `update_if`, keeps partial indexes and the indexes and
