@@ -142,6 +142,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   write that breaks one is `Conflict` naming it (`Error::constraint`) and the transaction goes on (a
   savepoint on PostgreSQL, only for writes to a table that declares a unique). A unique of the same
   columns in the database is adopted, renamed when its name differs; a copy carries one.
+- Records: `Query`, a typed read of one table (`columns`, `filter`, `order`, `limit`, `offset`,
+  `distinct`) or a set operation of reads (`union`, `intersect`, `except`) whose method chain is
+  its precedence on both stores; `RecordTx::select` reads each row into a tuple of `Cell`s (`i64`,
+  `f64`, `bool`, `String`, `Vec<u8>`, `Timestamp`, `Value`, `Option` of one), `rows` reads whole
+  rows, and `count_of` and `exists` answer how many and whether. Checked before anything is sent.
+- Records: `Filter::in_query` and `tuple_in_query` compare columns with what a `Query` answers, in
+  the same statement; negated, a plain query of one table is sent as `NOT EXISTS`. `Filter::not`
+  answers every row its filter does not, rows with empty columns included; `Filter::not_null`.
+- Records: keyset cursors, `Filter::past` and `at_or_past`, over an order of any directions: one
+  row comparison an index serves when every column runs one way, an instant's two columns
+  included, and exact for a `Timestamp` value finer than a microsecond.
+- Records: `Order` sorts by expressions (`asc_by`, `desc_by`, `then_asc_by`, `then_desc_by`), places
+  empty values (`empty_first`, `empty_last`), and turns around (`reversed`). `NULLS FIRST`/`LAST` is
+  written only for a key that may be empty, so PostgreSQL reads an order of columns that may not be
+  from a plain index.
+
+### Deprecated
+
+- `Filter::in_select`: `Filter::in_query` takes a typed `Query` and needs no SQL.
 
 ### Fixed
 

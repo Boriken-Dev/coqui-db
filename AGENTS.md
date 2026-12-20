@@ -409,10 +409,15 @@ impl Filter {
     pub fn all() -> Filter;
     pub fn eq(column: &str, value: impl Into<Value>) -> Filter;   // also ne, lt, le, gt, ge
     pub fn in_list<V: Into<Value>>(column: &str, values: impl IntoIterator<Item = V>) -> Filter;
-    pub fn is_null(column: &str) -> Filter;
+    pub fn is_null(column: &str) -> Filter;  pub fn not_null(column: &str) -> Filter;
     pub fn prefix(column: &str, prefix: &str) -> Filter;           // text, case kept
-    pub fn in_select<V: Into<Value>>(column: &str, select: &str, params: impl IntoIterator<Item = V>) -> Filter;
+    pub fn in_query(column: &str, query: Query) -> Filter;         // column IN (query), read by the database
+    pub fn tuple_in_query(columns: &[&str], query: Query) -> Filter;   // (a, b) IN (query)
+    pub fn past(order: &Order, cursor: &[Value]) -> Filter;        // keyset: strictly after the cursor in `order`
+    pub fn at_or_past(order: &Order, cursor: &[Value]) -> Filter;  // the cursor's row too
+    #[deprecated] pub fn in_select<V: Into<Value>>(column: &str, select: &str, params: impl IntoIterator<Item = V>) -> Filter;
     pub fn and(self, other: Filter) -> Filter;  pub fn or(self, other: Filter) -> Filter;
+    pub fn not(self) -> Filter;   // every row the filter does not answer, rows with empty columns included
 }
 pub struct Expr;   // Debug, Clone, PartialEq; #[must_use]; a value worked out by the database, per row
 impl Expr {
@@ -422,9 +427,22 @@ impl Expr {
     pub fn add(self, other: Expr) -> Expr;  pub fn sub(self, other: Expr) -> Expr;  pub fn coalesce(self, other: Expr) -> Expr;
     pub fn eq(self, other: Expr) -> Filter;   // also ne, lt, le, gt, ge: a Filter comparing two expressions
 }
-pub struct Order;   // Debug, Clone, PartialEq, Eq, Default (by key)
+pub struct Order;   // Debug, Clone, PartialEq, Eq, Default (by key); #[must_use]
 impl Order { pub fn by_key() -> Order; pub fn asc(column: &str) -> Order; pub fn desc(column: &str) -> Order;
-             pub fn then_asc(self, column: &str) -> Order; pub fn then_desc(self, column: &str) -> Order; }
+             pub fn then_asc(self, column: &str) -> Order; pub fn then_desc(self, column: &str) -> Order;
+             pub fn asc_by(expr: Expr) -> Order; pub fn desc_by(expr: Expr) -> Order;   // an expression reading a column
+             pub fn then_asc_by(self, expr: Expr) -> Order; pub fn then_desc_by(self, expr: Expr) -> Order;
+             pub fn empty_first(self) -> Order; pub fn empty_last(self) -> Order;   // of the last key added
+             pub fn reversed(&self) -> Order; }   // every key and the key tie-break turned around
+pub struct Query;   // Debug, Clone, PartialEq; #[must_use]; a read of one table, or a set operation of reads
+impl Query {
+    pub fn table<T>(table: &Table<T>) -> Query;   // its key columns, every row
+    pub fn columns(self, names: &[&str]) -> Query;   // in place of the key columns; REVISION allowed
+    pub fn filter(self, filter: Filter) -> Query;    // and-ed with an earlier one
+    pub fn distinct(self) -> Query;
+    pub fn order(self, order: Order) -> Query;  pub fn limit(self, rows: u64) -> Query;  pub fn offset(self, rows: u64) -> Query;
+    pub fn union(self, other: Query) -> Query;  pub fn intersect(self, other: Query) -> Query;  pub fn except(self, other: Query) -> Query;
+}
 
 // with `sqlite` or `postgres`:
 pub struct Store;   // Debug
@@ -457,6 +475,10 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn find<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
         -> Result<Vec<Stored<T>>>;
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
+    pub fn select<R: Cells>(&mut self, query: &Query) -> Result<Vec<R>>;   // each row read into a tuple of cells
+    pub fn rows<T: FromWalk>(&mut self, table: &Table<T>, query: &Query) -> Result<Vec<Stored<T>>>;   // whole rows, as find
+    pub fn count_of(&mut self, query: &Query) -> Result<u64>;
+    pub fn exists(&mut self, query: &Query) -> Result<bool>;
     pub fn update_where<T>(&mut self, table: &Table<T>, filter: &Filter, set: &[(&str, Expr)]) -> Result<u64>;   // rows written
     pub fn increment<T: Walk>(&mut self, table: &Table<T>, start: &T, column: &str, by: i64) -> Result<i64>;   // the value after
     pub fn take<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
@@ -467,6 +489,8 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T>;   // SQL in this transaction
 }
 #[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
+pub trait Cell {}    // sealed: i64, f64, bool, String, Vec<u8>, guatiao Timestamp, Value, Option<C: Cell>
+pub trait Cells {}   // sealed: a tuple of 1 to 12 cells
 #[non_exhaustive] pub struct Assigned { pub key: i64, pub revision: i64 }   // Debug, Clone, Copy, PartialEq, Eq
 ```
 
@@ -519,7 +543,7 @@ after them in `<name>_nsec`, held by `CHECK ("at_nsec" >= 0 AND "at_nsec" < 1000
 one is both columns empty, and a stored row with only one of them empty is `InvalidData` naming the
 row. It compares and orders as the row (`"at"`, `"at_nsec"`): an index or key naming it is on both
 columns in that order, and both stores use it for the row comparison a filter writes (SQLite reads
-row values since 3.15). `in_select` on one is `Usage`.
+row values since 3.15). `in_select` on one is `Usage`; `in_query` compares both columns.
 A `Timestamp` is the store's own type, to the microsecond on both so they agree: PostgreSQL's
 `timestamptz`; SQLite's `INTEGER` of microseconds since 1970-01-01T00:00:00Z, held by `CHECK ("at"
 BETWEEN -62167219200000000 AND 253402300799999999)`. `native_timestamp(column)` declares one,
@@ -703,11 +727,54 @@ Filters and orders name the table's columns or `REVISION` and are checked before
 (`Usage`): an unknown column, a value of another kind, `Null` as a value, a nested column anywhere
 but `is_null`, `prefix` on a column that is not text. `Bool` compares as 0 and 1; `Real` takes an
 `Int` too. An instant takes a guatiao `Timestamp` or RFC 3339 text, as above. An empty `in_list`
-matches nothing. `ne` and the comparisons skip empty columns. Ascending puts empty first, descending
-last; rows tie-break on the key. There is no keyset filter of its own: a cursor is `gt` (or `ge`)
-on the order's columns, and on a `Timestamp` follows their rule for a finer value.
+matches nothing. `ne` and the comparisons skip empty columns; `not` answers every row its filter
+does not, so `Filter::eq("c", 1).not()` keeps the rows whose `c` is empty (`(f) IS NOT TRUE`);
+`Filter::all().not()` is `Usage`. Ascending puts empty first, descending last, unless `empty_first`
+or `empty_last` says otherwise; `NULLS FIRST`/`LAST` is written only for a key that may be empty, so
+PostgreSQL serves an order of columns that may not be from a plain index. Rows tie-break on the key
+columns the order does not name, ascending (descending in `reversed`): `desc("at").then_desc("id")`
+on a table keyed by `id` adds nothing. An expression key reads at least one column (`Usage`
+otherwise); an instant expression sorts by its seconds then nanoseconds.
 
-`in_select(column, select, params)` is SQL `column IN (select)`: a set of any size, read by the
+**Queries.** `Query::table(t)` reads `t`'s key columns; `columns` chooses others, `filter`, `order`,
+`limit`, `offset` and `distinct` shape it. `union`, `intersect` and `except` combine two queries as
+sets, and the method chain is the precedence on both stores (`a.union(b).intersect(c)` is
+`(a ∪ b) ∩ c`): a side that is compound (except the left side of a chain of one operation) or
+ordered, limited or offset is sent as a derived table, `SELECT * FROM (…) AS sN`. The sides answer as
+many columns, of one kind at each position; the answer takes the left side's names. An order of a
+compound, or of a `distinct` query, names the columns it answers (never an expression) and is sent by
+position; a distinct query adds the columns its order leaves out, a compound adds nothing. A query
+keeps each table's declaration and is checked before anything is sent: an unknown or nested column,
+sides that do not match, a table the store has not opened or declares otherwise, and `columns`,
+`filter` or `distinct` on a compound (which belong to its sides) are `Usage`. `select::<R>` reads
+each row into a tuple of `Cell`s, one per column: a width or a cell kind that does not match is
+`Usage` before sending, an empty value read into a cell that is not an `Option` `InvalidData`; an
+instant of either kind reads as a `Timestamp` (a `Value` cell gets its RFC 3339 text). A read of one
+table with no order answers in key order. `rows` reads whole rows of a plain query of `table` (no
+columns chosen, set operation or `distinct`). `count_of` is `SELECT count(*) FROM (query)`, `exists`
+`SELECT EXISTS (query)`.
+
+`in_query(column, query)` is `column IN (query)` and `tuple_in_query(columns, query)` `(a, b) IN
+(query)`, read by the database in the same statement: no set is sent, whatever its size, and the
+query's values join the statement's parameters. The query answers as many columns as are compared,
+each of the compared column's kind (a `TimeSpec` compares both of its columns); it may read any table
+the store has opened or attached, be ordered and limited, or be compound. Negated, a plain query of
+one table (no set operation, `distinct`, limit or offset) is sent as `NOT EXISTS (SELECT 1 FROM t2 AS
+s1 WHERE … AND s1."c2" = "t"."c")`, an anti-join on both stores; any other as `(… IN (…)) IS NOT TRUE`.
+A negated `in_query` compares columns that may not be empty, the outer and the query's (`Usage`
+otherwise), so it answers what `NOT IN` would.
+
+`past(order, cursor)` and `at_or_past` are keyset cursors. `cursor` holds a row's values of the
+order's columns, in order, then of the key columns the order does not name; every one of them may
+not be empty, and an order by an expression has no cursor (`Usage`, as is a cursor of another
+length). Every column one way is one row comparison, `("at", "at_nsec", "id") > ($1, $2, $3)`, which
+an index on those columns serves on both stores (SQLite `SEARCH … USING INDEX`, PostgreSQL an
+`Index Cond` on the `ROW`); mixed directions expand it, `a < $1 OR (a = $1 AND (b > $2 OR …))`. A
+`TimeSpec` is its two columns; a `Timestamp` value finer than a microsecond ends the comparison at
+its floor (`> floor` ascending, `<= floor` descending), so it keeps its meaning against what is
+stored. The page before is `past` in `order.reversed()`, read in that order and turned around.
+
+`in_select(column, select, params)`, deprecated for `in_query`, is SQL `column IN (select)`: a set of any size, read by the
 database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes
 the stores' parameter limits). `select` is one column of the SQL of the store the filter runs on,
 run as given in the filter's transaction (it may read any table, record tables included); its
@@ -813,8 +880,8 @@ A `files:` location is `Unsupported` here.
 
 **Partial indexes.** `index_where(columns, only)` indexes only the rows the filter `only` answers.
 The filter is checked against the table at `build` like any (`Usage`), and written into the index
-with its values in place, so `in_select`, a number that is not finite and text holding NUL are
-refused. A query uses it when its conditions imply `only`'s: PostgreSQL proves it from the
+with its values in place, so `in_query`, `in_select`, a cursor, a number that is not finite and
+text holding NUL are refused. A query uses it when its conditions imply `only`'s: PostgreSQL proves it from the
 values sent; SQLite asks that the same term appear in the query (`flag = 0` for
 `Filter::eq("flag", false)`). The index's name hashes its columns and `only`, so changing the
 filter makes another index: the store is `SchemaLacking` until a step (`add_index` on the same
