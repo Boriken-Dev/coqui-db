@@ -82,7 +82,7 @@ tls_url() {
 stop() {
   "$engine" rm -f "$plain" "$tls_name" >/dev/null 2>&1 || true
   if [ -n "$tls_dir" ] && [ -d "$tls_dir" ]; then
-    rm -rf "${TMPDIR:-/tmp}/coqui-db-pg-tls"
+    rm -rf "$tls_dir"
   fi
 }
 
