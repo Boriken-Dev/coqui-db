@@ -533,8 +533,10 @@ Plain SQL, for each kind (`$n` parameters as the store binds them):
   bind an instant as text, `$1::text::timestamptz` with
   `Value::from(records::floor_microseconds(at))` (see Values): PostgreSQL rounds a finer instant to
   the nearest microsecond where the store floors, so a bound `Value::from(at)` can be a microsecond
-  later than the row the store wrote; to compare with a finer instant as filters do (above), write
-  `<` as `<=` the floored value. Write the clock as `transaction_timestamp()`, and format it with
+  later than the row the store wrote. To compare with a finer instant `t` as filters do (above),
+  with `f` its floored value: `< t` and `<= t` are `<= f`, `> t` and `>= t` are `> f`, `= t` matches
+  nothing and `<> t` every row that holds an instant; when `t` is already whole microseconds, use
+  it as it is. Write the clock as `transaction_timestamp()`, and format it with
   `to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.
 - `Timestamp` on SQLite: a `Value::Int` of microseconds, or the clock as
   `CAST(unixepoch('subsec') * 1000000 AS INTEGER)`; read it as a time with
@@ -750,10 +752,12 @@ Limits:
   table as declared now converts every row: `.step(2, Step::copy(&table, "seen", Ok))`. The copy
   reads nanoseconds exactly into a `TimeSpec` and floored to the microsecond into a `Timestamp`
   (integer division toward the past, before 1970 too), and seconds to their nearest microsecond
-  into either, computed exactly from the double, a tie going to the even microsecond (the rule
-  PostgreSQL's `to_timestamp` rounds by: 1766000000.0078125 is `….007812`), the second floored
+  into either, computed exactly from the double, a tie going to the even microsecond (as
+  PostgreSQL's `to_timestamp` breaks a tie: 1766000000.0078125 is `….007812`), the second floored
   (-1.5 is 1969-12-31T23:59:58.5Z); a table that kept instants as
   Unix seconds in a `number` field converts the same way once the field is declared a `Timestamp`.
+  `to_timestamp` computes in floating point, so away from ties it can differ from the copy by a
+  microsecond or more (most near 1970 and near 9999): checked against it, the copy is the exact one.
   A copy converts between the two kinds as well (into a `Timestamp` floored), and an index on the
   instant is carried. A value no instant can be (a double that is not finite, or one past 9999)
   refuses the copy naming the row, every row kept. Outside a copy a real number in an instant

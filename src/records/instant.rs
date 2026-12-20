@@ -33,8 +33,8 @@ pub(crate) fn instant_of(nanoseconds: i64) -> Option<Timestamp> {
 }
 
 /// The instant a double of Unix seconds names, to the nearest microsecond, a tie going to the
-/// even microsecond (as PostgreSQL's `to_timestamp` rounds one); the seconds floored so the
-/// microseconds count forward: -1.5 is 1969-12-31T23:59:58.5Z.
+/// even microsecond (as PostgreSQL's `to_timestamp` breaks a tie, though it is inexact elsewhere);
+/// the seconds floored so the microseconds count forward: -1.5 is 1969-12-31T23:59:58.5Z.
 pub(crate) fn instant_of_seconds(seconds: f64) -> Option<Timestamp> {
     let micros = nearest_micros(seconds)?;
     let per_second = i128::from(MICROS_PER_SECOND);
