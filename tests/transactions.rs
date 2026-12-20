@@ -197,6 +197,27 @@ on_each_dialect!(the_database_clock_is_in_unix_seconds, |fixture| {
 });
 
 on_each_dialect!(
+    the_database_clock_is_one_instant_per_transaction,
+    |fixture| {
+        let database = support::open(&fixture);
+        for access in [Access::Read, Access::Write] {
+            let (first, second) = database
+                .transaction(access)
+                .run(|tx| {
+                    let first = tx.now()?;
+                    std::thread::sleep(Duration::from_millis(20));
+                    Ok::<_, Error>((first, tx.now()?))
+                })
+                .unwrap();
+            assert_eq!(first, second, "two reads 20 ms apart in one transaction");
+            std::thread::sleep(Duration::from_millis(20));
+            let later = database.read(|tx| tx.now()).unwrap();
+            assert!(later > first, "{later} after {first}");
+        }
+    }
+);
+
+on_each_dialect!(
     a_transaction_is_given_the_access_and_isolation_asked_for,
     |fixture| {
         let database = support::open(&fixture);

@@ -142,10 +142,15 @@ impl Transaction<'_> {
     pub fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>>;
     pub fn query_opt(&mut self, sql: &str, params: &[Value]) -> Result<Option<Row>>;
     pub fn batch(&mut self, sql: &str) -> Result<()>;                               // no parameters; several statements
-    pub fn now(&mut self) -> Result<f64>;                                           // the database's clock, Unix seconds
+    pub fn now(&mut self) -> Result<f64>;                                           // the database's clock, Unix seconds; one instant per transaction
     pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()>;           // delivered at commit; see LISTEN
 }
 ```
+
+`now` is one instant per transaction, every call answering the same: PostgreSQL's transaction
+start (`transaction_timestamp()`), SQLite's clock read at the first call (milliseconds; PostgreSQL's
+are microseconds). `Dialect::now_expr()` is that instant on PostgreSQL, and on SQLite the statement's
+own, which may be later than `now`.
 
 Write SQL once with `$n` parameters. On SQLite `$` followed by digits becomes `?` and the digits,
 except inside a quoted string, a quoted name (`"…"`, `` `…` ``, `[…]`) or a comment. `Stats` counts
@@ -255,7 +260,8 @@ lease is taken with the next term (1 for a name never held). Add `Leases::schema
 with `Text::and`. `acquire` runs in a `Database::write` (`Usage` in a read, for an empty name or
 holder, or a zero `ttl`): it inserts the row if absent (`ON CONFLICT DO NOTHING`), reads it (`FOR
 UPDATE` on PostgreSQL; SQLite's `IMMEDIATE` transaction holds the write lock), asks `Lease::next` at
-`tx.now()` and writes the answer, so two askers never both win. A holder renews by asking again
+`tx.now()`, the transaction's one instant, and writes the answer, so two askers never both win; `ttl`
+counts from that instant, not from the commit. A holder renews by asking again
 before `expires`: ask every `ttl / 3`. `current` is the live lease (held and not lapsed by the
 database's clock) and works in a read. `release` empties the holder and expires the lease, keeping
 the term, so the next asker, the releasing holder included, gets term + 1; it is `true` when
@@ -287,7 +293,9 @@ rows that are `ready` and unclaimed or lapsed (`until` before `tx.now()`), in `o
 the `returning` columns as they are after the update. On PostgreSQL the choice is `FOR UPDATE SKIP
 LOCKED`: a claimer skips rows another transaction holds and never waits for them. On SQLite the same
 statement runs under the write transaction's lock, so one claimer at a time chooses and the next
-sees the rows taken. `renew` moves `until` to `ttl` from now on the rows `holder` holds; `release`
+sees the rows taken. "Now" is `tx.now()`, the transaction's one instant, and `ttl` counts from it, so
+a claim taken late in a long transaction has that much less of it left at commit. `renew` moves
+`until` to `ttl` from now on the rows `holder` holds; `release`
 clears holder and until; both return the rows changed (0 for another holder's rows). Every call is
 `Usage` in a read transaction (but `holds`, which only reads), and the table and column names are
 checked as identifiers (`[A-Za-z_][A-Za-z0-9_]*`, `Usage` otherwise) before anything is sent.
@@ -430,7 +438,7 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn find<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
         -> Result<Vec<Stored<T>>>;
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
-    pub fn now(&mut self) -> Result<Timestamp>;   // the database's clock, read once per transaction and passed on
+    pub fn now(&mut self) -> Result<Timestamp>;   // the database's clock: Transaction::now's one instant per transaction
     pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T>;   // SQL in this transaction
 }
 #[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
@@ -481,7 +489,8 @@ tuple positions and a tagged variant's arms; inside an untagged union it is kept
 field flattened or not keeps the same instant and can always be flattened. A key field or
 `key_column` may be a `Timestamp`, its key value an `Int` of those nanoseconds.
 `RecordTx::now()` is the database's clock as a `Timestamp`, which a filter compares with a column
-as any other: read it once and pass it on, so a transaction's statements share one instant.
+as any other. It is one instant per transaction, the one `Transaction::now` answers (PostgreSQL's
+transaction start, SQLite's clock at the first call), so a transaction's statements share it.
 SQLite's clock counts milliseconds and PostgreSQL's microseconds, and the digits below are zero.
 A filter's `Int` is read as nanoseconds, never seconds: a caller that passed whole seconds before
 now compares with an instant in 1970 and is not told.
@@ -796,7 +805,8 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
 - A notification channel belongs to the whole PostgreSQL database, not to a schema: handles on
   different schemas of one database hear each other on a shared name. Tests give each channel a name of
   their own.
-- Leases and claims are judged on the database's clock (`tx.now()`), never the caller's.
+- Leases and claims are judged on the database's clock (`tx.now()`), never the caller's, at one
+  instant per transaction: a `ttl` counts from it, not from the commit.
 - `session_setting` is PostgreSQL's and `sqlite_pragma` is SQLite's: each is ignored by the other.
 - A PostgreSQL parameter of type `box`, `jsonb`, `timestamptz` or `float4` needs a cast in the SQL
   (`$1::text::jsonb`); see Values.

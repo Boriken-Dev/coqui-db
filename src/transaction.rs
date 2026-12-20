@@ -86,6 +86,8 @@ pub struct Transaction<'a> {
     pub(crate) access: Access,
     /// The first statement the database failed: its kind and message.
     pub(crate) failed: Option<(ErrorKind, String)>,
+    /// The database's clock as this transaction read it, in nanoseconds since 1970.
+    pub(crate) clock: Option<i64>,
 }
 
 impl core::fmt::Debug for Transaction<'_> {
@@ -127,19 +129,39 @@ impl Transaction<'_> {
     /// The database's clock, in Unix seconds: one clock for everyone using the database,
     /// whatever their own clocks say.
     ///
+    /// One instant per transaction: PostgreSQL's is the transaction's start
+    /// (`transaction_timestamp()`), SQLite's is read at the first call. Every later call answers
+    /// the same, so a lease or claim is judged and written at one instant, and a `ttl` counts
+    /// from it. SQLite's clock counts milliseconds and PostgreSQL's microseconds.
+    ///
     /// # Errors
     ///
     /// When the database cannot be asked.
     pub fn now(&mut self) -> Result<f64> {
-        let sql = format!("SELECT {}", self.dialect().now_expr());
-        let now = self
-            .query_opt(&sql, &[])?
-            .ok_or_else(|| Error::invalid_data("the database returned no time"))?
-            .real(0)?;
-        if !now.is_finite() {
-            return Err(Error::invalid_data("the database returned an invalid time"));
+        let clock = self.clock()?;
+        let below = clock.rem_euclid(1_000_000_000);
+        Ok((clock - below) as f64 / 1e9 + below as f64 / 1e9)
+    }
+
+    /// The database's clock in nanoseconds since 1970-01-01T00:00:00Z, read once per
+    /// transaction; see [`now`](Self::now).
+    pub(crate) fn clock(&mut self) -> Result<i64> {
+        if let Some(clock) = self.clock {
+            return Ok(clock);
         }
-        Ok(now)
+        // Scaled to nanoseconds by the database, with no double in between.
+        let sql = match self.dialect() {
+            Dialect::Postgres => {
+                "SELECT (extract(epoch FROM transaction_timestamp()) * 1000000)::int8 * 1000"
+            }
+            _ => "SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000000",
+        };
+        let clock = self
+            .query_opt(sql, &[])?
+            .ok_or_else(|| Error::invalid_data("the database returned no time"))?
+            .int(0)?;
+        self.clock = Some(clock);
+        Ok(clock)
     }
 
     /// Runs one statement and returns how many rows it changed.

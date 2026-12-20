@@ -102,6 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `Transaction::now` and `records::RecordTx::now` are one instant per transaction: PostgreSQL's
+  transaction start (`transaction_timestamp()`, which `Dialect::now_expr` now reads too) and
+  SQLite's clock read at the first call. Each call read the clock again
+  (`clock_timestamp()` on PostgreSQL), so two calls 20 ms apart differed. Leases and claims are
+  judged and written at that instant, and a `ttl` counts from it.
+
 - Records: a copy into a table whose assigned key is a field of the record refuses a row keyed 0
   (`InvalidData`, every row kept), which marks a record the database has not given its key; it
   wrote the row with its field 0, which `put` and `insert_at` then refused.

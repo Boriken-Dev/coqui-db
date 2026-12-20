@@ -413,6 +413,33 @@ pub fn the_store_clock_is_nanoseconds_since_1970(maker: &dyn Maker) {
     assert_eq!(counted, (1, 0));
 }
 
+/// The store's clock is one instant per transaction, the core transaction's own, and a later
+/// transaction reads a later one.
+pub fn the_store_clock_is_one_instant_per_transaction(maker: &dyn Maker) {
+    let table = Table::new::<Stamp>("instant_stamps").key(&["key"]);
+    let store = maker.store(&named("instant", 1, &[&table])).unwrap();
+    for write in [false, true] {
+        let work = |tx: &mut RecordTx<'_>| {
+            let first = tx.now()?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let second = tx.now()?;
+            let core = tx.sql(|tx| tx.now())?;
+            Ok::<_, Error>((first, second, core))
+        };
+        let (first, second, core) = if write {
+            store.write(work).unwrap()
+        } else {
+            store.read(work).unwrap()
+        };
+        assert_eq!(first, second, "two reads 20 ms apart in one transaction");
+        let seconds = first.seconds() as f64 + f64::from(first.nanoseconds()) / 1e9;
+        assert!((core - seconds).abs() < 1e-6, "{core} against {seconds}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let later = store.read(|tx| tx.now()).unwrap();
+        assert!(nanos(later) > nanos(first), "{later} after {first}");
+    }
+}
+
 #[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
 pub struct Seen {
     pub key: i64,

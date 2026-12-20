@@ -485,6 +485,7 @@ impl Database {
                     lone: lone.then_some(0),
                     access,
                     failed: None,
+                    clock: None,
                 };
                 let value = work(&mut tx)?;
                 // Work that went on after a failed statement ends in it, as on PostgreSQL;
@@ -505,6 +506,7 @@ impl Database {
                         lone: Some(0),
                         access,
                         failed: None,
+                        clock: None,
                     };
                     return work(&mut tx);
                 }
@@ -526,6 +528,7 @@ impl Database {
                     lone: None,
                     access,
                     failed: None,
+                    clock: None,
                 };
                 let outcome = work(&mut tx);
                 // PostgreSQL answers the commit of a transaction a statement failed in with a

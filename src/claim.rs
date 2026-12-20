@@ -18,7 +18,9 @@ use crate::value::{Row, Value};
 ///
 /// The table is the caller's. Besides its key it needs a holder column (text, `NULL` or empty
 /// when unclaimed) and an until column (a floating-point time, in Unix seconds on the database's
-/// clock). A row is claimable when it is ready and unclaimed, or its claim has lapsed.
+/// clock). A row is claimable when it is ready and unclaimed, or its claim has lapsed. "Now" is
+/// the transaction's instant ([`Transaction::now`]): a claim's `ttl` counts from it, so a claim
+/// taken late in a long transaction has that much less of it left at commit.
 ///
 /// Table and column names must be identifiers (`[A-Za-z_][A-Za-z0-9_]*`), which each call
 /// checks before it sends anything. [`ready`](Self::ready), [`order`](Self::order) and

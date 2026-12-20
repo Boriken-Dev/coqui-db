@@ -141,7 +141,9 @@ mod leases {
         /// Asks for the lease on `name` for `holder` for `ttl` from now: the lease when
         /// `holder` now holds it (taken, or renewed with the same term), `None` while another
         /// holder's is live. Two askers never both get it: the row is locked while it is read
-        /// and rewritten (`FOR UPDATE` on PostgreSQL, the write lock on SQLite).
+        /// and rewritten (`FOR UPDATE` on PostgreSQL, the write lock on SQLite). The lease is
+        /// judged and written at the transaction's instant ([`Transaction::now`]), so `ttl`
+        /// counts from it, not from the commit.
         ///
         /// # Errors
         ///

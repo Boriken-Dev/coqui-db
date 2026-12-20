@@ -672,9 +672,10 @@ impl<'a> RecordTx<'a> {
     }
 
     /// The store's clock, the database's own, as a [`Timestamp`](guatiao::Timestamp): the type a
-    /// [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp) column holds. Read it once and
-    /// pass it on, so every statement of the transaction compares with one instant. SQLite's
-    /// clock counts milliseconds and PostgreSQL's microseconds; the digits below are zero.
+    /// [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp) column holds. It is one instant
+    /// per transaction, the one [`Transaction::now`] answers: PostgreSQL's transaction start,
+    /// SQLite's clock at the first call. SQLite's clock counts milliseconds and PostgreSQL's
+    /// microseconds; the digits below are zero.
     ///
     /// # Errors
     ///

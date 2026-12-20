@@ -113,6 +113,34 @@ on_each_dialect!(
 );
 
 on_each_dialect!(
+    a_lease_is_judged_at_its_transaction_instant_and_lapses_ttl_after_it,
+    |fixture| {
+        let database = open(&fixture);
+        let ttl = Duration::from_millis(200);
+        let (taken, judged) = database
+            .write(|tx| {
+                let taken = leases().acquire(tx, "leader", "a", ttl)?;
+                std::thread::sleep(ttl * 2);
+                Ok::<_, Error>((taken, leases().current(tx, "leader")?))
+            })
+            .unwrap();
+        let taken = taken.expect("a free lease is taken");
+        assert_eq!(
+            judged.as_ref(),
+            Some(&taken),
+            "within its transaction the lease is judged at one instant, so still live"
+        );
+        // It was written to lapse ttl after that instant, not after the commit.
+        assert_eq!(
+            database.read(|tx| leases().current(tx, "leader")).unwrap(),
+            None
+        );
+        let next = acquire(&database, "leader", "b", ttl).expect("a lapsed lease is taken");
+        assert_eq!((next.holder(), next.term()), ("b", 2));
+    }
+);
+
+on_each_dialect!(
     when_the_holder_stops_the_other_takes_the_lease_within_a_ttl_with_the_next_term,
     |fixture| {
         let ttl = Duration::from_secs(1);

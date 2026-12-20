@@ -52,17 +52,7 @@ impl Sql for Transaction<'_> {
         Transaction::query(self, sql, params)
     }
     fn now(&mut self) -> Result<i64> {
-        // SQLite's clock counts milliseconds and PostgreSQL's microseconds: each is scaled to
-        // nanoseconds by the database, with no double in between.
-        let sql = match Transaction::dialect(self) {
-            Dialect::Postgres => {
-                "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8 * 1000"
-            }
-            _ => "SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000000",
-        };
-        self.query_opt(sql, &[])?
-            .ok_or_else(|| Error::invalid_data("the database returned no time"))?
-            .int(0)
+        Transaction::clock(self)
     }
     fn require_write(&self, reason: &str) -> Result<()> {
         Transaction::require_write(self, reason)
