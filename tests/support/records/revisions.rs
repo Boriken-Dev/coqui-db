@@ -59,8 +59,9 @@ fn feed_pages(table: &str) -> [String; 2] {
 }
 
 /// Whether the plan of `query` reads an index for its condition and order, with no sort. On a
-/// connection of its own: one opened before a store changed the schema may plan on the schema it
-/// read.
+/// connection of its own: SQLite caches the EXPLAIN statement itself, and an EXPLAIN prepared
+/// before a schema change keeps showing the old plan (the statements it describes are prepared
+/// again).
 fn served(maker: &dyn Maker, query: &str) -> String {
     let database = maker.database().unwrap();
     let shown = plan(&database, query);

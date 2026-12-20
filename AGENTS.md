@@ -781,7 +781,9 @@ A feed of changes is ordered by `REVISION`: an index naming it (`index(&["to", R
 `eq("to", x).and(past(&Order::asc(REVISION), &[rev, id]))` ordered by revision (SQLite `SEARCH …
 USING COVERING INDEX`, PostgreSQL an `Index Cond` on the `ROW`) instead of a scan and a sort. Such
 an index is made with the table, by `Step::add_index`, at adoption once the revision column is
-added, and carried by a `copy` into a table that declares it.
+added, and carried by a `copy` into a table that declares it. At adoption the index is built in the
+transaction that adds the column, so on PostgreSQL under that table's exclusive lock. An adopted
+table's rows are at revision 0: a feed that starts past revision 0 skips them.
 
 `in_select(column, select, params)`, deprecated for `in_query`, is SQL `column IN (select)`: a set of any size, read by the
 database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes
