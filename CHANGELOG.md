@@ -134,11 +134,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the value; a stored row that does not read names its key. An integer key is shown; a text or
   bytes key, which may be a secret, is shown only by its length.
 
-- `Transaction::now` and `records::RecordTx::now` are one instant per transaction: PostgreSQL's
-  transaction start (`transaction_timestamp()`, which `Dialect::now_expr` now reads too) and
-  SQLite's clock read at the first call. Each call read the clock again
-  (`clock_timestamp()` on PostgreSQL), so two calls 20 ms apart differed. Leases and claims are
-  judged and written at that instant, and a `ttl` counts from it.
+- `Transaction::now` and `records::RecordTx::now` are one instant per transaction: the clock as
+  the first call in the transaction reads it, on both databases (`clock_timestamp()` on
+  PostgreSQL, `unixepoch` on SQLite), so a call after a wait for a lock reads the time after the
+  wait, never the transaction's start. Each call read the clock again, so two calls 20 ms apart
+  differed. Leases and claims are judged and written at that instant, and a `ttl` counts from it.
+  `Dialect::now_expr` is the instant of the statement holding it on both databases
+  (`statement_timestamp()` on PostgreSQL).
 
 - Records: a copy into a table whose assigned key is a field of the record refuses a row keyed 0
   (`InvalidData`, every row kept), which marks a record the database has not given its key; it

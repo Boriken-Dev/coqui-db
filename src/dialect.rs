@@ -22,15 +22,16 @@ pub enum Dialect {
 
 impl Dialect {
     /// The SQL expression for the database's own clock, in Unix seconds as a floating-point
-    /// number. On PostgreSQL it is the transaction's start, the instant
-    /// [`Transaction::now`](crate::Transaction::now) answers; on SQLite it is the statement's
-    /// own, which may be later than the instant `now` read at its first call. Empty for
-    /// [`Files`](Self::Files), which runs no SQL.
+    /// number: the instant the statement holding it runs at, on both databases (PostgreSQL's
+    /// `statement_timestamp()`, one value for the whole statement). It is not the instant
+    /// [`Transaction::now`](crate::Transaction::now) answers, which is the clock at the
+    /// transaction's first call of it: bind that as a parameter where the two must agree. Empty
+    /// for [`Files`](Self::Files), which runs no SQL.
     #[must_use]
     pub fn now_expr(self) -> &'static str {
         match self {
             Self::Sqlite => "unixepoch('subsec')",
-            Self::Postgres => "extract(epoch FROM transaction_timestamp())::float8",
+            Self::Postgres => "extract(epoch FROM statement_timestamp())::float8",
             Self::Files => "",
         }
     }

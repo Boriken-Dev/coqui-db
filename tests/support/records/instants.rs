@@ -1360,9 +1360,9 @@ pub fn plain_sql_writes_both_kinds_from_the_clock_and_from_parameters(maker: &dy
     let database = store.database().unwrap();
     let (spans_now, natives_now, natives_given) = if is_postgres(database) {
         (
-            "floor(extract(epoch FROM transaction_timestamp()))::int8, \
-             (extract(microseconds FROM transaction_timestamp())::int8 % 1000000 * 1000)::int4",
-            "transaction_timestamp()",
+            "floor(extract(epoch FROM statement_timestamp()))::int8, \
+             (extract(microseconds FROM statement_timestamp())::int8 % 1000000 * 1000)::int4",
+            "statement_timestamp()",
             ("$1::text::timestamptz", text("1969-12-31T23:59:58.5Z")),
         )
     } else {

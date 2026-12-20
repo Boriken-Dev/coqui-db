@@ -218,6 +218,59 @@ on_each_dialect!(
 );
 
 on_each_dialect!(
+    the_clock_is_read_after_a_wait_for_a_lock_held_by_another,
+    |fixture| {
+        let holder = support::open(&fixture);
+        let waiter = support::open(&fixture);
+        holder
+            .write(|tx| tx.execute("INSERT INTO counter (id, n) VALUES (1, 0)", &[]))
+            .unwrap();
+        let postgres = holder.dialect() == Dialect::Postgres;
+        // The database's own clock, read as a statement runs, in microseconds since 1970.
+        let clock = if postgres {
+            "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8"
+        } else {
+            "SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000"
+        };
+        let held = Barrier::new(2);
+        let (released, read) = std::thread::scope(|scope| {
+            let holding = scope.spawn(|| {
+                holder
+                    .write(|tx| {
+                        // SQLite's write transaction holds the database from its start.
+                        if postgres {
+                            tx.query("SELECT n FROM counter WHERE id = 1 FOR UPDATE", &[])?;
+                        }
+                        held.wait();
+                        std::thread::sleep(Duration::from_millis(200));
+                        tx.query_opt(clock, &[])?.unwrap().int(0)
+                    })
+                    .unwrap()
+            });
+            let waiting = scope.spawn(|| {
+                held.wait();
+                waiter
+                    .write(|tx| {
+                        // PostgreSQL begins here and waits on the row; SQLite waited to begin.
+                        tx.query("SELECT 1", &[])?;
+                        if postgres {
+                            tx.query("SELECT n FROM counter WHERE id = 1 FOR UPDATE", &[])?;
+                        }
+                        tx.now()
+                    })
+                    .unwrap()
+            });
+            (holding.join().unwrap(), waiting.join().unwrap())
+        });
+        let released = released as f64 / 1e6;
+        assert!(
+            read >= released - 1e-6,
+            "the waiter read {read}, before the holder let go at {released}"
+        );
+    }
+);
+
+on_each_dialect!(
     a_transaction_is_given_the_access_and_isolation_asked_for,
     |fixture| {
         let database = support::open(&fixture);

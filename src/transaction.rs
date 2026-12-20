@@ -129,10 +129,12 @@ impl Transaction<'_> {
     /// The database's clock, in Unix seconds: one clock for everyone using the database,
     /// whatever their own clocks say.
     ///
-    /// One instant per transaction: PostgreSQL's is the transaction's start
-    /// (`transaction_timestamp()`), SQLite's is read at the first call. Every later call answers
-    /// the same, so a lease or claim is judged and written at one instant, and a `ttl` counts
-    /// from it. SQLite's clock counts milliseconds and PostgreSQL's microseconds.
+    /// One instant per transaction, the same on both databases: the clock as the first call in
+    /// the transaction reads it (PostgreSQL's `clock_timestamp()`, SQLite's `unixepoch`). Every
+    /// later call answers the same, so a lease or claim is judged and written at one instant, and
+    /// a `ttl` counts from it. A transaction that waits on a lock before its first call reads the
+    /// clock after the wait: call it once the transaction holds what it decides on. SQLite's clock
+    /// counts milliseconds and PostgreSQL's microseconds.
     ///
     /// # Errors
     ///
@@ -149,10 +151,12 @@ impl Transaction<'_> {
         if let Some(clock) = self.clock {
             return Ok(clock);
         }
-        // Scaled to nanoseconds by the database, with no double in between.
+        // Scaled to nanoseconds by the database, with no double in between. PostgreSQL's
+        // `transaction_timestamp()` is the transaction's start, which a wait for a lock leaves
+        // behind; `clock_timestamp()` is the clock when this statement reads it.
         let sql = match self.dialect() {
             Dialect::Postgres => {
-                "SELECT (extract(epoch FROM transaction_timestamp()) * 1000000)::int8 * 1000"
+                "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::int8 * 1000"
             }
             _ => "SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000000",
         };

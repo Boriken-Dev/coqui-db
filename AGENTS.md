@@ -147,10 +147,13 @@ impl Transaction<'_> {
 }
 ```
 
-`now` is one instant per transaction, every call answering the same: PostgreSQL's transaction
-start (`transaction_timestamp()`), SQLite's clock read at the first call (milliseconds; PostgreSQL's
-are microseconds). `Dialect::now_expr()` is that instant on PostgreSQL, and on SQLite the statement's
-own, which may be later than `now`.
+`now` is one instant per transaction, every call answering the same: the clock as the first call
+in the transaction reads it, on both databases (PostgreSQL's `clock_timestamp()`, SQLite's
+`unixepoch`; milliseconds on SQLite, microseconds on PostgreSQL). A transaction that waits on a lock
+before its first call reads the clock after the wait, so call it once the transaction holds what it
+decides on. `Dialect::now_expr()` is the instant of the statement that holds it
+(`statement_timestamp()` on PostgreSQL), which is not `now`'s: bind `now` where the two must
+agree.
 
 Write SQL once with `$n` parameters. On SQLite `$` followed by digits becomes `?` and the digits,
 except inside a quoted string, a quoted name (`"…"`, `` `…` ``, `[…]`) or a comment. `Stats` counts
@@ -516,8 +519,8 @@ with `f` the value floored, `lt` and `le` are `<= f`, `gt` and `ge` are `> f`, `
 `ne` every row with a value, and `in_list` leaves the value out (empty, it matches nothing); a value
 of whole microseconds compares as given.
 `RecordTx::now()` is the database's clock as a `Timestamp`, one instant per transaction, the one
-`Transaction::now` answers (PostgreSQL's transaction start, SQLite's clock at the first call), so a
-transaction's statements share it. It counts milliseconds on SQLite and microseconds on PostgreSQL,
+`Transaction::now` answers (the clock at the first call in the transaction, on both databases), so
+a transaction's statements share it. It counts milliseconds on SQLite and microseconds on PostgreSQL,
 so both kinds keep it as it is.
 
 Plain SQL, for each kind (`$n` parameters as the store binds them):
@@ -525,10 +528,10 @@ Plain SQL, for each kind (`$n` parameters as the store binds them):
 - `TimeSpec`, both stores: compare as the row, `WHERE ("at", "at_nsec") > ($1, $2)`, equality as
   `"at" = $1 AND "at_nsec" = $2`, order `ORDER BY "at", "at_nsec"`, each with `Value::Int` seconds
   and nanoseconds, which the index serves. Write `SET "at" = $1, "at_nsec" = $2`, or the clock:
-  `floor(extract(epoch FROM transaction_timestamp()))::int8` and `(extract(microseconds FROM
-  transaction_timestamp())::int8 % 1000000 * 1000)::int4` on PostgreSQL; `unixepoch()` and
+  `floor(extract(epoch FROM statement_timestamp()))::int8` and `(extract(microseconds FROM
+  statement_timestamp())::int8 % 1000000 * 1000)::int4` on PostgreSQL; `unixepoch()` and
   `CAST(round((unixepoch('subsec') - unixepoch()) * 1000) AS INTEGER) * 1000000` on SQLite (the
-  statement's instant, which may be later than `now()`).
+  statement's instant, which is not `now()`'s: bind `now()` where they must agree).
 - `Timestamp` on PostgreSQL: a `timestamptz` as any, read and written with the native functions;
   bind an instant as text, `$1::text::timestamptz` with
   `Value::from(records::floor_microseconds(at))` (see Values): PostgreSQL rounds a finer instant to
@@ -536,7 +539,7 @@ Plain SQL, for each kind (`$n` parameters as the store binds them):
   later than the row the store wrote. To compare with a finer instant `t` as filters do (above),
   with `f` its floored value: `< t` and `<= t` are `<= f`, `> t` and `>= t` are `> f`, `= t` matches
   nothing and `<> t` every row that holds an instant; when `t` is already whole microseconds, use
-  it as it is. Write the clock as `transaction_timestamp()`, and format it with
+  it as it is. Write the clock as `statement_timestamp()`, and format it with
   `to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.
 - `Timestamp` on SQLite: a `Value::Int` of microseconds, or the clock as
   `CAST(unixepoch('subsec') * 1000000 AS INTEGER)`; read it as a time with
@@ -892,7 +895,8 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
   different schemas of one database hear each other on a shared name. Tests give each channel a name of
   their own.
 - Leases and claims are judged on the database's clock (`tx.now()`), never the caller's, at one
-  instant per transaction: a `ttl` counts from it, not from the commit.
+  instant per transaction, the clock at its first read: a `ttl` counts from it, not from the
+  commit.
 - `session_setting` is PostgreSQL's and `sqlite_pragma` is SQLite's: each is ignored by the other.
 - A PostgreSQL parameter of type `box`, `jsonb`, `timestamptz` or `float4` needs a cast in the SQL
   (`$1::text::jsonb`); see Values.
