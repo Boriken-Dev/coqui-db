@@ -654,8 +654,9 @@ write never deadlock. On SQLite, whose write transaction holds the whole databas
 the versions only.
 
 **Rolling deploys.** Each counter carries the version of its schema, and each counter read (a
-`hold`, a transaction's first write to a table) reads it from the row it locks, in the same
-statement. When a newer build migrated the database since this store opened it, the write is
+`hold`, a transaction's first write to a table) checks the higher of the row's version and the
+schema's kept version in `coqui_db_schema`, in the same statement, so a migration by an earlier
+build, which raises the kept version and leaves the counters as they were, is seen too. When a newer build migrated the database since this store opened it, the write is
 `SchemaNewer` and nothing is written; a version below the store's is `SchemaLacking`. No extra
 round trip. A migration takes its schema's counters, in `hold`'s order, and sets their version
 before its first step: a writer that comes after waits on them and is refused once the migration
@@ -665,7 +666,7 @@ has not yet taken its counter can meet a migration in a deadlock; the database f
 migration runs again (at most 4 runs) and `Store::write` runs the writer again. A database kept
 by an earlier build gains `coqui_db_revisions.version` at its next open, filled from each
 schema's kept version in `coqui_db_schema`; a counter an earlier build still adds carries none,
-and is checked against the schema's kept version instead, as before.
+and the kept version stands alone for it.
 
 **Unique constraints.** `unique(name, columns)` declares a UNIQUE constraint outside the key, named
 (the name is what `Error::constraint` gives back): PostgreSQL `ALTER TABLE … ADD CONSTRAINT "name"

@@ -633,16 +633,22 @@ fn tables_in(tables: &[String], params: &mut Vec<Param>) -> String {
     format!("IN ({})", places.join(", "))
 }
 
-/// The version a counter row carries: its own, kept in step by every migration of its schema,
-/// or the schema's kept version for a row an earlier build added without one.
+/// The version a writer of a counter row checks: the higher of the row's own, which every
+/// migration of its schema sets first, and the schema's kept version, either one standing alone
+/// when the other is empty.
 ///
-/// The row's own column is what a writer must read: after waiting on the row's lock,
-/// PostgreSQL reads the locked row again, but not another table joined to it.
-fn row_version(row: &str) -> String {
-    format!(
-        "COALESCE({row}.version, (SELECT s.version FROM {VERSION_TABLE} s WHERE s.name = \
-         {row}.owner))"
-    )
+/// The row's own is what a writer that waited on the row's lock sees fresh: PostgreSQL reads
+/// the locked row again, never another table joined to it. The kept version covers a migration
+/// by an earlier build, which raised it and left the counters as they were.
+fn row_version(row: &str, dialect: Dialect) -> String {
+    let kept = format!("(SELECT s.version FROM {VERSION_TABLE} s WHERE s.name = {row}.owner)");
+    if dialect == Dialect::Postgres {
+        // GREATEST passes over an empty value.
+        format!("GREATEST({row}.version, {kept})")
+    } else {
+        // SQLite's max is empty when any value is.
+        format!("max(COALESCE({row}.version, {kept}), COALESCE({kept}, {row}.version))")
+    }
 }
 
 /// Each of `tables`' counter and the version of its schema it carries, locked to the end of the
@@ -664,7 +670,7 @@ pub(crate) fn hold(tables: &[String], dialect: Dialect) -> Statement {
         format!(
             "SELECT r.tbl, r.revision, {} FROM {REVISIONS} r WHERE r.tbl {names} \
              ORDER BY {order}{lock}",
-            row_version("r")
+            row_version("r", dialect)
         ),
         params,
     )
@@ -681,18 +687,18 @@ pub(crate) fn lock(table: &str, dialect: Dialect) -> Statement {
     Statement::rows(
         format!(
             "SELECT r.revision, {} FROM {REVISIONS} r WHERE r.tbl = $1{lock}",
-            row_version("r")
+            row_version("r", dialect)
         ),
         vec![Param::Value(Value::from(table))],
     )
 }
 
 /// Moves `table`'s counter on by one; answers it and the version of its schema it carries.
-pub(crate) fn bump(table: &str) -> Statement {
+pub(crate) fn bump(table: &str, dialect: Dialect) -> Statement {
     Statement::rows(
         format!(
             "UPDATE {REVISIONS} SET revision = revision + 1 WHERE tbl = $1 RETURNING revision, {}",
-            row_version(REVISIONS)
+            row_version(REVISIONS, dialect)
         ),
         vec![Param::Value(Value::from(table))],
     )
@@ -994,26 +1000,27 @@ mod tests {
         let held = hold(&names(&["b", "a"]), Dialect::Postgres);
         assert_eq!(
             held.sql,
-            "SELECT r.tbl, r.revision, COALESCE(r.version, (SELECT s.version FROM \
+            "SELECT r.tbl, r.revision, GREATEST(r.version, (SELECT s.version FROM \
              coqui_db_schema s WHERE s.name = r.owner)) FROM coqui_db_revisions r WHERE r.tbl IN \
              ($1, $2) ORDER BY lower(r.tbl COLLATE \"C\"), r.tbl COLLATE \"C\" FOR UPDATE OF r"
         );
         assert_eq!(values(&held.params), [Value::from("b"), Value::from("a")]);
         assert_eq!(
             hold(&names(&["b"]), Dialect::Sqlite).sql,
-            "SELECT r.tbl, r.revision, COALESCE(r.version, (SELECT s.version FROM \
-             coqui_db_schema s WHERE s.name = r.owner)) FROM coqui_db_revisions r WHERE r.tbl IN \
-             ($1) ORDER BY lower(r.tbl), r.tbl"
+            "SELECT r.tbl, r.revision, max(COALESCE(r.version, (SELECT s.version FROM \
+             coqui_db_schema s WHERE s.name = r.owner)), COALESCE((SELECT s.version FROM \
+             coqui_db_schema s WHERE s.name = r.owner), r.version)) FROM coqui_db_revisions r \
+             WHERE r.tbl IN ($1) ORDER BY lower(r.tbl), r.tbl"
         );
         assert_eq!(
             lock("t", Dialect::Postgres).sql,
-            "SELECT r.revision, COALESCE(r.version, (SELECT s.version FROM coqui_db_schema s \
+            "SELECT r.revision, GREATEST(r.version, (SELECT s.version FROM coqui_db_schema s \
              WHERE s.name = r.owner)) FROM coqui_db_revisions r WHERE r.tbl = $1 FOR UPDATE OF r"
         );
         assert_eq!(
-            bump("t").sql,
+            bump("t", Dialect::Postgres).sql,
             "UPDATE coqui_db_revisions SET revision = revision + 1 WHERE tbl = $1 RETURNING \
-             revision, COALESCE(coqui_db_revisions.version, (SELECT s.version FROM \
+             revision, GREATEST(coqui_db_revisions.version, (SELECT s.version FROM \
              coqui_db_schema s WHERE s.name = coqui_db_revisions.owner))"
         );
         let summed = counter_of(&names(&["b", "a", "b"]), Dialect::Postgres);

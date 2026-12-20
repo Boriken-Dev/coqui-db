@@ -2379,3 +2379,60 @@ pub fn a_sqlite_expr_now_comparison_uses_the_column_index(maker: &dyn Maker) {
     );
     assert!(native.contains("INDEX"), "{native}");
 }
+
+/// A build from before counters carried their schema's version migrates the database while a
+/// store of the version before is open: it alters a table and raises the kept version, and
+/// leaves the counters as they were. The open store's writes are still refused.
+pub fn a_migration_by_an_earlier_build_is_still_refused(maker: &dyn Maker) {
+    let (first, second) = (tallies("earlier_a"), tallies("earlier_b"));
+    let store = maker
+        .store(&named("earlier", 1, &[&first, &second]))
+        .unwrap();
+    store.write(|tx| tx.put(&first, &tally("x", 1))).unwrap();
+    maker
+        .database()
+        .unwrap()
+        .write(|tx| {
+            tx.batch("ALTER TABLE earlier_a ADD COLUMN extra INTEGER NOT NULL DEFAULT 0")?;
+            tx.execute(
+                "UPDATE coqui_db_schema SET version = 2 WHERE name = 'earlier'",
+                &[],
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        counter_versions(maker, "earlier"),
+        [
+            ("earlier_a".to_owned(), Some(1)),
+            ("earlier_b".to_owned(), Some(1))
+        ],
+        "the earlier build left the counters as they were"
+    );
+    let held = store
+        .write(|tx| {
+            tx.hold(&[&first])?;
+            tx.put(&first, &tally("y", 2))
+        })
+        .unwrap_err();
+    assert_eq!(held.kind(), ErrorKind::SchemaNewer, "{held}");
+    let unheld = store
+        .write(|tx| tx.put(&second, &tally("y", 2)))
+        .unwrap_err();
+    assert_eq!(unheld.kind(), ErrorKind::SchemaNewer, "{unheld}");
+    let removed = store
+        .write(|tx| tx.delete_where(&first, &Filter::eq("key", "x")))
+        .unwrap_err();
+    assert_eq!(removed.kind(), ErrorKind::SchemaNewer, "{removed}");
+    let database = maker.database().unwrap();
+    for table in ["earlier_a", "earlier_b"] {
+        assert_eq!(
+            number(
+                &database,
+                &format!("SELECT count(*) FROM {table} WHERE key = 'y'"),
+                &[]
+            ),
+            0,
+            "nothing written to {table}"
+        );
+    }
+}

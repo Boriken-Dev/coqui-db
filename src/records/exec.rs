@@ -170,7 +170,8 @@ impl<'a> Exec<'a> {
 
     fn bump(&mut self, table: &str) -> Result<()> {
         if !matches!(self.state.counter(table), Some(Counter::Moved(_))) {
-            let (revision, version) = self.counter_row(&render::bump(table), table)?;
+            let (revision, version) =
+                self.counter_row(&render::bump(table, self.dialect()), table)?;
             self.state.moved(table, revision, version)?;
         }
         Ok(())

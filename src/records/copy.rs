@@ -90,7 +90,7 @@ pub(super) fn copy(
         }
     }
     add_counter(tx, &into.name, owner)?;
-    let (moved, _) = run_given(tx, &render::bump(&into.name))?;
+    let (moved, _) = run_given(tx, &render::bump(&into.name, dialect))?;
     let revision = moved
         .first()
         .map(|row| row.int(0))

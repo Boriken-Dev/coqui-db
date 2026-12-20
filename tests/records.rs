@@ -128,6 +128,7 @@ on_each_store!(
     two_takes_share_the_mail_and_never_take_one_twice,
     a_held_count_then_insert_keeps_its_cap,
     two_held_elections_have_one_winner,
+    a_migration_by_an_earlier_build_is_still_refused,
 );
 
 #[test]

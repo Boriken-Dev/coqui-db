@@ -123,7 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `AnyTable` names tables of several record types in one slice.
 - Records: every counter carries its schema's version (`coqui_db_revisions.version`), which a
   migration sets before its first step with the counters locked, and every counter read checks in
-  the same statement, so a store a newer build has migrated under is `SchemaNewer` at its next
+  the same statement, with the schema's kept version when that is higher (a migration by an
+  earlier build), so a store a newer build has migrated under is `SchemaNewer` at its next
   write, nothing written, including a writer that waited on the migration. A database kept by an
   earlier build gains the column at its next open, filled from each schema's kept version.
 - Records: `RecordTx::update_where` sets columns from expressions on every row a filter answers;
