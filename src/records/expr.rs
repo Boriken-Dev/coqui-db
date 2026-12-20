@@ -1,0 +1,743 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Expressions over a row's columns: what `update_where` sets a column to, and the two sides of a
+//! comparison. Checked against a table, then rendered per store; no caller text reaches SQL.
+
+#![cfg_attr(
+    not(any(feature = "sqlite", feature = "postgres")),
+    allow(dead_code, reason = "only a store renders an expression")
+)]
+
+use core::time::Duration;
+
+use guatiao::Timestamp;
+
+use super::filter::{Filter, Node as FilterNode, Op, column_kind};
+use super::plan::{Const, Param, Part};
+use super::table::{ColumnKind, Def, REVISION, nanoseconds_column};
+use crate::dialect::Dialect;
+use crate::error::{Error, Result};
+use crate::value::Value;
+
+/// A value computed from a row as stored: a column, a value given, the database's clock, and
+/// sums and differences of them. [`RecordTx::update_where`](super::RecordTx::update_where) sets
+/// columns from expressions, and [`eq`](Self::eq) and the other comparisons make a [`Filter`].
+///
+/// An expression is checked against the table before anything is sent (`Usage` otherwise):
+///
+/// - an integer and a number make a number; an instant (a column of either instant kind,
+///   [`now`](Self::now), or a value given as a guatiao `Timestamp` or RFC 3339 text) plus or
+///   minus an integer of nanoseconds ([`duration`](Self::duration) makes one) is an instant, and
+///   an instant minus an instant is an integer of nanoseconds; an instant with a number is
+///   refused, since a double cannot hold nanoseconds since 1970 exactly;
+/// - text, bytes and booleans are only compared and set, never added;
+/// - a nested column is refused anywhere.
+///
+/// Values are always parameters. The constant part of an expression (values, durations,
+/// `now`) is computed when the statement runs, so a comparison of a column with `now()` plus a
+/// duration is a column against one parameter, which an index on the column serves.
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub struct Expr(pub(crate) Term);
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Term {
+    Column(String),
+    Value(Value),
+    Null,
+    Duration(Duration),
+    Now,
+    Add(Box<Term>, Box<Term>),
+    Sub(Box<Term>, Box<Term>),
+    Coalesce(Box<Term>, Box<Term>),
+}
+
+impl Expr {
+    /// The column `name` of the row as stored, or [`REVISION`](super::REVISION).
+    pub fn column(name: &str) -> Self {
+        Self(Term::Column(name.to_owned()))
+    }
+
+    /// `value`, sent as a parameter. An instant is a guatiao `Timestamp` (`Value::from(at)`) or
+    /// RFC 3339 text; `Value::Null` is refused ([`null`](Self::null) empties a column).
+    pub fn value(value: impl Into<Value>) -> Self {
+        Self(Term::Value(value.into()))
+    }
+
+    /// Empty: only what `update_where` sets a nullable column to.
+    pub fn null() -> Self {
+        Self(Term::Null)
+    }
+
+    /// `span` as an integer of nanoseconds, what an instant is moved by; one past what 64 bits
+    /// hold (about 292 years) is refused.
+    pub fn duration(span: Duration) -> Self {
+        Self(Term::Duration(span))
+    }
+
+    /// The database's clock: the instant [`RecordTx::now`](super::RecordTx::now) answers, the
+    /// clock as the transaction first read it, on both stores. A statement holding it reads the
+    /// clock then if the transaction has not, so call `hold` first when a transaction waits.
+    pub fn now() -> Self {
+        Self(Term::Now)
+    }
+
+    /// This plus `other`.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "an expression is built, never computed: `+` would read as arithmetic in Rust"
+    )]
+    pub fn add(self, other: Expr) -> Self {
+        Self(Term::Add(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// This minus `other`.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "an expression is built, never computed: `-` would read as arithmetic in Rust"
+    )]
+    pub fn sub(self, other: Expr) -> Self {
+        Self(Term::Sub(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// This, or `other` where this is empty.
+    pub fn coalesce(self, other: Expr) -> Self {
+        Self(Term::Coalesce(Box::new(self.0), Box::new(other.0)))
+    }
+
+    fn compare(self, op: Op, other: Expr) -> Filter {
+        Filter(FilterNode::Expr(op, self.0, other.0))
+    }
+
+    /// Rows where this equals `other`. A comparison with an empty side is false.
+    pub fn eq(self, other: Expr) -> Filter {
+        self.compare(Op::Eq, other)
+    }
+
+    /// Rows where this differs from `other`.
+    pub fn ne(self, other: Expr) -> Filter {
+        self.compare(Op::Ne, other)
+    }
+
+    /// Rows where this is less than `other`.
+    pub fn lt(self, other: Expr) -> Filter {
+        self.compare(Op::Lt, other)
+    }
+
+    /// Rows where this is at most `other`.
+    pub fn le(self, other: Expr) -> Filter {
+        self.compare(Op::Le, other)
+    }
+
+    /// Rows where this is greater than `other`.
+    pub fn gt(self, other: Expr) -> Filter {
+        self.compare(Op::Gt, other)
+    }
+
+    /// Rows where this is at least `other`.
+    pub fn ge(self, other: Expr) -> Filter {
+        self.compare(Op::Ge, other)
+    }
+}
+
+/// What an expression computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Int,
+    Real,
+    Text,
+    Bytes,
+    Bool,
+    Instant,
+}
+
+/// The kind a column of `kind` holds.
+pub(crate) fn kind_of(kind: ColumnKind) -> Option<Kind> {
+    Some(match kind {
+        ColumnKind::Int => Kind::Int,
+        ColumnKind::Real => Kind::Real,
+        ColumnKind::Text => Kind::Text,
+        ColumnKind::Bytes => Kind::Bytes,
+        ColumnKind::Bool => Kind::Bool,
+        ColumnKind::TimeSpec | ColumnKind::Timestamp => Kind::Instant,
+        _ => return None,
+    })
+}
+
+/// An expression checked against a table: each node's kind known, its constants gathered for
+/// the executor.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Lowered {
+    /// A number or an instant the executor computes.
+    Const(Const, Kind),
+    /// Text, bytes or a boolean given.
+    Value(Value, Kind),
+    Null(Kind),
+    Column(String, ColumnKind),
+    /// `left + right` or `left - right`, of `kind`.
+    Arith(bool, Box<Lowered>, Box<Lowered>, Kind),
+    Coalesce(Box<Lowered>, Box<Lowered>, Kind),
+}
+
+impl Lowered {
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            Self::Const(_, kind)
+            | Self::Value(_, kind)
+            | Self::Null(kind)
+            | Self::Arith(.., kind)
+            | Self::Coalesce(.., kind) => *kind,
+            Self::Column(_, kind) => kind_of(*kind).unwrap_or(Kind::Bytes),
+        }
+    }
+
+    fn constant(&self) -> Option<&Const> {
+        match self {
+            Self::Const(constant, _) => Some(constant),
+            _ => None,
+        }
+    }
+}
+
+/// An expression checked, and whether it may be empty.
+struct Checked {
+    lowered: Lowered,
+    nullable: bool,
+}
+
+fn refused(def: &Def, reason: impl core::fmt::Display) -> Error {
+    Error::usage(format!("table {}: {reason}", def.name))
+}
+
+fn lower(def: &Def, term: &Term) -> Result<Checked> {
+    Ok(match term {
+        Term::Column(name) => {
+            let kind = column_kind(def, name)?;
+            if kind == ColumnKind::Nested {
+                return Err(refused(
+                    def,
+                    format!("nested column {name} is in no expression"),
+                ));
+            }
+            let nullable = name != REVISION
+                && def
+                    .position(name)
+                    .is_some_and(|index| def.columns[index].is_nullable());
+            Checked {
+                lowered: Lowered::Column(name.clone(), kind),
+                nullable,
+            }
+        }
+        Term::Value(value) => Checked {
+            lowered: match value {
+                Value::Null => {
+                    return Err(refused(
+                        def,
+                        "an expression's value is never Null: Expr::null empties a column",
+                    ));
+                }
+                Value::Int(number) => Lowered::Const(Const::Int(*number), Kind::Int),
+                Value::Real(number) => Lowered::Const(Const::Real(*number), Kind::Real),
+                Value::Text(_) => Lowered::Value(value.clone(), Kind::Text),
+                Value::Bytes(_) => Lowered::Value(value.clone(), Kind::Bytes),
+            },
+            nullable: false,
+        },
+        Term::Null => Checked {
+            lowered: Lowered::Null(Kind::Int),
+            nullable: true,
+        },
+        Term::Duration(span) => {
+            let nanos = i64::try_from(span.as_nanos())
+                .map_err(|_| refused(def, "a duration is past the nanoseconds 64 bits hold"))?;
+            Checked {
+                lowered: Lowered::Const(Const::Int(nanos), Kind::Int),
+                nullable: false,
+            }
+        }
+        Term::Now => Checked {
+            lowered: Lowered::Const(Const::Now, Kind::Instant),
+            nullable: false,
+        },
+        Term::Add(left, right) | Term::Sub(left, right) => {
+            let add = matches!(term, Term::Add(..));
+            arith(def, add, lower(def, left)?, lower(def, right)?)?
+        }
+        Term::Coalesce(left, right) => {
+            let left = lower(def, left)?;
+            let right = lower(def, right)?;
+            let left_null = matches!(left.lowered, Lowered::Null(_));
+            let (left_lowered, right_lowered) = unify(def, left.lowered, right.lowered)?;
+            let kind = joined(def, left_lowered.kind(), right_lowered.kind())?;
+            match (left_null, left.nullable) {
+                (true, _) => Checked {
+                    lowered: right_lowered,
+                    nullable: right.nullable,
+                },
+                (false, false) => Checked {
+                    lowered: left_lowered,
+                    nullable: false,
+                },
+                (false, true) => Checked {
+                    lowered: Lowered::Coalesce(
+                        Box::new(left_lowered),
+                        Box::new(right_lowered),
+                        kind,
+                    ),
+                    nullable: right.nullable,
+                },
+            }
+        }
+    })
+}
+
+/// `left` and `right` of one kind: text given beside an instant read as an instant, an empty
+/// one taking the other's kind.
+fn unify(def: &Def, left: Lowered, right: Lowered) -> Result<(Lowered, Lowered)> {
+    let (left_kind, right_kind) = (left.kind(), right.kind());
+    Ok(match (&left, &right) {
+        (Lowered::Null(_), _) => (Lowered::Null(right_kind), right),
+        (_, Lowered::Null(_)) => (left, Lowered::Null(left_kind)),
+        _ if left_kind == Kind::Instant => (left, fit(def, right, Kind::Instant)?),
+        _ if right_kind == Kind::Instant => (fit(def, left, Kind::Instant)?, right),
+        _ if left_kind == Kind::Bool => (left, fit(def, right, Kind::Bool)?),
+        _ if right_kind == Kind::Bool => (fit(def, left, Kind::Bool)?, right),
+        _ => (left, right),
+    })
+}
+
+/// The kind two sides of one comparison or `coalesce` make.
+fn joined(def: &Def, left: Kind, right: Kind) -> Result<Kind> {
+    match (left, right) {
+        (left, right) if left == right => Ok(left),
+        (Kind::Int | Kind::Real, Kind::Int | Kind::Real) => Ok(Kind::Real),
+        _ => Err(refused(
+            def,
+            format!("an expression puts {left:?} beside {right:?}, which do not compare"),
+        )),
+    }
+}
+
+fn arith(def: &Def, add: bool, left: Checked, right: Checked) -> Result<Checked> {
+    let nullable = left.nullable || right.nullable;
+    let instant_text = |lowered: &Lowered| matches!(lowered, Lowered::Value(Value::Text(_), _));
+    let mut left_lowered = left.lowered;
+    let mut right_lowered = right.lowered;
+    // Text beside an instant or a duration is an instant.
+    if instant_text(&left_lowered) && matches!(right_lowered.kind(), Kind::Int | Kind::Instant) {
+        left_lowered = fit(def, left_lowered, Kind::Instant)?;
+    }
+    if instant_text(&right_lowered) && left_lowered.kind() == Kind::Instant {
+        right_lowered = fit(def, right_lowered, Kind::Instant)?;
+    }
+    let kind = match (left_lowered.kind(), right_lowered.kind()) {
+        (Kind::Instant, Kind::Int) => Kind::Instant,
+        (Kind::Int, Kind::Instant) if add => Kind::Instant,
+        (Kind::Instant, Kind::Instant) if !add => Kind::Int,
+        (Kind::Int, Kind::Int) => Kind::Int,
+        (Kind::Int | Kind::Real, Kind::Int | Kind::Real) => Kind::Real,
+        (Kind::Instant, Kind::Real) | (Kind::Real, Kind::Instant) => {
+            return Err(refused(
+                def,
+                "an instant moves by an integer of nanoseconds (Expr::duration), never a real \
+                 number, which cannot hold them exactly",
+            ));
+        }
+        (left, right) => {
+            let op = if add { "plus" } else { "minus" };
+            return Err(refused(
+                def,
+                format!("an expression of {left:?} {op} {right:?} has no meaning"),
+            ));
+        }
+    };
+    // An instant is kept on the left, the integer it moves by on the right.
+    if kind == Kind::Instant && left_lowered.kind() == Kind::Int {
+        core::mem::swap(&mut left_lowered, &mut right_lowered);
+    }
+    let lowered = match (left_lowered.constant(), right_lowered.constant()) {
+        (Some(left), Some(right)) => {
+            let (left, right) = (Box::new(left.clone()), Box::new(right.clone()));
+            Lowered::Const(
+                if add {
+                    Const::Add(left, right)
+                } else {
+                    Const::Sub(left, right)
+                },
+                kind,
+            )
+        }
+        _ => Lowered::Arith(add, Box::new(left_lowered), Box::new(right_lowered), kind),
+    };
+    Ok(Checked { lowered, nullable })
+}
+
+/// `lowered` as a value of `want`, or `Usage`.
+fn fit(def: &Def, lowered: Lowered, want: Kind) -> Result<Lowered> {
+    let kind = lowered.kind();
+    Ok(match (lowered, want) {
+        (Lowered::Null(_), want) => Lowered::Null(want),
+        (Lowered::Value(Value::Text(text), _), Kind::Instant) => {
+            let at = text.parse::<Timestamp>().map_err(|_| {
+                refused(
+                    def,
+                    "an instant is given as a Timestamp or RFC 3339 text, and this text is \
+                     neither",
+                )
+            })?;
+            Lowered::Const(Const::At(at), Kind::Instant)
+        }
+        (Lowered::Const(Const::Int(flag @ (0 | 1)), _), Kind::Bool) => {
+            Lowered::Value(Value::Int(flag), Kind::Bool)
+        }
+        (lowered, Kind::Real) if kind == Kind::Int => lowered,
+        (lowered, want) if kind == want => lowered,
+        (_, want) => {
+            let hint = if want == Kind::Instant {
+                ": give a Timestamp or RFC 3339 text, an instant column, or now()"
+            } else {
+                ""
+            };
+            return Err(refused(
+                def,
+                format!("an expression of {kind:?} stands where {want:?} is needed{hint}"),
+            ));
+        }
+    })
+}
+
+/// `term` as the value of column `index` of `def`: of the column's kind, and never empty unless
+/// `may_be_empty`.
+pub(crate) fn check_set(
+    def: &Def,
+    index: usize,
+    term: &Term,
+    may_be_empty: bool,
+) -> Result<Lowered> {
+    let column = &def.columns[index];
+    let want = kind_of(column.kind()).ok_or_else(|| {
+        refused(
+            def,
+            format!(
+                "nested column {} is not set from an expression: put the record",
+                column.name()
+            ),
+        )
+    })?;
+    let checked = lower(def, term)?;
+    if checked.nullable && !may_be_empty {
+        return Err(refused(
+            def,
+            format!(
+                "column {} may not be empty, and its expression may be",
+                column.name()
+            ),
+        ));
+    }
+    fit(def, checked.lowered, want).map_err(|_| {
+        refused(
+            def,
+            format!(
+                "column {} holds {want:?}, and its expression is of another kind",
+                column.name()
+            ),
+        )
+    })
+}
+
+/// The two sides of a comparison, checked and of one kind.
+pub(crate) fn check_compare(def: &Def, left: &Term, right: &Term) -> Result<(Lowered, Lowered)> {
+    let left = lower(def, left)?;
+    let right = lower(def, right)?;
+    if matches!(left.lowered, Lowered::Null(_)) || matches!(right.lowered, Lowered::Null(_)) {
+        return Err(refused(
+            def,
+            "a comparison with Expr::null is never true: an empty column is Filter::is_null",
+        ));
+    }
+    let (left, right) = unify(def, left.lowered, right.lowered)?;
+    joined(def, left.kind(), right.kind())?;
+    Ok((left, right))
+}
+
+/// Renders checked expressions for one store, their parameters pushed onto `params`.
+pub(crate) struct Render<'a> {
+    pub(crate) dialect: Dialect,
+    pub(crate) params: &'a mut Vec<Param>,
+}
+
+pub(crate) fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+impl Render<'_> {
+    fn postgres(&self) -> bool {
+        self.dialect == Dialect::Postgres
+    }
+
+    fn push(&mut self, param: Param) -> String {
+        self.params.push(param);
+        format!("${}", self.params.len())
+    }
+
+    /// A constant's part as a parameter, cast where PostgreSQL could not infer its type.
+    pub(crate) fn constant(&mut self, constant: &Const, part: Part, kind: Kind) -> String {
+        let place = self.push(Param::Const(constant.clone(), part));
+        if !self.postgres() {
+            return place;
+        }
+        match part {
+            Part::PostgresFloor | Part::PostgresCeil => format!("{place}::text::timestamptz"),
+            Part::Whole if kind == Kind::Real => format!("{place}::float8"),
+            _ => format!("{place}::int8"),
+        }
+    }
+
+    /// An expression that is not an instant.
+    pub(crate) fn scalar(&mut self, lowered: &Lowered) -> String {
+        match lowered {
+            Lowered::Const(constant, kind) => self.constant(constant, Part::Whole, *kind),
+            Lowered::Value(value, _) => self.push(Param::Value(value.clone())),
+            Lowered::Null(_) => "NULL".to_owned(),
+            Lowered::Column(name, _) => quote(name),
+            // Only an instant minus an instant answers a number: their nanoseconds apart.
+            Lowered::Arith(_, left, right, _) if left.kind() == Kind::Instant => {
+                let (left_seconds, left_nanos) = self.pair(left);
+                let (right_seconds, right_nanos) = self.pair(right);
+                format!(
+                    "(({left_seconds} - {right_seconds}) * 1000000000 + ({left_nanos} - \
+                     {right_nanos}))"
+                )
+            }
+            Lowered::Arith(add, left, right, _) => {
+                let op = if *add { "+" } else { "-" };
+                format!("({} {op} {})", self.scalar(left), self.scalar(right))
+            }
+            Lowered::Coalesce(left, right, _) => {
+                format!("COALESCE({}, {})", self.scalar(left), self.scalar(right))
+            }
+        }
+    }
+
+    /// An integer of nanoseconds as its whole seconds, floored, and the nanoseconds after them;
+    /// negated when `negate`.
+    fn split(&mut self, by: &Lowered, negate: bool) -> (String, String) {
+        if let Lowered::Const(constant, kind) = by {
+            let constant = negated(constant, negate);
+            return (
+                self.constant(&constant, Part::SplitSeconds, *kind),
+                self.constant(&constant, Part::SplitNanoseconds, *kind),
+            );
+        }
+        let mut by = self.scalar(by);
+        if negate {
+            by = format!("(-{by})");
+        }
+        let nanos = format!("((({by} % 1000000000) + 1000000000) % 1000000000)");
+        (format!("(({by} - {nanos}) / 1000000000)"), nanos)
+    }
+
+    /// An integer of nanoseconds as whole microseconds, floored; negated when `negate`.
+    fn micros(&mut self, by: &Lowered, negate: bool) -> String {
+        if let Lowered::Const(constant, kind) = by {
+            return self.constant(&negated(constant, negate), Part::SplitMicros, *kind);
+        }
+        let mut by = self.scalar(by);
+        if negate {
+            by = format!("(-{by})");
+        }
+        format!("(({by} - ((({by} % 1000) + 1000) % 1000)) / 1000)")
+    }
+
+    /// An instant as its whole seconds since 1970, floored, and the nanoseconds after them.
+    pub(crate) fn pair(&mut self, lowered: &Lowered) -> (String, String) {
+        match lowered {
+            Lowered::Column(name, ColumnKind::TimeSpec) => {
+                (quote(name), quote(&nanoseconds_column(name)))
+            }
+            Lowered::Column(name, _) if self.postgres() => {
+                let column = quote(name);
+                (
+                    format!("floor(extract(epoch FROM {column}))::int8"),
+                    format!("(extract(microseconds FROM {column})::int8 % 1000000 * 1000)"),
+                )
+            }
+            Lowered::Column(name, _) => {
+                let column = quote(name);
+                let below = format!("((({column} % 1000000) + 1000000) % 1000000)");
+                (
+                    format!("(({column} - {below}) / 1000000)"),
+                    format!("({below} * 1000)"),
+                )
+            }
+            Lowered::Const(constant, kind) => (
+                self.constant(constant, Part::Seconds, *kind),
+                self.constant(constant, Part::Nanoseconds, *kind),
+            ),
+            Lowered::Arith(add, at, by, _) => {
+                let (seconds, nanos) = self.pair(at);
+                let (by_seconds, by_nanos) = self.split(by, !add);
+                (
+                    format!("({seconds} + {by_seconds} + ({nanos} + {by_nanos}) / 1000000000)"),
+                    format!("(({nanos} + {by_nanos}) % 1000000000)"),
+                )
+            }
+            Lowered::Coalesce(left, right, _) => {
+                let (left_seconds, left_nanos) = self.pair(left);
+                let (right_seconds, right_nanos) = self.pair(right);
+                (
+                    format!("COALESCE({left_seconds}, {right_seconds})"),
+                    format!("COALESCE({left_nanos}, {right_nanos})"),
+                )
+            }
+            Lowered::Null(_) | Lowered::Value(..) => ("NULL".to_owned(), "NULL".to_owned()),
+        }
+    }
+
+    /// An instant in the store's own type: PostgreSQL's `timestamptz`, SQLite's integer of
+    /// microseconds since 1970, floored.
+    pub(crate) fn native(&mut self, lowered: &Lowered) -> String {
+        let postgres = self.postgres();
+        match lowered {
+            Lowered::Column(name, ColumnKind::Timestamp) => quote(name),
+            Lowered::Column(..) => {
+                let (seconds, nanos) = self.pair(lowered);
+                if postgres {
+                    // Exact: a whole number of seconds below 2^53 is a double as it is.
+                    format!(
+                        "(to_timestamp({seconds}) + ({nanos} / 1000) * interval '1 microsecond')"
+                    )
+                } else {
+                    format!("({seconds} * 1000000 + {nanos} / 1000)")
+                }
+            }
+            Lowered::Const(constant, kind) => {
+                let part = if postgres {
+                    Part::PostgresFloor
+                } else {
+                    Part::MicrosFloor
+                };
+                self.constant(constant, part, *kind)
+            }
+            Lowered::Arith(add, at, by, _) => {
+                let at = self.native(at);
+                let micros = self.micros(by, !add);
+                if postgres {
+                    format!("({at} + {micros} * interval '1 microsecond')")
+                } else {
+                    format!("({at} + {micros})")
+                }
+            }
+            Lowered::Coalesce(left, right, _) => {
+                format!("COALESCE({}, {})", self.native(left), self.native(right))
+            }
+            Lowered::Null(_) | Lowered::Value(..) if postgres => "NULL::timestamptz".to_owned(),
+            Lowered::Null(_) | Lowered::Value(..) => "NULL".to_owned(),
+        }
+    }
+
+    /// A comparison of two checked sides of one kind. A column against a constant instant
+    /// compares as the column's own values do, so an index on the column serves it.
+    pub(crate) fn compare(&mut self, op: Op, left: &Lowered, right: &Lowered) -> String {
+        if left.kind() != Kind::Instant {
+            return format!(
+                "{} {} {}",
+                self.scalar(left),
+                symbol(op),
+                self.scalar(right)
+            );
+        }
+        match (left, right) {
+            (Lowered::Column(name, kind), Lowered::Const(constant, _)) => {
+                self.column_against(name, *kind, op, constant)
+            }
+            (Lowered::Const(constant, _), Lowered::Column(name, kind)) => {
+                self.column_against(name, *kind, flipped(op), constant)
+            }
+            _ => {
+                let (left_seconds, left_nanos) = self.pair(left);
+                let (right_seconds, right_nanos) = self.pair(right);
+                let equal =
+                    format!("({left_seconds} = {right_seconds} AND {left_nanos} = {right_nanos})");
+                match op {
+                    Op::Eq => equal,
+                    Op::Ne => format!("NOT {equal}"),
+                    op => format!(
+                        "({left_seconds}, {left_nanos}) {} ({right_seconds}, {right_nanos})",
+                        symbol(op)
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The instant column `name` against a constant instant. A `Timestamp` keeps microseconds:
+    /// below a finer instant is at most its floor, above it is past its floor, and equal to it
+    /// is nothing, so each comparison is against the floor or the ceiling.
+    fn column_against(&mut self, name: &str, kind: ColumnKind, op: Op, constant: &Const) -> String {
+        let column = quote(name);
+        if kind == ColumnKind::TimeSpec {
+            let seconds = self.constant(constant, Part::Seconds, Kind::Instant);
+            let nanos = self.constant(constant, Part::Nanoseconds, Kind::Instant);
+            let below = quote(&nanoseconds_column(name));
+            return match op {
+                Op::Eq => format!("({column} = {seconds} AND {below} = {nanos})"),
+                Op::Ne => format!("NOT ({column} = {seconds} AND {below} = {nanos})"),
+                op => format!("({column}, {below}) {} ({seconds}, {nanos})", symbol(op)),
+            };
+        }
+        let (floor, ceil) = if self.postgres() {
+            (Part::PostgresFloor, Part::PostgresCeil)
+        } else {
+            (Part::MicrosFloor, Part::MicrosCeil)
+        };
+        let mut bound = |part| self.constant(constant, part, Kind::Instant);
+        match op {
+            Op::Lt => format!("{column} < {}", bound(ceil)),
+            Op::Le => format!("{column} <= {}", bound(floor)),
+            Op::Gt => format!("{column} > {}", bound(floor)),
+            Op::Ge => format!("{column} >= {}", bound(ceil)),
+            Op::Eq => format!(
+                "({column} >= {} AND {column} <= {})",
+                bound(ceil),
+                bound(floor)
+            ),
+            Op::Ne => format!(
+                "({column} < {} OR {column} > {})",
+                bound(ceil),
+                bound(floor)
+            ),
+        }
+    }
+}
+
+fn negated(constant: &Const, negate: bool) -> Const {
+    if negate {
+        Const::Sub(Box::new(Const::Int(0)), Box::new(constant.clone()))
+    } else {
+        constant.clone()
+    }
+}
+
+pub(crate) fn symbol(op: Op) -> &'static str {
+    match op {
+        Op::Eq => "=",
+        Op::Ne => "<>",
+        Op::Lt => "<",
+        Op::Le => "<=",
+        Op::Gt => ">",
+        Op::Ge => ">=",
+    }
+}
+
+fn flipped(op: Op) -> Op {
+    match op {
+        Op::Lt => Op::Gt,
+        Op::Le => Op::Ge,
+        Op::Gt => Op::Lt,
+        Op::Ge => Op::Le,
+        op => op,
+    }
+}

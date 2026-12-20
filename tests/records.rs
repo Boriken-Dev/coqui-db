@@ -98,6 +98,55 @@ on_each_store!(
     an_assigned_key_field_is_a_whole_integer_field_of_the_record,
     a_copy_keeps_an_assigned_key_field_and_its_position,
     a_copy_into_an_assigned_key_field_refuses_a_row_keyed_0,
+    hold_takes_every_table_in_one_statement,
+    require_hold_refuses_every_record_write_without_a_hold,
+    hold_comes_first_once_and_covers_every_write,
+    a_counter_refuses_a_schema_a_newer_build_migrated,
+    update_where_refuses_what_it_cannot_set,
+    update_where_sets_columns_from_expressions_and_stamps_the_rows,
+    increment_inserts_then_adds,
+    take_removes_and_answers_the_rows_it_took,
+    counter_of_moves_when_any_table_is_written,
+    a_unique_refuses_a_duplicate_and_the_transaction_goes_on,
+    a_write_to_a_table_without_a_unique_pays_no_savepoint,
+    a_unique_serves_lookups_on_its_columns,
+    add_unique_makes_the_constraint_or_refuses_colliding_rows,
+    an_identical_unique_is_adopted_and_renamed,
+    a_copy_carries_a_unique_the_new_table_declares,
+    a_copy_whose_rows_collide_on_a_unique_refuses,
+    an_expr_now_sweep_removes_only_what_is_due,
+    expr_now_is_the_transaction_clock_for_every_row,
+    instant_arithmetic_keeps_nanoseconds_and_refuses_reals,
+);
+
+#[test]
+fn unique_build_refusals() {
+    support::records::unique_build_refusals();
+}
+
+/// Runs each named test of the suite on PostgreSQL only: two connections racing, which SQLite's
+/// one writer never lets cross, and PostgreSQL's own plans.
+macro_rules! on_postgres {
+    ($($name:ident),* $(,)?) => {$(
+        #[cfg(feature = "testing")]
+        mod $name {
+            #[test]
+            #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+            fn on_postgres() {
+                crate::support::records::$name(&crate::support::postgres());
+            }
+        }
+    )*};
+}
+
+on_postgres!(
+    an_expr_now_comparison_uses_the_column_index,
+    two_increments_answer_every_number_once,
+    two_takes_share_the_mail_and_never_take_one_twice,
+    a_held_count_then_insert_keeps_its_cap,
+    two_held_elections_have_one_winner,
+    a_held_recover_never_wipes_a_lease_handed_over,
+    writers_that_hold_what_they_write_never_deadlock,
 );
 
 /// Runs each named test of the suite on SQLite only: PostgreSQL's columns are typed, so a

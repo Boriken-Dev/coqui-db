@@ -271,6 +271,11 @@ pub(crate) fn error(error: tokio_postgres::Error) -> Error {
         return Error::new(
             kind,
             format!("PostgreSQL: {}: {}", report.severity(), report.message()),
+        )
+        .with_reported(
+            (kind == ErrorKind::Conflict)
+                .then(|| report.constraint().map(str::to_owned))
+                .flatten(),
         );
     }
     Error::with_source(kind, format!("PostgreSQL: {error}"), error)

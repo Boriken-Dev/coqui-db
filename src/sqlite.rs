@@ -201,7 +201,14 @@ pub(crate) fn error(error: rusqlite::Error) -> Error {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => ErrorKind::TimedOut,
         _ => ErrorKind::Other,
     };
-    Error::new(kind, format!("SQLite: {error}"))
+    // A broken unique constraint is named by its columns: `UNIQUE constraint failed: t.a, t.b`.
+    let reported = match &error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) if kind == ErrorKind::Conflict => message
+            .strip_prefix("UNIQUE constraint failed: ")
+            .map(str::to_owned),
+        _ => None,
+    };
+    Error::new(kind, format!("SQLite: {error}")).with_reported(reported)
 }
 
 #[cfg(test)]

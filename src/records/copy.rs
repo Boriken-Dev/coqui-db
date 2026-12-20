@@ -8,11 +8,13 @@
 use alloc::collections::BTreeMap;
 
 use super::instant;
+use super::plan::Param;
+use super::render::{self, OnConflict};
 use super::row::{self, KeyGiven, Layout};
 use super::sql::{
-    Catalog, REVISIONS, add_counter, assign_past, bump, columns, counters, create_indexes,
-    create_table, index_name, insert, keeps_microseconds, last_assigned, made_name, names, quote,
-    refuse_case_twin, written,
+    Catalog, REVISIONS, add_counter, columns, counters, create_indexes, create_table, held_uniques,
+    index_name, keeps_microseconds, last_assigned, made_name, make_uniques, names, quote,
+    refuse_case_twin, run_given, unique_sql_columns, written,
 };
 use super::table::{Def, Index, is_instant, nanoseconds_column, sql_columns};
 use crate::dialect::Dialect;
@@ -88,7 +90,12 @@ pub(super) fn copy(
         }
     }
     add_counter(tx, &into.name, owner)?;
-    let revision = bump(&mut *tx, &into.name)?;
+    let (moved, _) = run_given(tx, &render::bump(&into.name))?;
+    let revision = moved
+        .first()
+        .map(|row| row.int(0))
+        .transpose()?
+        .ok_or_else(|| super::plan::no_counter(&into.name))?;
     // Only the columns `from` declares: a table made without this crate has no revision.
     let (layouts, fields) = stored_layouts(tx, from)?;
     let read = format!("SELECT {} FROM {}", fields.join(", "), quote(&from.name));
@@ -125,7 +132,15 @@ pub(super) fn copy(
             ))
             .with_row_key(key)
         })?;
-        if insert(&mut *tx, into, &target, &cells, revision, false)? == 0 {
+        let insert = render::insert(
+            into,
+            &target,
+            &cells,
+            Param::Value(Value::Int(revision)),
+            OnConflict::KeepKey,
+            dialect,
+        )?;
+        if run_given(tx, &insert)?.1 == 0 {
             return Err(Error::new(
                 ErrorKind::Conflict,
                 format!(
@@ -179,10 +194,13 @@ pub(super) fn copy(
             .transpose()?
             .flatten()
             .unwrap_or(0);
-        assign_past(&mut *tx, &into.name, column, largest.max(taken))?;
+        for statement in render::assign_past(&into.name, column, largest.max(taken), dialect) {
+            run_given(tx, &statement)?;
+        }
     }
     let indexes = names(tx, &Catalog::Indexes)?;
-    create_indexes(tx, into, &indexes)
+    create_indexes(tx, into, &indexes)?;
+    make_uniques(tx, into)
 }
 
 /// How the table `from` keeps each of its columns, as the database holds it, and what a query
@@ -343,9 +361,22 @@ fn refuse_losses(
         .filter(|index| declared.contains(&like(from, index)))
         .map(|index| index_name(from, index))
         .collect();
+    // A unique of `from` on the columns of one `into` declares: made on the new table.
+    let declared_uniques: Vec<Vec<String>> = into
+        .uniques
+        .iter()
+        .map(|unique| unique_sql_columns(into, unique))
+        .collect();
+    let carried_uniques: Vec<String> = held_uniques(tx, &from.name)?
+        .into_iter()
+        .filter(|held| declared_uniques.contains(&held.columns))
+        .map(|held| held.name.to_ascii_lowercase())
+        .collect();
     let made_again = |name: &str| {
         let name = name.to_ascii_lowercase();
-        carried.contains(&name) || objects.iter().any(|object| object.creates == name)
+        carried.contains(&name)
+            || carried_uniques.contains(&name)
+            || objects.iter().any(|object| object.creates == name)
     };
     let mut found = extras(tx, &from.name)?;
     found.extend(views.iter().map(|(name, view)| Extra {

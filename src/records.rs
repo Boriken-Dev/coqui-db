@@ -12,9 +12,11 @@
 //! a [`Store`] runs [`RecordTx`] transactions over it.
 
 mod clause;
+mod expr;
 mod filter;
 mod flat;
 mod instant;
+mod plan;
 mod row;
 mod schema;
 mod table;
@@ -22,17 +24,22 @@ mod table;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod copy;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod exec;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod render;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod retire;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod sql;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod store;
 
+pub use expr::Expr;
 pub use filter::{Filter, Order};
 pub use instant::floor_microseconds;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use retire::{Retire, Retired};
 pub use schema::{RecordSchema, RecordSchemaBuilder, Step};
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub use store::{Assigned, RecordTx, Store, Stored};
+pub use store::{AnyTable, Assigned, RecordTx, Store, Stored};
 pub use table::{Column, ColumnKind, REVISION, Table};

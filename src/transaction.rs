@@ -243,6 +243,19 @@ impl Transaction<'_> {
         self.failed.as_ref().map(|(kind, _)| *kind)
     }
 
+    /// Forgets the failed statement noted since `clean` (whether none was noted before it):
+    /// for a statement the database undid alone, a SQLite constraint failure or a PostgreSQL
+    /// one rolled back to a savepoint, after which the transaction goes on as it was.
+    #[cfg_attr(
+        not(feature = "records"),
+        allow(dead_code, reason = "only a record write undoes one statement")
+    )]
+    pub(crate) fn undone(&mut self, clean: bool) {
+        if clean {
+            self.failed = None;
+        }
+    }
+
     /// The error a transaction ends in when its work went on after a failed statement and
     /// returned `Ok`: PostgreSQL has rolled it back, and SQLite is made to do the same.
     pub(crate) fn went_on(&self) -> Option<Error> {

@@ -29,6 +29,7 @@ pub(crate) enum StepKind {
     AddTable(String),
     AddColumn(String, String),
     AddIndex(String, Vec<String>),
+    AddUnique(String, String),
     Copy {
         from: Def,
         refused: Option<String>,
@@ -61,6 +62,11 @@ impl fmt::Debug for Step {
                 .debug_tuple("AddIndex")
                 .field(table)
                 .field(columns)
+                .finish(),
+            StepKind::AddUnique(table, name) => formatter
+                .debug_tuple("AddUnique")
+                .field(table)
+                .field(name)
                 .finish(),
             StepKind::Copy {
                 from,
@@ -99,6 +105,15 @@ impl Step {
         ))
     }
 
+    /// Makes the unique constraint `name` that the table `table` declares
+    /// ([`Table::unique`]). A constraint of the same columns the table holds under another name
+    /// is taken and renamed instead. Refused with `InvalidData`, naming the table and the
+    /// constraint and never a value, when rows already collide; the upgrade then changes
+    /// nothing.
+    pub fn add_unique(table: &str, name: &str) -> Self {
+        Self(StepKind::AddUnique(table.to_owned(), name.to_owned()))
+    }
+
     /// Moves every row of the table `from` declares, as it was, into the table `into` as the
     /// schema declares it, through `convert`, then drops the old table. `from` may have the
     /// name of `into` (a table whose columns change) or another (a table renamed).
@@ -116,7 +131,9 @@ impl Step {
     /// The old table is dropped with everything it holds beyond its columns. An index of it is
     /// carried over when `into` declares a like one (the same columns, and the same filter for
     /// a partial one), or when the schema's [`objects`](RecordSchemaBuilder::objects) declare
-    /// it; the views over it are dropped first and those the objects declare made again. Any
+    /// it, and a UNIQUE constraint or unique index when `into` declares a unique of the same
+    /// columns ([`Table::unique`]), made on the new table (`InvalidData` when converted rows
+    /// collide); the views over it are dropped first and those the objects declare made again. Any
     /// other index, UNIQUE constraint, generated column or view refuses the upgrade with `Usage`
     /// naming each, unless [`dropping`](Self::dropping) names it.
     pub fn copy<T>(
@@ -172,7 +189,8 @@ impl Step {
         match &self.0 {
             StepKind::AddTable(table)
             | StepKind::AddColumn(table, _)
-            | StepKind::AddIndex(table, _) => table,
+            | StepKind::AddIndex(table, _)
+            | StepKind::AddUnique(table, _) => table,
             StepKind::Copy { into, .. } => into,
             StepKind::Refused(_) => "",
         }
@@ -195,6 +213,8 @@ pub struct RecordSchema {
     /// tables.
     pub(crate) existing: Option<(i64, Vec<String>)>,
     pub(crate) objects: Objects,
+    /// Whether every record write to its tables needs a `hold` of the table first.
+    pub(crate) require_hold: bool,
 }
 
 /// The indexes and views a schema declares in SQL beside its tables, each dialect's own.
@@ -224,6 +244,7 @@ pub struct RecordSchemaBuilder {
     steps: Vec<(i64, Step)>,
     existing: Option<(i64, Vec<String>)>,
     objects: Vec<Text>,
+    require_hold: bool,
 }
 
 impl RecordSchema {
@@ -237,6 +258,7 @@ impl RecordSchema {
             steps: Vec::new(),
             existing: None,
             objects: Vec::new(),
+            require_hold: false,
         }
     }
 
@@ -291,6 +313,19 @@ impl RecordSchemaBuilder {
         self
     }
 
+    /// Every record write to this schema's tables needs a [`hold`](super::RecordTx::hold) of
+    /// that table earlier in the transaction: one without is `Usage` naming the table and the
+    /// tables held, before anything is sent. The record writes are `insert`, `insert_at`,
+    /// `insert_assigned`, `put`, `put_at`, `update_if`, `delete`, `delete_where`, `delete_all`,
+    /// `update_where`, `increment` and `take`; [`RecordTx::sql`](super::RecordTx::sql) is never
+    /// one. It is the program's write model, so it belongs to the code that declares the tables:
+    /// a schema [`attach`](super::Store::attach)ed without it keeps first-write order, and a
+    /// transaction writing tables of both holds them all, before its first read.
+    pub fn require_hold(mut self) -> Self {
+        self.require_hold = true;
+        self
+    }
+
     /// Indexes and views in SQL beside the tables, which the store makes where missing each time
     /// it opens, after the tables are brought up to date: an index a [`Table`] cannot declare (of
     /// an expression, or of a kind one store has, such as PostgreSQL's GIN), or a view over the
@@ -317,6 +352,7 @@ impl RecordSchemaBuilder {
     /// # Errors
     ///
     /// `Usage` for an empty name, a table refused while it was declared or declared twice, a
+    /// unique constraint's name given twice or as a table's, a
     /// step outside `1..=version` or naming a table, column or index the schema does not
     /// declare, a column added that may not be empty and has no default, a copy whose `into`
     /// keys on other columns than its `from`, an [`existing`](Self::existing) version
@@ -346,6 +382,23 @@ impl RecordSchemaBuilder {
             }
             tables.push(def);
         }
+        let mut uniques: Vec<&str> = Vec::new();
+        for unique in tables.iter().flat_map(|def| &def.uniques) {
+            let taken = uniques
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(&unique.name))
+                || tables
+                    .iter()
+                    .any(|def| def.name.eq_ignore_ascii_case(&unique.name));
+            if taken {
+                return Err(Error::usage(format!(
+                    "unique constraint {} is named twice in the schema, or as a table: the \
+                     database keeps one name for one thing",
+                    unique.name
+                )));
+            }
+            uniques.push(&unique.name);
+        }
         let objects = Objects {
             sqlite: objects_of(&self.objects, Dialect::Sqlite, &tables)?,
             postgres: objects_of(&self.objects, Dialect::Postgres, &tables)?,
@@ -357,6 +410,7 @@ impl RecordSchemaBuilder {
             steps: Vec::new(),
             existing: self.existing,
             objects,
+            require_hold: self.require_hold,
         };
         let mut steps = self.steps;
         for (version, step) in &steps {
@@ -415,9 +469,13 @@ fn objects_of(texts: &[Text], dialect: Dialect, tables: &[Def]) -> Result<Vec<St
             let taken = statements
                 .iter()
                 .any(|other| other.creates == statement.creates)
-                || tables
-                    .iter()
-                    .any(|def| def.name.eq_ignore_ascii_case(&statement.creates));
+                || tables.iter().any(|def| {
+                    def.name.eq_ignore_ascii_case(&statement.creates)
+                        || def
+                            .uniques
+                            .iter()
+                            .any(|unique| unique.name.eq_ignore_ascii_case(&statement.creates))
+                });
             if taken {
                 return Err(Error::usage(format!(
                     "a record schema's objects name {} twice, or as a table",
@@ -483,6 +541,15 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
                 Err(Error::usage(format!(
                     "a step adds an index on {} that table {name} does not declare",
                     columns.join(", ")
+                )))
+            }
+        }
+        StepKind::AddUnique(_, unique) => {
+            if def.unique(unique).is_some() {
+                Ok(())
+            } else {
+                Err(Error::usage(format!(
+                    "a step adds unique constraint {unique}, which table {name} does not declare"
                 )))
             }
         }

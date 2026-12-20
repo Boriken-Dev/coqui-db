@@ -173,6 +173,8 @@ pub(crate) struct Def {
     pub(crate) indexes: Vec<Index>,
     /// The flattened fields, each after the one that holds it.
     pub(crate) groups: Vec<Group>,
+    /// The unique constraints outside the key, in the order declared.
+    pub(crate) uniques: Vec<Unique>,
 }
 
 impl Def {
@@ -211,6 +213,34 @@ impl Def {
             (Some(old), Some(_)) if assigned => Some(old),
             _ => None,
         }
+    }
+}
+
+/// A unique constraint outside the key: its name, as the database calls it, and its columns by
+/// name, resolved when the table is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unique {
+    pub(crate) name: String,
+    pub(crate) columns: Vec<String>,
+}
+
+impl Def {
+    /// The positions of `unique`'s columns, each known when the table was checked.
+    #[cfg_attr(
+        not(any(feature = "sqlite", feature = "postgres")),
+        allow(dead_code, reason = "only a store reads a unique's columns")
+    )]
+    pub(crate) fn unique_columns(&self, unique: &Unique) -> Vec<usize> {
+        unique
+            .columns
+            .iter()
+            .filter_map(|name| self.position(name))
+            .collect()
+    }
+
+    /// The unique constraint named `name`, if the table declares one.
+    pub(crate) fn unique(&self, name: &str) -> Option<&Unique> {
+        self.uniques.iter().find(|unique| unique.name == name)
     }
 }
 
@@ -289,6 +319,7 @@ impl<T> Table<T> {
                 key: Vec::new(),
                 indexes: Vec::new(),
                 groups: Vec::new(),
+                uniques: Vec::new(),
             },
             error: Some(format!("table {name}: {reason}")),
             row: PhantomData,
@@ -310,6 +341,7 @@ impl<T> Table<T> {
                 key: Vec::new(),
                 indexes: Vec::new(),
                 groups: Vec::new(),
+                uniques: Vec::new(),
             },
             error: None,
             row: PhantomData,
@@ -540,6 +572,47 @@ impl<T> Table<T> {
         self
     }
 
+    /// No two rows hold the same values in `columns`, in order: a unique constraint outside the
+    /// key, which the database calls `name`.
+    ///
+    /// Three forms are taken: one nullable column, whose empty values never collide, so many rows
+    /// may leave it empty; one column that may not be empty; several columns, none of which may
+    /// be empty. Refused when the table is checked (`Usage`): a nullable column among several, a
+    /// nested column, columns that hold the whole key (unique already), a column the table lacks,
+    /// a name given twice in one schema, or one starting with `coqui_db_`.
+    ///
+    /// PostgreSQL keeps it as a constraint (`ALTER TABLE … ADD CONSTRAINT name UNIQUE (…)`),
+    /// SQLite as a unique index of that name; either is an index a query on its leading columns
+    /// uses. A write that would break it is `Conflict`, the transaction left usable, with
+    /// [`Error::constraint`](crate::Error::constraint) answering `name`. A store that holds the
+    /// table without it refuses the schema (`SchemaLacking`) until
+    /// [`Step::add_unique`](super::Step::add_unique) makes it, unless the table holds one of the
+    /// same columns under another name, which is taken and renamed. On PostgreSQL a value in it
+    /// is held to what one index entry takes, about 2.7 kB: a longer one fails with the
+    /// database's error.
+    pub fn unique(mut self, name: &str, columns: &[&str]) -> Self {
+        if let Err(reason) = check_name("a unique constraint", name) {
+            self.fail(reason);
+        } else if name.to_ascii_lowercase().starts_with(RESERVED) {
+            self.fail(format!(
+                "a unique constraint's name may not start with {RESERVED}"
+            ));
+        } else if self
+            .def
+            .uniques
+            .iter()
+            .any(|unique| unique.name.eq_ignore_ascii_case(name))
+        {
+            self.fail(format!("unique constraint {name} is declared twice"));
+        } else {
+            self.def.uniques.push(Unique {
+                name: name.to_owned(),
+                columns: columns.iter().map(|&column| column.to_owned()).collect(),
+            });
+        }
+        self
+    }
+
     /// An index on `columns`, in order. A nested column cannot be indexed.
     pub fn index(self, columns: &[&str]) -> Self {
         self.add_index(columns, None)
@@ -635,6 +708,14 @@ impl<T> Table<T> {
         if let Err(reason) = check_nanosecond_columns(&self.def) {
             return Err(Error::usage(format!("table {}: {reason}", self.def.name)));
         }
+        for unique in &self.def.uniques {
+            if let Err(reason) = check_unique(&self.def, unique) {
+                return Err(Error::usage(format!(
+                    "table {}: unique constraint {}: {reason}",
+                    self.def.name, unique.name
+                )));
+            }
+        }
         Ok(&self.def)
     }
 }
@@ -689,6 +770,39 @@ fn check_nanosecond_columns(def: &Def) -> core::result::Result<(), String> {
     Ok(())
 }
 
+/// Refuses a unique constraint outside the forms a table takes.
+fn check_unique(def: &Def, unique: &Unique) -> core::result::Result<(), String> {
+    if unique.columns.is_empty() {
+        return Err("it names no column".to_owned());
+    }
+    let mut positions = Vec::with_capacity(unique.columns.len());
+    for name in &unique.columns {
+        let Some(index) = def.position(name) else {
+            return Err(format!("the table has no column {name}"));
+        };
+        if positions.contains(&index) {
+            return Err(format!("column {name} is named twice"));
+        }
+        let column = &def.columns[index];
+        if column.kind == ColumnKind::Nested {
+            return Err(format!(
+                "column {name} is nested, and has no order to compare"
+            ));
+        }
+        if column.nullable && unique.columns.len() > 1 {
+            return Err(format!(
+                "column {name} may be empty, and a constraint of several columns takes only \
+                 columns that may not"
+            ));
+        }
+        positions.push(index);
+    }
+    if def.key.iter().all(|index| positions.contains(index)) {
+        return Err("its columns hold the whole key, which is unique already".to_owned());
+    }
+    Ok(())
+}
+
 /// Refuses a name no store can keep as it is: empty, longer than 63 bytes, or holding a
 /// control character.
 fn check_name(what: &str, name: &str) -> core::result::Result<(), String> {
@@ -720,6 +834,7 @@ fn fixed(node: &Node) -> core::result::Result<(), String> {
             fixed(left)?;
             fixed(right)
         }
+        Node::Expr(..) => Err("an expression is refused".to_owned()),
         Node::All | Node::IsNull(_) => Ok(()),
     }
 }

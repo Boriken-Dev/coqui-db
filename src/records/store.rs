@@ -4,17 +4,20 @@
 
 //! A store of records over a database, and the transactions that read and write its rows.
 
-use alloc::collections::BTreeMap;
 use core::fmt;
 
 use guatiao::value::visit::{FromWalk, Walk};
 
+use super::exec::{Exec, key_conflict, unique_conflict};
+use super::expr::{Expr, check_set};
 use super::filter::{Filter, Order};
+use super::plan::{Param, Plan, PlanStep, Statement, no_counter};
+use super::render::{self, OnConflict};
 use super::retire::{self, Retire, Retired};
 use super::row::{self, KeyGiven};
 use super::schema::RecordSchema;
 use super::sql::{self, Sql};
-use super::table::{Def, Table};
+use super::table::{ColumnKind, Def, Table};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
@@ -230,7 +233,7 @@ impl Store {
             let result = self.database.write(|tx| {
                 let mut records = RecordTx::new(tx, &self.schemas);
                 let result = work(&mut records);
-                contended = records.sql.contended;
+                contended = records.exec.sql.contended;
                 // A contended statement `work` let go of still ends the run, so it runs again.
                 contended |= tx.failed_kind() == Some(ErrorKind::Contended);
                 result
@@ -244,45 +247,43 @@ impl Store {
     }
 }
 
-/// A transaction that notes a statement the database failed for contention.
-struct Watched<'a> {
-    sql: &'a mut (dyn Sql + 'a),
-    contended: bool,
-}
+mod sealed {
+    use crate::error::Result;
+    use crate::records::RecordSchema;
 
-impl Watched<'_> {
-    fn note<V>(&mut self, result: Result<V>) -> Result<V> {
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() == ErrorKind::Contended)
-        {
-            self.contended = true;
-        }
-        result
+    /// What [`AnyTable`](super::AnyTable) asks of a table, kept out of reach so only this crate's
+    /// tables are any.
+    pub trait Sealed {
+        /// The table's name, once it is found declared as it is in `schemas`.
+        fn declared_name(&self, schemas: &[RecordSchema]) -> Result<String>;
     }
 }
 
-impl Sql for Watched<'_> {
-    fn dialect(&self) -> Dialect {
-        self.sql.dialect()
+/// A [`Table`] of any record type, so one slice names tables of several:
+/// `tx.hold(&[&briefs, &leases])`. Shared between threads as a table is.
+pub trait AnyTable: sealed::Sealed + Send + Sync {}
+
+impl<T> sealed::Sealed for Table<T> {
+    fn declared_name(&self, schemas: &[RecordSchema]) -> Result<String> {
+        declared(self, schemas).map(|def| def.name.clone())
     }
-    fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64> {
-        let result = self.sql.execute(sql, params);
-        self.note(result)
-    }
-    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
-        let result = self.sql.query(sql, params);
-        self.note(result)
-    }
-    fn now(&mut self) -> Result<i64> {
-        let result = self.sql.now();
-        self.note(result)
-    }
-    fn require_write(&self, reason: &str) -> Result<()> {
-        self.sql.require_write(reason)
-    }
-    fn transaction(&mut self, work: &mut dyn FnMut(&mut Transaction<'_>)) {
-        self.sql.transaction(work);
+}
+
+impl<T> AnyTable for Table<T> {}
+
+/// `table` as `schemas` declare it.
+fn declared<'s, T>(table: &Table<T>, schemas: &'s [RecordSchema]) -> Result<&'s Def> {
+    let def = table.checked()?;
+    match schemas.iter().find_map(|schema| schema.def(&def.name)) {
+        Some(declared) if declared == def => Ok(declared),
+        Some(_) => Err(Error::usage(format!(
+            "table {} is declared otherwise in the store's schemas",
+            def.name
+        ))),
+        None => Err(Error::usage(format!(
+            "table {} is in no schema the store has opened or attached",
+            def.name
+        ))),
     }
 }
 
@@ -293,20 +294,28 @@ impl Sql for Watched<'_> {
 /// on once per writing transaction, at its first write, and every row that transaction writes
 /// is stamped with it. [`Store::read`] and [`Store::write`] give one; [`within`](Self::within)
 /// makes one over a transaction of the caller's.
+///
+/// A write takes its table's counter before it touches a row, and holds it to the end of the
+/// transaction, so the writers of one table queue on it. [`hold`](Self::hold) takes the counters
+/// of every table a transaction will write at once, before it reads what it decides on: a
+/// read-decide-write then sees every earlier writer's commit, and transactions that hold what
+/// they write never deadlock. Each counter taken first checks that its schema is still at the
+/// version this store opened or attached (`SchemaNewer` once a newer build migrated it, nothing
+/// written).
 pub struct RecordTx<'a> {
-    sql: Watched<'a>,
-    schemas: &'a [RecordSchema],
-    revisions: BTreeMap<String, i64>,
+    exec: Exec<'a>,
 }
 
 impl fmt::Debug for RecordTx<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RecordTx")
-            .field("dialect", &self.sql.dialect())
+            .field("dialect", &self.exec.dialect())
             .finish_non_exhaustive()
     }
 }
+
+const WRITE: &str = "a record is written in a write transaction";
 
 impl<'a> RecordTx<'a> {
     /// The record operations of `store` in `tx`, a transaction the caller began on the store's
@@ -332,42 +341,67 @@ impl<'a> RecordTx<'a> {
 
     fn new(sql: &'a mut (dyn Sql + 'a), schemas: &'a [RecordSchema]) -> Self {
         Self {
-            sql: Watched {
-                sql,
-                contended: false,
-            },
-            schemas,
-            revisions: BTreeMap::new(),
+            exec: Exec::new(sql, schemas),
         }
     }
 
     /// The table as the store's schemas declare it.
     fn def<T>(&self, table: &Table<T>) -> Result<&'a Def> {
-        let def = table.checked()?;
-        match self.schemas.iter().find_map(|schema| schema.def(&def.name)) {
-            Some(declared) if declared == def => Ok(declared),
-            Some(_) => Err(Error::usage(format!(
-                "table {} is declared otherwise in the store's schemas",
-                def.name
-            ))),
-            None => Err(Error::usage(format!(
-                "table {} is in no schema the store has opened or attached",
-                def.name
-            ))),
-        }
+        declared(table, self.exec.schemas)
     }
 
-    /// The revision this transaction stamps `def`'s rows with, moving the table's counter on at
-    /// its first write.
-    fn revision(&mut self, def: &Def) -> Result<i64> {
-        self.sql
-            .require_write("a record is written in a write transaction")?;
-        if let Some(revision) = self.revisions.get(&def.name) {
-            return Ok(*revision);
+    /// Refuses a write to `def` this transaction may not make: in a read transaction, to a table
+    /// not held after a `hold`, or to a table of a schema that requires `hold` without one.
+    fn writing(&mut self, def: &Def) -> Result<()> {
+        self.exec.sql.require_write(WRITE)?;
+        let required = self
+            .exec
+            .schemas
+            .iter()
+            .any(|schema| schema.require_hold && schema.def(&def.name).is_some());
+        self.exec.state.may_write(&def.name, required)
+    }
+
+    /// The revision this transaction has stamped `def`'s rows with.
+    fn stamped(&self, def: &Def) -> Result<i64> {
+        self.exec
+            .state
+            .stamp(&def.name)
+            .ok_or_else(|| no_counter(&def.name))
+    }
+
+    /// Takes the counters of `tables` now, every one this transaction will write, before the
+    /// work reads what it decides on: in name order (compared without letter case), in one
+    /// statement, each locked to the end of the transaction, without moving them.
+    ///
+    /// It is the transaction's first record write: after a write or an earlier `hold` it is
+    /// `Usage`, since a late one would break the order. After it, a record write to a table not
+    /// held is `Usage`, naming the table and the tables held. [`sql`](Self::sql) is never a
+    /// record write: SQL beside the records may run before or after it, and its own row locks
+    /// come after the counters when it runs after. A transaction writing tables of a schema
+    /// that [requires it](super::RecordSchemaBuilder::require_hold) and of one that does not
+    /// holds them all.
+    ///
+    /// Read [`now`](Self::now) after `hold`: a clock read before a wait for the counters would
+    /// judge expiry by a stale instant. On SQLite, whose write transaction holds the whole
+    /// database, it checks the schemas' versions only.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` as above, in a read transaction, and for a table no schema of the store
+    /// declares; `SchemaNewer` when a newer build migrated a held table's schema since this
+    /// store opened it, nothing written.
+    pub fn hold(&mut self, tables: &[&dyn AnyTable]) -> Result<()> {
+        self.exec.sql.require_write(WRITE)?;
+        let mut names = Vec::with_capacity(tables.len());
+        for table in tables {
+            let name = table.declared_name(self.exec.schemas)?;
+            if !names.contains(&name) {
+                names.push(name);
+            }
         }
-        let revision = sql::bump(&mut self.sql, &def.name)?;
-        self.revisions.insert(def.name.clone(), revision);
-        Ok(revision)
+        self.exec.state.may_hold()?;
+        self.exec.unguarded(&[PlanStep::Hold(names)]).map(|_| ())
     }
 
     fn write<T: Walk + ?Sized>(
@@ -377,36 +411,68 @@ impl<'a> RecordTx<'a> {
         row: &T,
         replace: bool,
     ) -> Result<i64> {
-        self.sql
-            .require_write("a record is written in a write transaction")?;
+        self.exec.sql.require_write(WRITE)?;
         let cells = row::encode(def, row, key)?;
-        if let Some(index) = def.assigned()
-            && def.columns[index].is_field()
-            && cells[index] == Value::Int(0)
-        {
-            return Err(Error::usage(format!(
-                "table {}: field {} is 0, which marks a record the database has not given its \
-                 key: insert_assigned adds it",
-                def.name,
-                def.columns[index].name()
-            )));
-        }
-        let revision = self.revision(def)?;
-        let written = sql::insert(&mut self.sql, def, &def.name, &cells, revision, replace)?;
-        if written == 0 {
-            return Err(Error::new(
-                ErrorKind::Conflict,
-                format!("table {} already holds a row of that key", def.name),
-            ));
+        refuse_unassigned(def, &cells)?;
+        self.writing(def)?;
+        let dialect = self.exec.dialect();
+        let uniques = !def.uniques.is_empty();
+        let on_conflict = match (replace, uniques) {
+            (true, _) => OnConflict::ReplaceKey,
+            (false, true) => OnConflict::KeepAny,
+            (false, false) => OnConflict::KeepKey,
+        };
+        let insert = render::insert(def, &def.name, &cells, revision(def), on_conflict, dialect)?;
+        let plan = Plan {
+            steps: vec![PlanStep::Bump(def.name.clone()), PlanStep::Run(insert)],
+            guarded: replace && uniques,
+        };
+        if self.exec.run(def, &plan)?.changed == 0 {
+            return Err(self.met(def, &cells)?);
         }
         // SQLite's AUTOINCREMENT moves past a key given; PostgreSQL's identity does not.
         if let Some(index) = def.assigned()
             && let Value::Int(key) = cells[index]
-            && self.sql.dialect() == Dialect::Postgres
+            && dialect == Dialect::Postgres
         {
-            sql::assign_past(&mut self.sql, &def.name, def.columns[index].name(), key)?;
+            for statement in render::assign_past(&def.name, def.columns[index].name(), key, dialect)
+            {
+                self.exec.statement(&statement)?;
+            }
         }
-        Ok(revision)
+        self.stamped(def)
+    }
+
+    /// The `Conflict` of an insert that left out `cells`: the key's, or the unique
+    /// constraint's the row met.
+    fn met(&mut self, def: &Def, cells: &[Value]) -> Result<Error> {
+        if def.uniques.is_empty() {
+            return Ok(key_conflict(def));
+        }
+        let which = render::which_constraint(def, cells, self.exec.dialect())?;
+        let found = self
+            .exec
+            .statement(&which)?
+            .rows
+            .first()
+            .map(|row| row.int(0))
+            .transpose()?
+            .unwrap_or(-1);
+        let unique = usize::try_from(found - 1)
+            .ok()
+            .and_then(|position| def.uniques.get(position));
+        Ok(match (found, unique) {
+            (0, _) => key_conflict(def),
+            (_, Some(unique)) => unique_conflict(def, &unique.name),
+            _ => Error::new(
+                ErrorKind::Conflict,
+                format!(
+                    "table {}: the row met a row another transaction wrote, which this one does \
+                     not see",
+                    def.name
+                ),
+            ),
+        })
     }
 
     /// Adds `row` to a table whose key the database assigns ([`Table::assigned_key`] or
@@ -417,30 +483,47 @@ impl<'a> RecordTx<'a> {
     ///
     /// # Errors
     ///
-    /// `Usage` in a read transaction, for a table whose key is not assigned, and for a record
-    /// whose key field holds anything but 0; `InvalidData` naming the field for a record the
-    /// table cannot hold.
+    /// `Conflict` naming the [unique constraint](Table::unique) the row breaks, the transaction
+    /// left usable; `Usage` in a read transaction, for a table whose key is not assigned, and
+    /// for a record whose key field holds anything but 0; `InvalidData` naming the field for a
+    /// record the table cannot hold.
     pub fn insert_assigned<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<Assigned> {
         let def = self.def(table)?;
-        self.sql
-            .require_write("a record is written in a write transaction")?;
+        self.exec.sql.require_write(WRITE)?;
         let cells = row::encode(def, row, KeyGiven::Assigned)?;
         let index = def
             .assigned()
             .ok_or_else(|| Error::usage(format!("table {} assigns no key", def.name)))?;
-        let revision = self.revision(def)?;
-        let key = sql::insert_assigned(&mut self.sql, def, index, &cells, revision)?;
-        Ok(Assigned { key, revision })
+        self.writing(def)?;
+        let insert =
+            render::insert_assigned(def, index, &cells, revision(def), self.exec.dialect())?;
+        let plan = Plan {
+            steps: vec![PlanStep::Bump(def.name.clone()), PlanStep::Run(insert)],
+            guarded: !def.uniques.is_empty(),
+        };
+        let key = self
+            .exec
+            .run(def, &plan)?
+            .rows
+            .first()
+            .map(|row| row.int(0))
+            .transpose()?
+            .ok_or_else(|| Error::invalid_data(format!("table {} assigned no key", def.name)))?;
+        Ok(Assigned {
+            key,
+            revision: self.stamped(def)?,
+        })
     }
 
     /// Adds `row`, whose key is in the record, and answers its revision.
     ///
     /// # Errors
     ///
-    /// `Conflict` when a row of its key is there, the transaction left usable; `Usage` in a read
-    /// transaction, for a table keyed on a column outside the record, and for a record whose
-    /// assigned key field ([`Table::assigned_key_field`]) is 0; `InvalidData` naming the field
-    /// for a record the table cannot hold.
+    /// `Conflict` when a row of its key is there, or one holding its values of a
+    /// [unique constraint](Table::unique) ([`Error::constraint`] names it), the transaction left
+    /// usable; `Usage` in a read transaction, for a table keyed on a column outside the record,
+    /// and for a record whose assigned key field ([`Table::assigned_key_field`]) is 0;
+    /// `InvalidData` naming the field for a record the table cannot hold.
     pub fn insert<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64> {
         let def = self.def(table)?;
         self.write(def, KeyGiven::No, row, false)
@@ -463,7 +546,7 @@ impl<'a> RecordTx<'a> {
     ///
     /// # Errors
     ///
-    /// As [`insert`](Self::insert), with no `Conflict`.
+    /// As [`insert`](Self::insert), with a `Conflict` only for a unique constraint.
     pub fn put<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64> {
         let def = self.def(table)?;
         self.write(def, KeyGiven::No, row, true)
@@ -473,7 +556,7 @@ impl<'a> RecordTx<'a> {
     ///
     /// # Errors
     ///
-    /// As [`insert_at`](Self::insert_at), with no `Conflict`.
+    /// As [`insert_at`](Self::insert_at), with a `Conflict` only for a unique constraint.
     pub fn put_at<T: Walk>(&mut self, table: &Table<T>, key: &[Value], row: &T) -> Result<i64> {
         let def = self.def(table)?;
         self.write(def, KeyGiven::Whole(key), row, true)
@@ -492,12 +575,17 @@ impl<'a> RecordTx<'a> {
     ) -> Result<Option<Stored<T>>> {
         let def = self.def(table)?;
         let key = row::check_key(def, key)?;
-        match sql::get(&mut self.sql, def, &key)? {
-            Some((cells, revision)) => Ok(Some(Stored {
-                key,
-                revision,
-                row: row::decode(def, &cells)?,
-            })),
+        let statement = render::get(def, &key, self.exec.dialect())?;
+        let found = self.exec.run(def, &Plan::read(statement))?.rows;
+        match found.into_iter().next() {
+            Some(stored) => {
+                let (cells, revision) = split(def, stored)?;
+                Ok(Some(Stored {
+                    key,
+                    revision,
+                    row: row::decode(def, &cells)?,
+                }))
+            }
             None => Ok(None),
         }
     }
@@ -508,8 +596,8 @@ impl<'a> RecordTx<'a> {
     ///
     /// # Errors
     ///
-    /// `Conflict` when the row's revision is another or the row is gone, the transaction left
-    /// usable; as [`insert_at`](Self::insert_at) otherwise.
+    /// `Conflict` when the row's revision is another or the row is gone, or for a unique
+    /// constraint, the transaction left usable; as [`insert_at`](Self::insert_at) otherwise.
     pub fn update_if<T: Walk>(
         &mut self,
         table: &Table<T>,
@@ -518,12 +606,23 @@ impl<'a> RecordTx<'a> {
         row: &T,
     ) -> Result<i64> {
         let def = self.def(table)?;
-        self.sql
-            .require_write("a record is written in a write transaction")?;
+        self.exec.sql.require_write(WRITE)?;
         let cells = row::encode(def, row, KeyGiven::Whole(key))?;
         let key = row::check_key(def, key)?;
-        let stamped = self.revision(def)?;
-        if sql::update_if(&mut self.sql, def, &key, revision, &cells, stamped)? == 0 {
+        self.writing(def)?;
+        let update = render::update_if(
+            def,
+            &key,
+            revision,
+            &cells,
+            self::revision(def),
+            self.exec.dialect(),
+        )?;
+        let plan = Plan {
+            steps: vec![PlanStep::Bump(def.name.clone()), PlanStep::Run(update)],
+            guarded: !def.uniques.is_empty(),
+        };
+        if self.exec.run(def, &plan)?.changed == 0 {
             return Err(Error::new(
                 ErrorKind::Conflict,
                 format!(
@@ -532,7 +631,7 @@ impl<'a> RecordTx<'a> {
                 ),
             ));
         }
-        Ok(stamped)
+        self.stamped(def)
     }
 
     /// Removes the row of `key`; `true` when there was one.
@@ -542,15 +641,13 @@ impl<'a> RecordTx<'a> {
     /// `Usage` in a read transaction or for a key that does not fit the table's.
     pub fn delete<T>(&mut self, table: &Table<T>, key: &[Value]) -> Result<bool> {
         let def = self.def(table)?;
-        self.sql
+        self.exec
+            .sql
             .require_write("a record is removed in a write transaction")?;
         let key = row::check_key(def, key)?;
-        self.hold(def)?;
-        let removed = sql::delete(&mut self.sql, def, &key)? > 0;
-        if removed {
-            self.revision(def)?;
-        }
-        Ok(removed)
+        self.writing(def)?;
+        let delete = render::delete(def, &key, self.exec.dialect())?;
+        Ok(self.removing(def, delete)? > 0)
     }
 
     /// Removes every row `filter` answers, and answers how many: the table's revision moves on
@@ -570,8 +667,8 @@ impl<'a> RecordTx<'a> {
                 def.name
             )));
         }
-        filter.check(def, Some(self.sql.dialect()))?;
-        self.removing(def, filter)
+        filter.check(def, Some(self.exec.dialect()))?;
+        self.removing_where(def, filter)
     }
 
     /// Removes every row of `table`, and answers how many; the revision moves as for
@@ -582,26 +679,30 @@ impl<'a> RecordTx<'a> {
     /// `Usage` in a read transaction.
     pub fn delete_all<T>(&mut self, table: &Table<T>) -> Result<u64> {
         let def = self.def(table)?;
-        self.removing(def, &Filter::all())
+        self.removing_where(def, &Filter::all())
     }
 
-    fn removing(&mut self, def: &Def, filter: &Filter) -> Result<u64> {
-        self.sql
+    fn removing_where(&mut self, def: &Def, filter: &Filter) -> Result<u64> {
+        self.exec
+            .sql
             .require_write("a record is removed in a write transaction")?;
-        self.hold(def)?;
-        let removed = sql::delete_where(&mut self.sql, def, filter)?;
-        if removed > 0 {
-            self.revision(def)?;
-        }
-        Ok(removed)
+        self.writing(def)?;
+        let delete = render::delete_where(def, filter, self.exec.dialect());
+        self.removing(def, delete)
     }
 
-    /// Takes `def`'s counter before a removal touches its rows, unless this transaction has.
-    fn hold(&mut self, def: &Def) -> Result<()> {
-        if self.revisions.contains_key(&def.name) {
-            return Ok(());
-        }
-        sql::hold(&mut self.sql, &def.name)
+    /// Runs `statement`, a removal, between taking `def`'s counter and moving it when a row
+    /// went: a removal touches rows only once it holds the counter.
+    fn removing(&mut self, def: &Def, statement: Statement) -> Result<u64> {
+        let plan = Plan {
+            steps: vec![
+                PlanStep::Lock(def.name.clone()),
+                PlanStep::Run(statement),
+                PlanStep::BumpIfChanged(def.name.clone()),
+            ],
+            guarded: false,
+        };
+        Ok(self.exec.run(def, &plan)?.changed)
     }
 
     /// At most `limit` rows `filter` answers, in `order` then by key (`usize::MAX` for all).
@@ -618,18 +719,11 @@ impl<'a> RecordTx<'a> {
         limit: usize,
     ) -> Result<Vec<Stored<T>>> {
         let def = self.def(table)?;
-        filter.check(def, Some(self.sql.dialect()))?;
+        filter.check(def, Some(self.exec.dialect()))?;
         order.check(def)?;
-        sql::find(&mut self.sql, def, filter, order, limit)?
-            .into_iter()
-            .map(|(cells, revision)| {
-                Ok(Stored {
-                    key: row::key_of(def, &cells),
-                    revision,
-                    row: row::decode(def, &cells)?,
-                })
-            })
-            .collect()
+        let statement = render::find(def, filter, order, limit, self.exec.dialect());
+        let rows = self.exec.run(def, &Plan::read(statement))?.rows;
+        stored_rows(def, rows)
     }
 
     /// How many rows `filter` answers.
@@ -639,8 +733,217 @@ impl<'a> RecordTx<'a> {
     /// As [`find`](Self::find).
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64> {
         let def = self.def(table)?;
-        filter.check(def, Some(self.sql.dialect()))?;
-        sql::count(&mut self.sql, def, filter)
+        filter.check(def, Some(self.exec.dialect()))?;
+        let statement = render::count(def, filter, self.exec.dialect());
+        let counted = self
+            .exec
+            .run(def, &Plan::read(statement))?
+            .rows
+            .first()
+            .map(|row| row.int(0))
+            .transpose()?
+            .unwrap_or(0);
+        Ok(u64::try_from(counted).unwrap_or(0))
+    }
+
+    /// Sets the columns `set` names, each from its [`Expr`] over the row as stored, on every row
+    /// `filter` answers, and answers how many it wrote: the same count on both databases. The
+    /// rows written are stamped with the table's revision, which moves on only when a row was
+    /// written.
+    ///
+    /// A column set is neither a key column nor [`REVISION`](super::REVISION) nor nested (`put`
+    /// rewrites those), is named once, and takes an expression of its kind: an instant column
+    /// an instant, a number an integer or a number. An expression that may be empty
+    /// ([`Expr::null`], a column that may be) needs a column that may be; a field inside a
+    /// flattened field that may be left out may be emptied only when the field itself may be
+    /// left out, or when it is the one that tells the flattened field is there.
+    ///
+    /// # Errors
+    ///
+    /// `Usage`, before anything is sent, for a filter, a column or an expression refused as
+    /// above, for no column to set, and in a read transaction; `Conflict` naming the
+    /// [unique constraint](Table::unique) a row would break, nothing written and the
+    /// transaction left usable.
+    pub fn update_where<T>(
+        &mut self,
+        table: &Table<T>,
+        filter: &Filter,
+        set: &[(&str, Expr)],
+    ) -> Result<u64> {
+        let def = self.def(table)?;
+        self.exec.sql.require_write(WRITE)?;
+        filter.check(def, Some(self.exec.dialect()))?;
+        if set.is_empty() {
+            return Err(Error::usage(format!(
+                "an update_where on table {} sets no column",
+                def.name
+            )));
+        }
+        let mut lowered = Vec::with_capacity(set.len());
+        for (name, value) in set {
+            let index = settable(def, name)?;
+            if lowered.iter().any(|(other, _)| *other == index) {
+                return Err(Error::usage(format!(
+                    "an update_where on table {} sets column {name} twice",
+                    def.name
+                )));
+            }
+            lowered.push((
+                index,
+                check_set(def, index, &value.0, may_be_emptied(def, index))?,
+            ));
+        }
+        self.writing(def)?;
+        let update = render::update_where(def, filter, &lowered, self.exec.dialect());
+        let plan = Plan {
+            steps: vec![
+                PlanStep::Lock(def.name.clone()),
+                PlanStep::Run(update),
+                PlanStep::BumpIfChanged(def.name.clone()),
+            ],
+            guarded: !def.uniques.is_empty(),
+        };
+        Ok(self.exec.run(def, &plan)?.changed)
+    }
+
+    /// Adds `by` to the integer `column` of the row of `start`'s key, and answers the value
+    /// after; when no row has that key, inserts `start` and answers its value of `column`. One
+    /// statement, after the table's counter, which it always moves: two transactions
+    /// incrementing one row answer consecutive values. `start` gives the key and every other
+    /// value of a row it inserts.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for a column that is not an integer field of the record, is part of the key or
+    /// may be empty, for a table keyed outside the record, and in a read transaction;
+    /// `Conflict` naming the [unique constraint](Table::unique) an inserted row would break;
+    /// `InvalidData` naming the field for a record the table cannot hold; the database's error
+    /// for a sum past 64 bits.
+    pub fn increment<T: Walk>(
+        &mut self,
+        table: &Table<T>,
+        start: &T,
+        column: &str,
+        by: i64,
+    ) -> Result<i64> {
+        let def = self.def(table)?;
+        self.exec.sql.require_write(WRITE)?;
+        let index = def
+            .field(column)
+            .filter(|index| {
+                let column = &def.columns[*index];
+                column.kind() == ColumnKind::Int && !column.is_nullable() && !def.is_key(*index)
+            })
+            .ok_or_else(|| {
+                Error::usage(format!(
+                    "table {}: increment adds to an integer field of the record that is not part \
+                     of the key and may not be empty, and {column} is not one",
+                    def.name
+                ))
+            })?;
+        let cells = row::encode(def, start, KeyGiven::No)?;
+        refuse_unassigned(def, &cells)?;
+        self.writing(def)?;
+        let increment = render::increment(def, &cells, index, by, self.exec.dialect())?;
+        let plan = Plan {
+            steps: vec![PlanStep::Bump(def.name.clone()), PlanStep::Run(increment)],
+            guarded: !def.uniques.is_empty(),
+        };
+        self.exec
+            .run(def, &plan)?
+            .rows
+            .first()
+            .map(|row| row.int(0))
+            .transpose()?
+            .ok_or_else(|| {
+                Error::invalid_data(format!("table {}: an increment answered no row", def.name))
+            })
+    }
+
+    /// Removes at most `limit` rows `filter` answers, the first in `order` then by key, and
+    /// answers them as [`find`](Self::find) reads them, in no set order. The table's revision
+    /// moves on when a row went. Two transactions taking from one table queue on its counter:
+    /// the second takes the rows the first left, never one it took.
+    ///
+    /// # Errors
+    ///
+    /// As [`find`](Self::find), and `Usage` in a read transaction.
+    pub fn take<T: FromWalk>(
+        &mut self,
+        table: &Table<T>,
+        filter: &Filter,
+        order: &Order,
+        limit: usize,
+    ) -> Result<Vec<Stored<T>>> {
+        let def = self.def(table)?;
+        self.exec
+            .sql
+            .require_write("a record is removed in a write transaction")?;
+        filter.check(def, Some(self.exec.dialect()))?;
+        order.check(def)?;
+        self.writing(def)?;
+        let take = render::take(def, filter, order, limit, self.exec.dialect());
+        let plan = Plan {
+            steps: vec![
+                PlanStep::Lock(def.name.clone()),
+                PlanStep::Run(take),
+                PlanStep::BumpIfChanged(def.name.clone()),
+            ],
+            guarded: false,
+        };
+        let rows = self.exec.run(def, &plan)?.rows;
+        stored_rows(def, rows)
+    }
+
+    /// The table's counter as this transaction sees it: the revision of the last write
+    /// committed to it, or this transaction's own.
+    ///
+    /// # Errors
+    ///
+    /// As [`counter_of`](Self::counter_of).
+    pub fn counter<T>(&mut self, table: &Table<T>) -> Result<i64> {
+        let name = self.def(table)?.name.clone();
+        self.sum_of(&[name])
+    }
+
+    /// The sum of the tables' counters, each named once, in one statement: it moves on whenever
+    /// any of them is written, so one number stands for a family of tables. Only a
+    /// [`retire`](Store::retire) of one of them, or a [`Step::copy`](super::Step::copy) into a
+    /// new name (the counter starts again under it), lowers it; nothing else ever does.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for a table no schema of the store declares; `InvalidData` for one with no
+    /// counter.
+    pub fn counter_of(&mut self, tables: &[&dyn AnyTable]) -> Result<i64> {
+        let mut names = Vec::with_capacity(tables.len());
+        for table in tables {
+            let name = table.declared_name(self.exec.schemas)?;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        self.sum_of(&names)
+    }
+
+    /// The sum of the counters of the tables `names`, each named once.
+    fn sum_of(&mut self, names: &[String]) -> Result<i64> {
+        let statement = render::counter_of(names, self.exec.dialect());
+        let row = self
+            .exec
+            .statement(&statement)?
+            .rows
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invalid_data("a counter's sum answered no row"))?;
+        let found = usize::try_from(row.int(1)?).unwrap_or(0);
+        if found < names.len() {
+            return Err(Error::invalid_data(format!(
+                "of tables {}, one or more has no revision counter",
+                names.join(", ")
+            )));
+        }
+        row.int(0)
     }
 
     /// Runs `work` on the SQL transaction the records are written in, so SQL beside them
@@ -650,8 +953,10 @@ impl<'a> RecordTx<'a> {
     /// wrote. It may write tables of its own. It must not write the rows of a record table: a
     /// row it writes keeps the revision it gives it (0 when it leaves the column out) and moves
     /// no counter, so the store does not know it changed. Nor may it alter or drop a record
-    /// table, `coqui_db_schema` or `coqui_db_revisions`. In a [`Store::write`] that runs again
-    /// after `Contended`, `work` runs again too, its earlier run rolled back.
+    /// table, `coqui_db_schema` or `coqui_db_revisions`. It is never a record write: allowed
+    /// before or after a [`hold`](Self::hold), and never refused by
+    /// [`require_hold`](super::RecordSchemaBuilder::require_hold). In a [`Store::write`] that
+    /// runs again after `Contended`, `work` runs again too, its earlier run rolled back.
     ///
     /// # Errors
     ///
@@ -660,7 +965,7 @@ impl<'a> RecordTx<'a> {
     pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut work = Some(work);
         let mut answer = None;
-        self.sql.sql.transaction(&mut |tx| {
+        self.exec.sql.sql.transaction(&mut |tx| {
             answer = work.take().map(|work| work(tx));
         });
         let answer = answer.unwrap_or_else(|| {
@@ -669,25 +974,109 @@ impl<'a> RecordTx<'a> {
                 "this store keeps its records without SQL",
             ))
         });
-        self.sql.note(answer)
+        self.exec.sql.note(answer)
     }
 
     /// The store's clock, the database's own, as a [`Timestamp`](guatiao::Timestamp): the type an
     /// instant column ([`ColumnKind::TimeSpec`](super::ColumnKind::TimeSpec) or
     /// [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp)) holds. It is one instant
-    /// per transaction, the one [`Transaction::now`] answers: the clock at the first call in the
-    /// transaction, on both databases, so call it after what the transaction waits for. SQLite's
-    /// clock counts milliseconds and PostgreSQL's microseconds; the digits below are zero.
+    /// per transaction, the one [`Transaction::now`] and [`Expr::now`] answer: the clock at the
+    /// first call in the transaction, on both databases, so call it after what the transaction
+    /// waits for (after [`hold`](Self::hold)). SQLite's clock counts milliseconds and
+    /// PostgreSQL's microseconds; the digits below are zero.
     ///
     /// # Errors
     ///
     /// When the database cannot be asked.
     pub fn now(&mut self) -> Result<guatiao::Timestamp> {
-        let nanoseconds = self.sql.now()?;
+        let nanoseconds = self.exec.sql.now()?;
         super::instant::instant_of(nanoseconds).ok_or_else(|| {
             Error::invalid_data(format!(
                 "the database's clock reads {nanoseconds} nanoseconds, outside what a record holds"
             ))
         })
     }
+}
+
+/// What fills a row's revision: the one this transaction stamps `def`'s rows with.
+fn revision(def: &Def) -> Param {
+    Param::Revision(def.name.clone())
+}
+
+/// Refuses a row whose assigned key field is 0, which marks a record not yet given its key.
+fn refuse_unassigned(def: &Def, cells: &[Value]) -> Result<()> {
+    if let Some(index) = def.assigned()
+        && def.columns[index].is_field()
+        && cells[index] == Value::Int(0)
+    {
+        return Err(Error::usage(format!(
+            "table {}: field {} is 0, which marks a record the database has not given its \
+             key: insert_assigned adds it",
+            def.name,
+            def.columns[index].name()
+        )));
+    }
+    Ok(())
+}
+
+/// The position of the column `name` of `def` that `update_where` may set.
+fn settable(def: &Def, name: &str) -> Result<usize> {
+    let refused = |why: &str| {
+        Err(Error::usage(format!(
+            "table {}: update_where sets column {name}, which {why}",
+            def.name
+        )))
+    };
+    if name == super::REVISION {
+        return refused("the store keeps");
+    }
+    let Some(index) = def.position(name) else {
+        return refused("the table lacks");
+    };
+    if def.is_key(index) {
+        return refused("is part of the key: put writes a row of another key");
+    }
+    if def.columns[index].kind() == ColumnKind::Nested {
+        return refused("is nested: put rewrites it");
+    }
+    Ok(index)
+}
+
+/// Whether `update_where` may empty column `index` of `def`: one whose field may be left out,
+/// or the column that tells a flattened field that may be left out is there.
+fn may_be_emptied(def: &Def, index: usize) -> bool {
+    let column = &def.columns[index];
+    if column.group.is_none() {
+        return column.is_nullable();
+    }
+    column.optional
+        || def
+            .groups
+            .iter()
+            .enumerate()
+            .any(|(group, held)| held.optional && def.marker(group) == Some(index))
+}
+
+/// A row of `def` as stored, read into its columns and its revision.
+fn split(def: &Def, row: Row) -> Result<(Vec<Value>, i64)> {
+    let mut values = row.into_values();
+    match values.pop() {
+        Some(Value::Int(revision)) => {
+            Ok((row::from_stored(def, &row::layouts(def), values)?, revision))
+        }
+        _ => Err(Error::invalid_data("a stored row has no revision")),
+    }
+}
+
+fn stored_rows<T: FromWalk>(def: &Def, rows: Vec<Row>) -> Result<Vec<Stored<T>>> {
+    rows.into_iter()
+        .map(|stored| {
+            let (cells, revision) = split(def, stored)?;
+            Ok(Stored {
+                key: row::key_of(def, &cells),
+                revision,
+                row: row::decode(def, &cells)?,
+            })
+        })
+        .collect()
 }

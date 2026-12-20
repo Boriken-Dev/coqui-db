@@ -10,6 +10,7 @@
 )]
 
 use super::clause;
+use super::expr::{self, Term};
 use super::row;
 use super::table::{ColumnKind, Def, REVISION};
 use crate::dialect::Dialect;
@@ -35,6 +36,8 @@ pub(crate) enum Node {
     IsNull(String),
     Prefix(String, String),
     InSelect(String, String, Vec<Value>),
+    /// Two expressions compared, as [`Expr::eq`](super::Expr::eq) and the others make them.
+    Expr(Op, Term, Term),
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
 }
@@ -62,7 +65,8 @@ pub(crate) enum Node {
 /// [`Timestamp`]: super::ColumnKind::Timestamp
 ///
 /// [`in_select`](Self::in_select) asks SQL which values a column may hold; a `TimeSpec`, kept
-/// in two columns, is refused there.
+/// in two columns, is refused there. [`Expr`](super::Expr)'s comparisons compare expressions
+/// over a row, such as a column with [`Expr::now`](super::Expr::now).
 ///
 /// What a filter names is checked against the table before anything is sent: an unknown
 /// column, a value of another kind and `NULL` as a value are `Usage`.
@@ -253,6 +257,7 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>) -> Result<()> {
             }
             Ok(())
         }
+        Node::Expr(_, left, right) => expr::check_compare(def, left, right).map(|_| ()),
         Node::And(left, right) | Node::Or(left, right) => {
             check(left, def, dialect)?;
             check(right, def, dialect)

@@ -66,6 +66,11 @@ pub struct Error {
     kind: ErrorKind,
     message: String,
     row_key: Option<Vec<Value>>,
+    /// A record table's unique constraint a write broke, by its declared name.
+    constraint: Option<String>,
+    /// What the database said was broken: PostgreSQL's constraint name, or the columns SQLite
+    /// names (`t.a, t.b`).
+    reported: Option<String>,
     #[source]
     source: Option<Box<dyn StdError + Send + Sync>>,
 }
@@ -76,6 +81,7 @@ impl fmt::Debug for Error {
             .field("kind", &self.kind)
             .field("message", &self.message)
             .field("row_key", &self.row_key.as_deref().map(Withheld))
+            .field("constraint", &self.constraint)
             .field("source", &self.source)
             .finish()
     }
@@ -99,6 +105,8 @@ impl Error {
             kind,
             message: message.into(),
             row_key: None,
+            constraint: None,
+            reported: None,
             source: None,
         }
     }
@@ -133,6 +141,8 @@ impl Error {
             kind,
             message,
             row_key: None,
+            constraint: None,
+            reported: None,
             source: Some(Box::new(source)),
         }
     }
@@ -158,6 +168,38 @@ impl Error {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// The unique constraint a record write broke, by the name its table declares it with
+    /// ([`Table::unique`](crate::records::Table::unique)), for a `Conflict` a record operation
+    /// answers; `None` for a row of the same key, and for any other failure, a statement of the
+    /// caller's own SQL included.
+    #[must_use]
+    pub fn constraint(&self) -> Option<&str> {
+        self.constraint.as_deref()
+    }
+
+    #[cfg_attr(
+        not(all(feature = "records", any(feature = "sqlite", feature = "postgres"))),
+        allow(dead_code, reason = "only a store names a constraint")
+    )]
+    pub(crate) fn with_constraint(mut self, name: &str) -> Self {
+        self.constraint = Some(name.to_owned());
+        self
+    }
+
+    #[cfg_attr(
+        not(all(feature = "records", any(feature = "sqlite", feature = "postgres"))),
+        allow(dead_code, reason = "only a store names a constraint")
+    )]
+    pub(crate) fn reported(&self) -> Option<&str> {
+        self.reported.as_deref()
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn with_reported(mut self, reported: Option<String>) -> Self {
+        self.reported = reported;
+        self
     }
 
     /// The key of the stored row the failure names, its parts in key order as
