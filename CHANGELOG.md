@@ -118,6 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: a copy reads a double of Unix seconds to its nearest microsecond exactly, from the
+  double's mantissa and exponent, a tie going to the even microsecond as PostgreSQL's
+  `to_timestamp` rounds one. Within about 8192 s of 1970 a double a hair from half a microsecond
+  could land a microsecond off, and a tie went up.
+
 - Records: a real number in a timestamp column is read as Unix seconds only by a copy converting a
   table of an older layout; on any other read it is `InvalidData`, naming the table, the row's key,
   the column and the number. It read as seconds everywhere, so a SQLite table that is not STRICT,

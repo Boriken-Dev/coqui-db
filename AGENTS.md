@@ -745,7 +745,9 @@ Limits:
   table as declared now converts every row: `.step(2, Step::copy(&table, "seen", Ok))`. The copy
   reads nanoseconds exactly into a `TimeSpec` and floored to the microsecond into a `Timestamp`
   (integer division toward the past, before 1970 too), and seconds to their nearest microsecond
-  into either, the second floored (-1.5 is 1969-12-31T23:59:58.5Z); a table that kept instants as
+  into either, computed exactly from the double, a tie going to the even microsecond (the rule
+  PostgreSQL's `to_timestamp` rounds by: 1766000000.0078125 is `….007812`), the second floored
+  (-1.5 is 1969-12-31T23:59:58.5Z); a table that kept instants as
   Unix seconds in a `number` field converts the same way once the field is declared a `Timestamp`.
   A copy converts between the two kinds as well (into a `Timestamp` floored), and an index on the
   instant is carried. A value no instant can be (a double that is not finite, or one past 9999)

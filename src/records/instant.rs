@@ -32,20 +32,57 @@ pub(crate) fn instant_of(nanoseconds: i64) -> Option<Timestamp> {
     Timestamp::from_unix(nanoseconds.div_euclid(NANOS_PER_SECOND), below).ok()
 }
 
-/// The instant a double of Unix seconds names, to the nearest microsecond, the seconds floored
-/// so the microseconds count forward: -1.5 is 1969-12-31T23:59:58.5Z.
+/// The instant a double of Unix seconds names, to the nearest microsecond, a tie going to the
+/// even microsecond (as PostgreSQL's `to_timestamp` rounds one); the seconds floored so the
+/// microseconds count forward: -1.5 is 1969-12-31T23:59:58.5Z.
 pub(crate) fn instant_of_seconds(seconds: f64) -> Option<Timestamp> {
-    let whole = seconds.floor();
-    let mut micros = ((seconds - whole) * 1e6).round();
-    let mut whole = whole;
-    if micros >= 1e6 {
-        whole += 1.0;
-        micros = 0.0;
-    }
-    if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
+    let micros = nearest_micros(seconds)?;
+    let per_second = i128::from(MICROS_PER_SECOND);
+    let whole = i64::try_from(micros.div_euclid(per_second)).ok()?;
+    let sub = u32::try_from(micros.rem_euclid(per_second)).ok()?;
+    Timestamp::from_unix(whole, sub * 1_000).ok()
+}
+
+/// The whole number of microseconds nearest `seconds`, a tie to the even one, computed exactly:
+/// the double is `mantissa * 2^exponent`, so its microseconds are an integer product shifted.
+/// `None` when it is not finite or 2^63 seconds or more from 1970.
+fn nearest_micros(seconds: f64) -> Option<i128> {
+    if !seconds.is_finite() || seconds.abs() >= 9_223_372_036_854_775_808.0 {
         return None;
     }
-    Timestamp::from_unix(whole as i64, micros as u32 * 1000).ok()
+    let bits = seconds.to_bits();
+    let biased = i32::try_from((bits >> 52) & 0x7ff).ok()?;
+    let fraction = bits & ((1 << 52) - 1);
+    let (mantissa, exponent) = match biased {
+        0 => (fraction, -1074),
+        _ => (fraction | 1 << 52, biased - 1075),
+    };
+    // Below 2^73: a 53-bit mantissa times 10^6.
+    let scaled = u128::from(mantissa) * 1_000_000;
+    let magnitude = match u32::try_from(exponent) {
+        // Under 2^63 seconds the exponent is at most 10, so this stays below 2^83.
+        Ok(left) => scaled << left,
+        Err(_) => match exponent.unsigned_abs() {
+            // Below a quarter of a microsecond.
+            shift if shift >= 100 => 0,
+            shift => {
+                let quotient = scaled >> shift;
+                let rest = scaled & ((1 << shift) - 1);
+                let half = 1 << (shift - 1);
+                if rest > half || (rest == half && quotient & 1 == 1) {
+                    quotient + 1
+                } else {
+                    quotient
+                }
+            }
+        },
+    };
+    let magnitude = i128::try_from(magnitude).ok()?;
+    Some(if seconds.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    })
 }
 
 /// The instant a `TimeSpec` keeps as `seconds` since 1970-01-01T00:00:00Z and `nanoseconds`
@@ -149,5 +186,106 @@ mod tests {
         assert_eq!(timespec_instant(-2, 500_000_000), Some(at(-2, 500_000_000)));
         assert_eq!(timespec_instant(0, 1_000_000_000), None);
         assert_eq!(timespec_instant(0, -1), None);
+    }
+
+    /// The microseconds nearest `seconds`, a tie to the even one, from the double's exact decimal
+    /// expansion, which `{:.1100}` writes in full for every double.
+    fn nearest_by_decimal(seconds: f64) -> Option<Timestamp> {
+        let text = format!("{:.1100}", seconds.abs());
+        let (whole, fraction) = text.split_once('.').unwrap();
+        let (six, rest) = fraction.split_at(6);
+        let mut micros: i128 = format!("{whole}{six}").parse().unwrap();
+        let rest = rest.trim_end_matches('0');
+        let above_half = match rest.strip_prefix('5') {
+            Some("") => micros % 2 == 1,
+            Some(_) => true,
+            None => rest.as_bytes().first().is_some_and(|digit| *digit > b'5'),
+        };
+        if above_half {
+            micros += 1;
+        }
+        if seconds.is_sign_negative() {
+            micros = -micros;
+        }
+        let whole = i64::try_from(micros.div_euclid(1_000_000)).ok()?;
+        let sub = u32::try_from(micros.rem_euclid(1_000_000)).unwrap();
+        Timestamp::from_unix(whole, sub * 1_000).ok()
+    }
+
+    #[test]
+    fn a_double_near_half_a_microsecond_reads_to_the_nearest_one() {
+        let micros: Vec<u32> = [0, 1, 2, 3, 499_999, 500_000, 765_432, 999_998, 999_999]
+            .into_iter()
+            .chain((0..1_000_000).step_by(7_919))
+            .collect();
+        let mut checked = 0;
+        for whole in [-8191, -4097, -1000, -2, -1, 0, 1, 7, 1234, 4096, 8191] {
+            for &micro in &micros {
+                let half = f64::from(whole) + (f64::from(micro) + 0.5) / 1e6;
+                let mut below = half;
+                let mut above = half;
+                for _ in 0..4 {
+                    for seconds in [below, above] {
+                        assert_eq!(
+                            instant_of_seconds(seconds),
+                            nearest_by_decimal(seconds),
+                            "{seconds:.30}"
+                        );
+                        checked += 1;
+                    }
+                    below = below.next_down();
+                    above = above.next_up();
+                }
+            }
+        }
+        assert_eq!(checked, 11 * micros.len() * 8);
+    }
+
+    #[test]
+    fn an_exact_tie_goes_to_the_even_microsecond() {
+        // A double sits exactly between two microseconds only at an odd multiple of 1/128 s.
+        for (seconds, expected) in [
+            (1.0 / 128.0, at(0, 7_812_000)),
+            (3.0 / 128.0, at(0, 23_438_000)),
+            (-1.0 / 128.0, at(-1, 992_188_000)),
+            (-3.0 / 128.0, at(-1, 976_562_000)),
+            (-8191.0 - 1.0 / 128.0, at(-8192, 992_188_000)),
+            (1_766_000_000.007_812_5, at(1_766_000_000, 7_812_000)),
+            (1_766_000_000.0 + 3.0 / 128.0, at(1_766_000_000, 23_438_000)),
+            (-1.5 - 1.0 / 128.0, at(-2, 492_188_000)),
+        ] {
+            assert_eq!(instant_of_seconds(seconds), Some(expected), "{seconds}");
+            assert_eq!(nearest_by_decimal(seconds), Some(expected), "{seconds}");
+        }
+    }
+
+    #[test]
+    fn a_double_reads_exactly_across_the_instants_a_record_keeps() {
+        for seconds in [
+            -62_167_219_200.0,
+            -62_135_596_800.0,
+            -1e-300,
+            5e-324,
+            0.000_000_5,
+            1_734_567_890.0 + 0.123_456_7,
+            253_402_300_799.0 + 0.999_97,
+        ] {
+            let read = instant_of_seconds(seconds);
+            assert!(read.is_some(), "{seconds}");
+            assert_eq!(read, nearest_by_decimal(seconds), "{seconds}");
+        }
+        assert_eq!(instant_of_seconds(-0.0), Some(at(0, 0)));
+        assert_eq!(instant_of_seconds(1e-300), Some(at(0, 0)));
+        for refused in [
+            253_402_300_800.0,
+            -62_167_219_200.5,
+            1e300,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(instant_of_seconds(refused), None, "{refused}");
+        }
     }
 }
