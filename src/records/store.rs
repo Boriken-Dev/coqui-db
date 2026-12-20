@@ -861,7 +861,7 @@ impl<'a> RecordTx<'a> {
     }
 
     /// Removes at most `limit` rows `filter` answers, the first in `order` then by key, and
-    /// answers them as [`find`](Self::find) reads them, in no set order. The table's revision
+    /// answers them as [`find`](Self::find) reads them, in that order. The table's revision
     /// moves on when a row went. Two transactions taking from one table queue on its counter:
     /// the second takes the rows the first left, never one it took.
     ///
@@ -891,7 +891,10 @@ impl<'a> RecordTx<'a> {
             ],
             guarded: false,
         };
-        let rows = self.exec.run(def, &plan)?.rows;
+        let mut rows = self.exec.run(def, &plan)?.rows;
+        if self.exec.dialect() != Dialect::Postgres {
+            render::sort_taken(def, order, &mut rows);
+        }
         stored_rows(def, rows)
     }
 

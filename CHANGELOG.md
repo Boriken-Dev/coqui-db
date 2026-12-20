@@ -128,7 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   earlier build gains the column at its next open, filled from each schema's kept version.
 - Records: `RecordTx::update_where` sets columns from expressions on every row a filter answers;
   `increment` adds to an integer field, inserting the row when it is missing, and answers the value
-  after; `take` removes rows and answers them; `counter` and `counter_of` answer a table's counter
+  after; `take` removes rows and answers them in the order given; `counter` and `counter_of`
+  answer a table's counter
   and the sum of several in one statement.
 - Records: `Expr`, a value the database works out per row (a column, a value, a span, `Expr::now()`
   for the transaction's clock, `add`, `sub`, `coalesce`), sets columns in `update_where` and compares

@@ -460,7 +460,7 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn update_where<T>(&mut self, table: &Table<T>, filter: &Filter, set: &[(&str, Expr)]) -> Result<u64>;   // rows written
     pub fn increment<T: Walk>(&mut self, table: &Table<T>, start: &T, column: &str, by: i64) -> Result<i64>;   // the value after
     pub fn take<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
-        -> Result<Vec<Stored<T>>>;   // removed and answered, in no set order
+        -> Result<Vec<Stored<T>>>;   // removed and answered, in `order` then by key
     pub fn counter<T>(&mut self, table: &Table<T>) -> Result<i64>;
     pub fn counter_of(&mut self, tables: &[&dyn AnyTable]) -> Result<i64>;   // the sum, one statement
     pub fn now(&mut self) -> Result<Timestamp>;   // the database's clock: Transaction::now's one instant per transaction
@@ -630,8 +630,8 @@ that may be empty for a column that may not is `Usage`, nothing sent. `increment
 column, by)` adds `by` to an integer field of the row of `start`'s key, inserting `start` when there
 is none, and answers the value after; it moves the counter every time, so two transactions
 incrementing one row answer consecutive numbers, and a rollback gives the number back. `take`
-removes up to `limit` rows the filter answers, the first in `order`, and answers them; two takers
-never take one row twice. `counter(table)` is the table's counter as this transaction sees it, and
+removes up to `limit` rows the filter answers, the first in `order`, and answers them in that
+order, ties by key, as `find` would; two takers never take one row twice. `counter(table)` is the table's counter as this transaction sees it, and
 `counter_of(tables)` the sum of several in one statement: it moves whenever any of them is written,
 so one number stands for a family of tables. A `retire` of one, or a `copy` into a new name (its
 counter starts again), lowers it; nothing else does.

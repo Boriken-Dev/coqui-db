@@ -531,15 +531,97 @@ pub(crate) fn take(
     let limit = push(&mut params, Value::from(limit));
     let key = key_columns(def).join(", ");
     let table = quote(&def.name);
-    Statement::rows(
-        format!(
-            "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE {condition} \
-             ORDER BY {} LIMIT {limit}) RETURNING {}",
-            order_by(def, order),
-            select_list(def, dialect),
-        ),
-        params,
-    )
+    let by = order_by(def, order);
+    let removed = format!(
+        "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE {condition} \
+         ORDER BY {by} LIMIT {limit})"
+    );
+    let select = select_list(def, dialect);
+    // SQLite takes RETURNING only at the top of a statement: `sort_taken` orders its rows.
+    let sql = if dialect == Dialect::Postgres {
+        format!("WITH taken AS ({removed} RETURNING *) SELECT {select} FROM taken ORDER BY {by}")
+    } else {
+        format!("{removed} RETURNING {select}")
+    };
+    Statement::rows(sql, params)
+}
+
+/// Sorts `rows` of `def`, as [`take`] answers them on SQLite, in `order` then by key, as
+/// SQLite's `ORDER BY` would: empty first ascending and last descending, numbers before text
+/// before bytes, text bytewise.
+pub(crate) fn sort_taken(def: &Def, order: &Order, rows: &mut [crate::value::Row]) {
+    let mut names: Vec<String> = def.columns.iter().flat_map(sql_columns).collect();
+    names.push(REVISION.to_owned());
+    let place = |name: &str| {
+        names
+            .iter()
+            .position(|held| held.eq_ignore_ascii_case(name))
+    };
+    let mut by: Vec<(usize, bool)> = Vec::new();
+    for (column, descending) in &order.0 {
+        let parts = match column_kind(def, column) {
+            Ok(ColumnKind::TimeSpec) => vec![column.clone(), nanoseconds_column(column)],
+            _ => vec![column.clone()],
+        };
+        by.extend(
+            parts
+                .iter()
+                .filter_map(|name| place(name))
+                .map(|at| (at, *descending)),
+        );
+    }
+    for index in &def.key {
+        by.extend(
+            sql_columns(&def.columns[*index])
+                .iter()
+                .filter_map(|name| place(name))
+                .map(|at| (at, false)),
+        );
+    }
+    rows.sort_by(|left, right| {
+        by.iter()
+            .map(|(at, descending)| {
+                let ordered = sqlite_order(left.get(*at), right.get(*at));
+                if *descending {
+                    ordered.reverse()
+                } else {
+                    ordered
+                }
+            })
+            .find(|ordered| ordered.is_ne())
+            .unwrap_or(core::cmp::Ordering::Equal)
+    });
+}
+
+/// SQLite's order of two values of one column.
+fn sqlite_order(left: Option<&Value>, right: Option<&Value>) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    fn rank(value: Option<&Value>) -> u8 {
+        match value {
+            None | Some(Value::Null) => 0,
+            Some(Value::Int(_) | Value::Real(_)) => 1,
+            Some(Value::Text(_)) => 2,
+            Some(Value::Bytes(_)) => 3,
+        }
+    }
+    match (left, right) {
+        (Some(Value::Int(a)), Some(Value::Int(b))) => a.cmp(b),
+        (Some(Value::Text(a)), Some(Value::Text(b))) => a.as_bytes().cmp(b.as_bytes()),
+        (Some(Value::Bytes(a)), Some(Value::Bytes(b))) => a.cmp(b),
+        (
+            Some(a @ (Value::Int(_) | Value::Real(_))),
+            Some(b @ (Value::Int(_) | Value::Real(_))),
+        ) => {
+            let number = |value: &Value| match value {
+                #[expect(clippy::cast_precision_loss, reason = "SQLite compares them as reals")]
+                Value::Int(int) => *int as f64,
+                Value::Real(real) => *real,
+                _ => 0.0,
+            };
+            number(a).partial_cmp(&number(b)).unwrap_or(Ordering::Equal)
+        }
+        _ => rank(left).cmp(&rank(right)),
+    }
 }
 
 /// `IN ($1, …)` over `tables`, their names pushed onto `params`.
@@ -1051,9 +1133,11 @@ mod tests {
         );
         assert_eq!(
             taken.sql,
-            "DELETE FROM \"leases\" WHERE (\"key\") IN (SELECT \"key\" FROM \"leases\" WHERE 1 = \
-             1 ORDER BY \"n\" ASC NULLS FIRST, \"key\" ASC LIMIT $1) RETURNING \"key\", \"n\", \
-             \"expires\", \"expires_nsec\", \"until\", \"until_nsec\", \"coqui_db_revision\""
+            "WITH taken AS (DELETE FROM \"leases\" WHERE (\"key\") IN (SELECT \"key\" FROM \
+             \"leases\" WHERE 1 = 1 ORDER BY \"n\" ASC NULLS FIRST, \"key\" ASC LIMIT $1) \
+             RETURNING *) SELECT \"key\", \"n\", \
+             \"expires\", \"expires_nsec\", \"until\", \"until_nsec\", \"coqui_db_revision\" FROM \
+             taken ORDER BY \"n\" ASC NULLS FIRST, \"key\" ASC"
         );
         assert!(taken.rows);
         let cells = [
