@@ -21,15 +21,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   collation. The revision the store keeps is the column `coqui_db_revision` (`REVISION`), so a
   record may have a field `revision`. `Store::write` runs its work again when the database fails
   it for contention. `Location` reads `files:PATH` (`Dialect::Files`), which a `Database` refuses.
-- Record timestamps are exact: a `Timestamp` column is a 64-bit integer of nanoseconds since
-  1970-01-01T00:00:00Z on both stores, holding 1677-09-21T00:12:43.145224192Z to
-  2262-04-11T23:47:16.854775807Z, and an instant outside is `InvalidData` naming the range, in a
-  column, a key, a filter, a copy or inside a nested field, where an instant is kept whole, so
-  flattening a field never changes it. A timestamp may be a key column; a filter compares it with
-  nanoseconds or an RFC 3339 date-time; `RecordTx::now` answers the database's clock as a
-  `Timestamp`. A filter's `Int` on a timestamp column is nanoseconds: a caller that passed whole
-  seconds compares with an instant in 1970 and is not told, so convert before upgrading. A table whose timestamp column holds Unix seconds as a double, as commit 9037993 and
-  earlier kept it, is `SchemaLacking` until a copy step converts it, each row to its microsecond.
+- Record instants come in two column kinds, both reading and writing a guatiao `Timestamp` from
+  0000 to 9999. `ColumnKind::TimeSpec`, the default, is POSIX's `timespec` on both stores: whole
+  Unix seconds in the field's column and nanoseconds in `<column>_nsec` beside it (a CHECK holds
+  them to one second), exact to the nanosecond, compared, ordered and indexed as the row of the
+  two. `ColumnKind::Timestamp`, which `Table::native_timestamp` declares, is the store's own type
+  to the microsecond: `timestamptz` on PostgreSQL, an `INTEGER` of microseconds with a range CHECK
+  on SQLite; a finer instant is floored when written (`records::floor_microseconds`), and a finer
+  filter value keeps its meaning against the floored values (`eq` matches none, `lt` is `<=` the
+  floor, `gt` is `>` it). A filter or key takes an instant as a `Timestamp` (`Value` has
+  `From<guatiao::Timestamp>`, its RFC 3339 text) or RFC 3339 text, and refuses a number; a key
+  reads back as that text. `<column>_nsec` is reserved beside each instant column. A `TimeSpec`
+  with one of its two columns empty is `InvalidData` naming the row. Inside a nested field an
+  instant is kept whole. `RecordTx::now` answers the database's clock as a `Timestamp`, one
+  instant per transaction.
+- **Breaking** for a table made by commit ef9e4e5, which kept an instant as one 64-bit integer of
+  nanoseconds since 1970, and by commit 9037993 and earlier, which kept Unix seconds as a double:
+  opening it is `SchemaLacking`, naming each column, until a copy step from the table as now
+  declared (`Step::copy(&table, "name", Ok)`) converts every row, nanoseconds exactly into a
+  `TimeSpec` and floored into a `Timestamp`, seconds to their nearest microsecond into either. A
+  copy also converts between the two kinds. On SQLite an `INTEGER` is adopted as a `Timestamp`
+  only with the range CHECK the store gives one, so a table of nanoseconds is never read as
+  microseconds.
 - Records across schemas: `Store::attach` brings another named schema up to date on the store's
   database and lets one `Store::write` change its tables and the store's own atomically, each table
   kept with the one schema that owns it; `RecordTx::sql` runs SQL in the records' transaction, and

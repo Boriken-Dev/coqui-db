@@ -160,7 +160,8 @@ transactions (a lone read is not one) and statements; opening with a schema coun
 
 ```rust
 pub enum Value { Null, Int(i64), Real(f64), Text(String), Bytes(Vec<u8>) }
-// From: &str, String, &String, i64, i32, u32, usize (saturating), f64, bool (1/0), &[u8], Option<T: Into<Value>>
+// From: &str, String, &String, i64, i32, u32, usize (saturating), f64, bool (1/0), &[u8], Option<T: Into<Value>>,
+//       and with `guatiao` a guatiao::Timestamp (its RFC 3339 text, Value::Text)
 impl Row {
     pub fn new(values: Vec<Value>) -> Row;
     pub fn len(&self) -> usize;  pub fn is_empty(&self) -> bool;
@@ -354,10 +355,11 @@ impl Table {
 }
 impl<T> Table<T> {
     pub fn key(self, fields: &[&str]) -> Self;                     // fields of the record, in order
-    pub fn key_column(self, name: &str, kind: ColumnKind) -> Self; // a key part outside the record: Int, Text, Bytes or Timestamp
+    pub fn key_column(self, name: &str, kind: ColumnKind) -> Self; // a key part outside the record: Int, Text, Bytes, TimeSpec or Timestamp
     pub fn assigned_key(self, name: &str) -> Self;                 // the whole key: an Int outside the record the database assigns
     pub fn assigned_key_field(self, field: &str) -> Self;          // the whole key: an Int field of the record the database assigns
     pub fn flatten(self, column: &str) -> Self;                    // a nested map of fixed fields as <column>_<field> columns
+    pub fn native_timestamp(self, column: &str) -> Self;           // an instant column in the store's own type, to the microsecond
     pub fn index(self, columns: &[&str]) -> Self;
     pub fn index_where(self, columns: &[&str], only: &Filter) -> Self;   // a partial index of the rows `only` answers
     pub fn name(&self) -> &str;
@@ -368,7 +370,8 @@ pub struct Column;   // Debug, Clone, PartialEq
 impl Column { pub fn name(&self) -> &str; pub fn kind(&self) -> ColumnKind; pub fn is_nullable(&self) -> bool;
               pub fn default(&self) -> Option<&guatiao::Value>; pub fn is_field(&self) -> bool;
               pub fn is_assigned(&self) -> bool; }
-#[non_exhaustive] pub enum ColumnKind { Int, Real, Text, Bytes, Bool, Timestamp, Nested }   // Copy, Eq, Hash
+#[non_exhaustive] pub enum ColumnKind { Int, Real, Text, Bytes, Bool, Timestamp, Nested, TimeSpec }   // Copy, Eq, Hash
+pub fn floor_microseconds(at: guatiao::Timestamp) -> guatiao::Timestamp;   // what a Timestamp column keeps of `at`
 
 pub struct RecordSchema;   // Debug, Clone
 pub const REVISION: &str = "coqui_db_revision";   // the column the store keeps: name it in a Filter or Order
@@ -449,7 +452,7 @@ impl<'a> RecordTx<'a> {   // Debug
 `FromValue` has them, and so does `guatiao::Value`, so one mapping serves typed and run-time tables.
 Columns are a pure function of the record's schema: `integer` is `Int`, `number` `Real`, `string`
 `Text` (an enumeration of strings too), `bytes` `Bytes`, `boolean` `Bool`, a `string` of `format:
-date-time` (a guatiao `Timestamp`) `Timestamp`, and anything else (a struct, list, map, union, any
+date-time` (a guatiao `Timestamp`) `TimeSpec` (or `Timestamp`, below), and anything else (a struct, list, map, union, any
 value) `Nested`: one column of bytes holding guatiao's wire encoding of the field. A column is
 nullable when the field is nullable, or neither required nor defaulted; a field left out is written
 as its default. The schema's root is an object with properties.
@@ -469,7 +472,7 @@ store is `SchemaLacking` until a `copy` from the table as it was moves the rows 
 flattened column goes in `dropping` when the new table has none like it); `add_column` of a field
 inside a flattened field that may be left out is refused at `build` unless the field is optional.
 
-On SQL: `Int` and `Timestamp` are `INTEGER`/`BIGINT` (a `Timestamp` as below), `Real`
+On SQL: `Int` is `INTEGER`/`BIGINT`, the instant kinds are as below, `Real`
 `REAL`/`DOUBLE PRECISION`, `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
@@ -479,33 +482,63 @@ schema declares `objects`, `coqui_db_objects` (a digest of each declared index a
 table, field or key column whose name starts with `coqui_db_` is refused, and a field may be called
 `revision`. Names are quoted as given and compared without case; at most 63 bytes.
 
-**Timestamps and the clock.** A `Timestamp` column keeps an instant exactly, to the nanosecond, the
-same on both stores: an `i64` of nanoseconds since 1970-01-01T00:00:00Z, so it holds
-1677-09-21T00:12:43.145224192Z to 2262-04-11T23:47:16.854775807Z. An instant outside that range is
-`InvalidData`, naming the range, when written: in its column, as a key, inside a nested field, as a
-filter's value, and in a copy. Inside a nested field an instant is kept whole in the wire bytes and
-held to the same range where the field's schema says it is one (through fields, items, map values,
-tuple positions and a tagged variant's arms; inside an untagged union it is kept as given), so a
-field flattened or not keeps the same instant and can always be flattened. A key field or
-`key_column` may be a `Timestamp`, its key value an `Int` of those nanoseconds.
-`RecordTx::now()` is the database's clock as a `Timestamp`, which a filter compares with a column
-as any other. It is one instant per transaction, the one `Transaction::now` answers (PostgreSQL's
-transaction start, SQLite's clock at the first call), so a transaction's statements share it.
-SQLite's clock counts milliseconds and PostgreSQL's microseconds, and the digits below are zero.
-A filter's `Int` is read as nanoseconds, never seconds: a caller that passed whole seconds before
-now compares with an instant in 1970 and is not told.
-Plain SQL compares the column with nanoseconds (`WHERE "at" < $1` with a `Value::Int`), which an
-index on it serves, and writes it the same way: a `Value::Int` of nanoseconds (`SET "at" = $1`), or
-the database's clock scaled to nanoseconds as the store reads it,
-`(extract(epoch FROM transaction_timestamp()) * 1000000)::int8 * 1000` on PostgreSQL (the
-transaction's instant) and `CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000000` on SQLite
-(the statement's instant, which may be later than `now()`); a deadline adds a `Value::Int` of
-nanoseconds to either (`… + $1`). A reader that wants the database's own time type converts
-each row: `to_timestamp("at" / 1e9)` on PostgreSQL, to the microsecond, and
-`strftime('%Y-%m-%d %H:%M:%f', "at" / 1e9, 'unixepoch')` on SQLite, to the millisecond, rounded
-(`…:50.9999996` reads `…:51.000`); SQLite's date functions go no finer, and its `datetime` drops the
-fraction.
-A table that keeps instants as Unix seconds in a double converts with one copy step (Limits, below).
+**Instants and the clock.** A field of a guatiao `Timestamp` is a column of one of two kinds, both
+reading and writing a `Timestamp`:
+
+| Kind | PostgreSQL | SQLite (`STRICT`) | Keeps |
+| --- | --- | --- | --- |
+| `TimeSpec`, the default | `"at" BIGINT`, `"at_nsec" INTEGER` | `"at" INTEGER`, `"at_nsec" INTEGER` | 0000 to 9999, to the nanosecond |
+| `Timestamp` (`native_timestamp`) | `"at" TIMESTAMPTZ` | `"at" INTEGER` of microseconds since 1970 | 0000 to 9999, to the microsecond |
+
+A `TimeSpec` is POSIX's `timespec`, the same on both stores: whole Unix seconds in the column of the
+field's name, floored (-1.5 s is -2 and 500000000, 1969-12-31T23:59:58.5Z), and the nanoseconds
+after them in `<name>_nsec`, held by `CHECK ("at_nsec" >= 0 AND "at_nsec" < 1000000000)`. An empty
+one is both columns empty, and a stored row with only one of them empty is `InvalidData` naming the
+row. It compares and orders as the row (`"at"`, `"at_nsec"`): an index or key naming it is on both
+columns in that order, and both stores use it for the row comparison a filter writes (SQLite reads
+row values since 3.15). `in_select` on one is `Usage`.
+A `Timestamp` is the store's own type, to the microsecond on both so they agree: PostgreSQL's
+`timestamptz`; SQLite's `INTEGER` of microseconds since 1970-01-01T00:00:00Z, held by `CHECK ("at"
+BETWEEN -62167219200000000 AND 253402300799999999)`. `native_timestamp(column)` declares one,
+after `flatten` for a flattened field's column: a guatiao schema says only `format: date-time`, so
+the table states the store's layout, as `flatten` and `key` do (any other column is `Usage` at
+`build`). A finer instant is floored toward the past when written, in a column and a key
+(`floor_microseconds` is that floor), so `get` with the instant a `put` was given finds the row.
+Pick a `TimeSpec` for an exact instant that code in any language reads as two integers; pick a
+`Timestamp` for SQL tools, date functions and time zones, when microseconds are enough.
+
+Inside a nested field an instant is kept whole in the wire bytes, so a field flattened or not keeps
+the same instant. A filter's or key's instant is a guatiao `Timestamp` (`Value::from(at)`, its RFC
+3339 text) or RFC 3339 text at any offset; an `Int` or `Real` says no unit and is `Usage`, naming
+the column ("give a Timestamp or RFC 3339 text"), as is text past 9999. On a `Timestamp` a value
+finer than a microsecond is not floored but keeps its meaning against the floored values stored:
+with `f` the value floored, `lt` and `le` are `<= f`, `gt` and `ge` are `> f`, `eq` matches no row,
+`ne` every row with a value, and `in_list` leaves the value out (empty, it matches nothing); a value
+of whole microseconds compares as given.
+`RecordTx::now()` is the database's clock as a `Timestamp`, one instant per transaction, the one
+`Transaction::now` answers (PostgreSQL's transaction start, SQLite's clock at the first call), so a
+transaction's statements share it. It counts milliseconds on SQLite and microseconds on PostgreSQL,
+so both kinds keep it as it is.
+
+Plain SQL, for each kind (`$n` parameters as the store binds them):
+
+- `TimeSpec`, both stores: compare as the row, `WHERE ("at", "at_nsec") > ($1, $2)`, equality as
+  `"at" = $1 AND "at_nsec" = $2`, order `ORDER BY "at", "at_nsec"`, each with `Value::Int` seconds
+  and nanoseconds, which the index serves. Write `SET "at" = $1, "at_nsec" = $2`, or the clock:
+  `floor(extract(epoch FROM transaction_timestamp()))::int8` and `(extract(microseconds FROM
+  transaction_timestamp())::int8 % 1000000 * 1000)::int4` on PostgreSQL; `unixepoch()` and
+  `CAST(round((unixepoch('subsec') - unixepoch()) * 1000) AS INTEGER) * 1000000` on SQLite (the
+  statement's instant, which may be later than `now()`).
+- `Timestamp` on PostgreSQL: a `timestamptz` as any, read and written with the native functions;
+  bind an instant as text, `$1::text::timestamptz` with `Value::from(at)` (see Values), write the
+  clock as `transaction_timestamp()`, and format it with `to_char("at" AT TIME ZONE 'UTC',
+  'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.
+- `Timestamp` on SQLite: a `Value::Int` of microseconds, or the clock as
+  `CAST(unixepoch('subsec') * 1000000 AS INTEGER)`; read it as a time with `datetime("at" / 1e6,
+  'unixepoch')` (whole seconds) or `strftime('%Y-%m-%dT%H:%M:%fZ', "at" / 1e6, 'unixepoch')`
+  (milliseconds, rounded), SQLite's date functions going no finer.
+
+A table that keeps instants as an earlier build did converts with one copy step (Limits, below).
 
 A table's revision moves on once per writing transaction, at its first write, and every row the
 transaction writes carries it; a write that ends in `Conflict` may still have moved it.
@@ -516,7 +549,8 @@ remove nothing, and `delete_all` removes every row; a keyed table's rows of one 
 a set by a `delete_where` and the inserts in one transaction. `insert` is `Conflict` when the key is
 there, `update_if` when the row's revision is another or the row is gone; both leave the transaction
 usable. A key part that is a field of the record must equal the record's. A key's values are `Int`,
-`Text` or `Bytes` as the column is, and `Int` nanoseconds for a `Timestamp` (`Usage` otherwise).
+`Text` or `Bytes` as the column is, and for an instant a guatiao `Timestamp` (`Value::from(at)`) or
+RFC 3339 text (`Usage` otherwise); `Stored::key` answers it as `Value::from` of the instant kept.
 
 **Assigned keys.** `assigned_key(name)` makes the whole key a whole number the database assigns
 (`Usage` at `build` with any other key part): `BIGINT GENERATED BY DEFAULT AS IDENTITY` on PostgreSQL,
@@ -561,10 +595,10 @@ SQLite admits one writer at a time and never deadlocks.
 Filters and orders name the table's columns or `REVISION` and are checked before anything is sent
 (`Usage`): an unknown column, a value of another kind, `Null` as a value, a nested column anywhere
 but `is_null`, `prefix` on a column that is not text. `Bool` compares as 0 and 1; `Real` takes an
-`Int` too. `Timestamp` takes an `Int` of nanoseconds since 1970 or an RFC 3339 date-time as `Text`
-(`Value::from(at.to_string())`), converted to those nanoseconds (`InvalidData` outside the range),
-and refuses a `Real`. An empty `in_list` matches nothing. `ne` and the comparisons skip
-empty columns. Ascending puts empty first, descending last; rows tie-break on the key.
+`Int` too. An instant takes a guatiao `Timestamp` or RFC 3339 text, as above. An empty `in_list`
+matches nothing. `ne` and the comparisons skip empty columns. Ascending puts empty first, descending
+last; rows tie-break on the key. There is no keyset filter of its own: a cursor is `gt` (or `ge`)
+on the order's columns, and on a `Timestamp` follows their rule for a finer value.
 
 `in_select(column, select, params)` is SQL `column IN (select)`: a set of any size, read by the
 database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes
@@ -637,11 +671,13 @@ does not check a view. It is never a step.
   is `SchemaNewer`.
 - Then every declared table, column and index must be there, and each column of the type, the
   nullability (a key column may be nullable) and, on PostgreSQL, for text the collation `"C"` the
-  schema needs: otherwise `SchemaLacking`, naming each. On SQLite a table holding a `Timestamp`
-  column must also be `STRICT`, as the store makes every table: one that is not would take a real
-  number from SQL there, and keep a whole one as an integer, read as nanoseconds. A table made
-  outside the store under a declared name is checked and never altered: a `copy` from it into its
-  own name remakes it (`STRICT` included).
+  schema needs: otherwise `SchemaLacking`, naming each. An instant column must be of its kind's
+  exact shape: a `TimeSpec` both columns, a `Timestamp` one `timestamptz` (PostgreSQL) or one
+  `INTEGER` with the range CHECK above (SQLite); an earlier layout or the other kind is
+  `SchemaLacking`, naming the column, until a `copy` converts it. On SQLite a table holding an
+  instant column must also be `STRICT`, as the store makes every table: one that is not would take
+  a real number from SQL there. A table made outside the store under a declared name is checked and
+  never altered: a `copy` from it into its own name remakes it (`STRICT` included).
 
 `add_column` fills the rows already there with the default. `copy` reads every row of `from` (only
 the columns `from` declares, so a table made without this crate copies too) as a map, runs
@@ -703,14 +739,30 @@ Limits:
   those go with it. On SQLite a view over the table is found by the names its SQL reads, so a view
   reading a column or alias of the table's name counts too.
 - `retire` cannot see a store open in another process: retire a schema nothing uses.
-- A table an earlier build made (commit 9037993 and before) keeps a `Timestamp` column as
-  `REAL`/`DOUBLE PRECISION` Unix seconds: opening it is `SchemaLacking`, naming the column, until a
-  `copy` converts it. A copy reads a double in the old table's timestamp column as Unix seconds,
-  to the nearest microsecond, so a copy from the table as declared now converts every row:
-  `.step(2, Step::copy(&table, "seen", Ok))`. The same copy converts a table that kept instants as
-  `DOUBLE PRECISION` Unix seconds in a `number` field: declare the field a `Timestamp` and copy the
-  table into itself. Outside a copy a real number in a timestamp column is `InvalidData`, naming
-  the table, the row's key, the column and the number.
+- A table an earlier build made keeps an instant in one column: commit ef9e4e5 as a
+  `BIGINT`/`INTEGER` of nanoseconds since 1970, commit 9037993 and before as `REAL`/`DOUBLE
+  PRECISION` Unix seconds. Opening it is `SchemaLacking`, naming each column, until a `copy` from the
+  table as declared now converts every row: `.step(2, Step::copy(&table, "seen", Ok))`. The copy
+  reads nanoseconds exactly into a `TimeSpec` and floored to the microsecond into a `Timestamp`
+  (integer division toward the past, before 1970 too), and seconds to their nearest microsecond
+  into either, the second floored (-1.5 is 1969-12-31T23:59:58.5Z); a table that kept instants as
+  Unix seconds in a `number` field converts the same way once the field is declared a `Timestamp`.
+  A copy converts between the two kinds as well (into a `Timestamp` floored), and an index on the
+  instant is carried. A value no instant can be (a double that is not finite, or one past 9999)
+  refuses the copy naming the row, every row kept. Outside a copy a real number in an instant
+  column is `InvalidData`, naming the table, the row's key, the column and the number.
+- SQLite types a `Timestamp`'s microseconds as an `INTEGER`, as commit ef9e4e5 typed nanoseconds,
+  so nothing in the type tells them apart. The store reads an `INTEGER` column as a `Timestamp`
+  only when the table's SQL (`sqlite_master.sql`) holds the range CHECK it gives one, `CHECK ("at"
+  BETWEEN -62167219200000000 AND 253402300799999999)`, spelled so; any other is `SchemaLacking`
+  until a copy, which reads it as nanoseconds. A table made by hand to be adopted as a `Timestamp`
+  spells that CHECK.
+- `<name>_nsec` is reserved beside each instant column, of either kind, so a table converts
+  between them: a column of that name (in any letter case), or an instant column whose name leaves
+  no room for it in 63 bytes, is `Usage` at `build`.
+- A `Timestamp` keeps 0000 to 9999 on both stores. PostgreSQL's `timestamptz` holds more, and a
+  value SQL wrote past either end is `InvalidData` naming the row when read; to PostgreSQL year 0
+  is `0001 BC`. A `timestamptz(p)` of fewer digits is `SchemaLacking`.
 - A table an earlier build made (commit 0f0649b and before) keeps what it got then: a revision
   column with no default and, when a copy made it in place on PostgreSQL, a primary key named
   `coqui_db_copy_<hash>_pkey`. Nothing alters or renames it; a later copy of the table makes it new.
@@ -826,6 +878,10 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
   (`$1::text::jsonb`); see Values.
 - `Claims::renew` revives a lapsed claim nobody took; ask `holds` when that matters.
 - `Dialect` has a third variant, `Files`; a `Schema`'s text does not apply to it (`Unsupported`).
+- A record instant is a `TimeSpec` (two columns, `<name>` and `<name>_nsec`) unless
+  `native_timestamp` names it, and a filter or key takes it as a guatiao `Timestamp` or RFC 3339
+  text, never a number. A `Timestamp` floors to the microsecond, so `eq` with a finer value
+  matches nothing.
 - A record field that is a struct, list or map is one bytes column: filter it with `is_null` only,
   and give it no index. `Table::flatten` makes a struct's fields columns of their own; a list or a
   map whose keys are data stays one column.
