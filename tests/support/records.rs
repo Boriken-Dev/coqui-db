@@ -383,16 +383,13 @@ pub fn the_store_clock_is_nanoseconds_since_1970(maker: &dyn Maker) {
         i64::try_from(since.as_nanos()).unwrap()
     };
     let before = wall();
-    let now = store.read(|tx| tx.now()).unwrap();
+    let instant = store.read(|tx| tx.now()).unwrap();
     let after = wall();
+    let now = instant.seconds() * 1_000_000_000 + i64::from(instant.nanoseconds());
     let leeway = 10_000_000_000;
     assert!(
         (before - leeway..=after + leeway).contains(&now),
         "the database's clock says {now}, the wall {before} to {after}"
-    );
-    let instant = at(
-        now.div_euclid(1_000_000_000),
-        u32::try_from(now.rem_euclid(1_000_000_000)).unwrap(),
     );
     store
         .write(|tx| {

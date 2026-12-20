@@ -430,7 +430,7 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn find<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
         -> Result<Vec<Stored<T>>>;
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
-    pub fn now(&mut self) -> Result<i64>;   // the database's clock, nanoseconds since 1970 (as a Timestamp column)
+    pub fn now(&mut self) -> Result<Timestamp>;   // the database's clock, read once per transaction and passed on
     pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T>;   // SQL in this transaction
 }
 #[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
@@ -480,8 +480,11 @@ held to the same range where the field's schema says it is one (through fields, 
 tuple positions and a tagged variant's arms; inside an untagged union it is kept as given), so a
 field flattened or not keeps the same instant and can always be flattened. A key field or
 `key_column` may be a `Timestamp`, its key value an `Int` of those nanoseconds.
-`RecordTx::now()` is the database's clock in the same unit, so it compares with a column as it is:
+`RecordTx::now()` is the database's clock as a `Timestamp`, which a filter compares with a column
+as any other: read it once and pass it on, so a transaction's statements share one instant.
 SQLite's clock counts milliseconds and PostgreSQL's microseconds, and the digits below are zero.
+A filter's `Int` is read as nanoseconds, never seconds: a caller that passed whole seconds before
+now compares with an instant in 1970 and is not told.
 Plain SQL compares the column with nanoseconds (`WHERE "at" < $1` with a `Value::Int`), which an
 index on it serves; a reader that wants the database's own time type converts each row, to the
 microsecond: `to_timestamp("at" / 1e9)` on PostgreSQL, `datetime("at" / 1e9, 'unixepoch')` on SQLite.

@@ -671,15 +671,20 @@ impl<'a> RecordTx<'a> {
         self.sql.note(answer)
     }
 
-    /// The store's clock, the database's own, in nanoseconds since 1970-01-01T00:00:00Z: the
-    /// unit a [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp) column holds, so it
-    /// compares with one in a [`Filter`](super::Filter). SQLite's clock counts milliseconds and
-    /// PostgreSQL's microseconds; the digits below are zero.
+    /// The store's clock, the database's own, as a [`Timestamp`](guatiao::Timestamp): the type a
+    /// [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp) column holds. Read it once and
+    /// pass it on, so every statement of the transaction compares with one instant. SQLite's
+    /// clock counts milliseconds and PostgreSQL's microseconds; the digits below are zero.
     ///
     /// # Errors
     ///
     /// When the database cannot be asked.
-    pub fn now(&mut self) -> Result<i64> {
-        self.sql.now()
+    pub fn now(&mut self) -> Result<guatiao::Timestamp> {
+        let nanoseconds = self.sql.now()?;
+        row::instant_of(nanoseconds).ok_or_else(|| {
+            Error::invalid_data(format!(
+                "the database's clock reads {nanoseconds} nanoseconds, outside what a record holds"
+            ))
+        })
     }
 }

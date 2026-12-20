@@ -26,8 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   2262-04-11T23:47:16.854775807Z, and an instant outside is `InvalidData` naming the range, in a
   column, a key, a filter, a copy or inside a nested field, where an instant is kept whole, so
   flattening a field never changes it. A timestamp may be a key column; a filter compares it with
-  nanoseconds or an RFC 3339 date-time; `RecordTx::now` answers the database's clock in the same
-  nanoseconds. A table whose timestamp column holds Unix seconds as a double, as commit 9037993 and
+  nanoseconds or an RFC 3339 date-time; `RecordTx::now` answers the database's clock as a
+  `Timestamp`. A filter's `Int` on a timestamp column is nanoseconds: a caller that passed whole
+  seconds compares with an instant in 1970 and is not told, so convert before upgrading. A table whose timestamp column holds Unix seconds as a double, as commit 9037993 and
   earlier kept it, is `SchemaLacking` until a copy step converts it, each row to its microsecond.
 - Records across schemas: `Store::attach` brings another named schema up to date on the store's
   database and lets one `Store::write` change its tables and the store's own atomically, each table
