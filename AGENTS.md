@@ -770,7 +770,8 @@ starting with `coqui_db_`) and is `Usage` when it matches, letter case aside, a 
 (an instant's `<column>_nsec` and the revision included) or another item's name, which SQLite would
 take it for. An instant expression reads as a `Timestamp`, a number as `f64` (made one on SQLite),
 `floor` as `i64`. `mul` and `div` take numbers (`/ 0` is empty on both stores, integers divide toward
-zero), `floor` is an integer (toward minus infinity), `least` takes two numbers that may not be empty,
+zero), `floor` is an integer (toward minus infinity); a floor past 64 bits (from `2^63` up, below
+`-2^63`) and the least integer divided by `-1` are errors on both stores; `least` takes two numbers that may not be empty,
 `byte_length` counts the bytes of text or bytes.
 
 `group_by(names)` makes the rows the filter keeps into groups, one per value of table columns or of

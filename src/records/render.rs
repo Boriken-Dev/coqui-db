@@ -1483,8 +1483,12 @@ mod tests {
         let quotient = n().mul(Expr::value(3)).div(n()).gt(Expr::value(0));
         assert_eq!(
             condition_of(&quotient, Dialect::Sqlite),
-            "((\"n\" * $1) / \"n\") > $2"
+            "(CASE WHEN (\"n\" * $1) = (-9223372036854775807 - 1) AND \"n\" = -1 THEN \
+             abs((\"n\" * $1)) ELSE ((\"n\" * $1) / \"n\") END) > $2"
         );
+        // A divisor given as a value other than -1 cannot take a quotient past 64 bits.
+        let halved = n().div(Expr::value(2)).gt(Expr::value(0));
+        assert_eq!(condition_of(&halved, Dialect::Sqlite), "(\"n\" / $1) > $2");
         assert_eq!(
             condition_of(&quotient, Dialect::Postgres),
             "((\"n\" * $1::int8) / NULLIF(\"n\", 0)) > $2::int8"
@@ -1492,7 +1496,10 @@ mod tests {
         let floored = n().add(Expr::value(0.5)).floor().lt(Expr::value(0));
         assert_eq!(
             condition_of(&floored, Dialect::Sqlite),
-            "(CAST((\"n\" + $1) AS INTEGER) - ((\"n\" + $1) < CAST((\"n\" + $1) AS INTEGER))) < $2"
+            "(CASE WHEN (\"n\" + $1) >= 9223372036854775808.0 OR (\"n\" + $1) < \
+             -9223372036854775808.0 THEN abs((-9223372036854775807 - 1) + (CAST((\"n\" + $1) AS \
+             INTEGER) - CAST((\"n\" + $1) AS INTEGER))) ELSE (CAST((\"n\" + $1) AS INTEGER) - \
+             ((\"n\" + $1) < CAST((\"n\" + $1) AS INTEGER))) END) < $2"
         );
         assert_eq!(
             condition_of(&floored, Dialect::Postgres),

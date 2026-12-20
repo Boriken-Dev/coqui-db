@@ -22,6 +22,9 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
+/// The least 64-bit integer as SQLite reads it: its digits alone are past 64 bits, a real.
+const LEAST_INT: &str = "(-9223372036854775807 - 1)";
+
 /// A value computed from a row as stored: a column, a value given, the database's clock, and
 /// arithmetic over them. [`RecordTx::update_where`](super::RecordTx::update_where) sets
 /// columns from expressions, [`eq`](Self::eq) and the other comparisons make a [`Filter`], and
@@ -205,7 +208,8 @@ impl Expr {
     /// This divided by `other`: numbers only. Two integers divide to an integer, truncated
     /// toward zero (`-7 / 2` is `-3`); with a number on either side the answer is a number. A
     /// division by zero is empty on every store, so the quotient may be empty unless `other` is
-    /// a value other than zero.
+    /// a value other than zero. The least integer divided by `-1`, past 64 bits, is an error on
+    /// every store.
     #[expect(
         clippy::should_implement_trait,
         reason = "an expression is built, never computed: `/` would read as arithmetic in Rust"
@@ -215,7 +219,9 @@ impl Expr {
     }
 
     /// The greatest integer at most this, toward the past (`-3.5` floors to `-4`): an integer.
-    /// An integer is its own floor, so `floor` of an integer division keeps its truncation.
+    /// An integer is its own floor, so `floor` of an integer division keeps its truncation. A
+    /// number whose floor is past 64 bits (from `2^63` up, below `-2^63`) is an error on every
+    /// store.
     pub fn floor(self) -> Self {
         Self(Term::Floor(Box::new(self.0)))
     }
@@ -908,6 +914,17 @@ impl Render<'_> {
                     self.scalar(right)
                 )
             }
+            // SQLite answers the one quotient of integers past 64 bits, the least integer over
+            // -1, as a real; `abs` of the least integer fails, as PostgreSQL does. A divisor
+            // given as another value needs no guard.
+            Lowered::Product(true, left, right, Kind::Int) if !matches!(**right, Lowered::Const(Const::Int(number), _) if number != -1) =>
+            {
+                let (left, right) = (self.scalar(left), self.scalar(right));
+                format!(
+                    "(CASE WHEN {left} = {LEAST_INT} AND {right} = -1 THEN abs({left}) ELSE \
+                     ({left} / {right}) END)"
+                )
+            }
             Lowered::Product(true, left, right, _) => {
                 format!("({} / {})", self.scalar(left), self.scalar(right))
             }
@@ -917,8 +934,14 @@ impl Render<'_> {
                     format!("floor({inner})::int8")
                 } else {
                     // The bundled SQLite has no floor(); a cast truncates toward zero, and one
-                    // less where that went up.
-                    format!("(CAST({inner} AS INTEGER) - ({inner} < CAST({inner} AS INTEGER)))")
+                    // less where that went up. A cast past 64 bits saturates, so a number
+                    // outside them fails instead, through `abs` of the least integer.
+                    let cast = format!("CAST({inner} AS INTEGER)");
+                    format!(
+                        "(CASE WHEN {inner} >= 9223372036854775808.0 OR {inner} < \
+                         -9223372036854775808.0 THEN abs({LEAST_INT} + ({cast} - {cast})) ELSE \
+                         ({cast} - ({inner} < {cast})) END)"
+                    )
                 }
             }
             Lowered::Least(left, right, kind) => {

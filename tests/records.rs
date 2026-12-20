@@ -41,6 +41,7 @@ on_each_store!(
     a_running_sum_reads_and_prunes_within_a_budget,
     a_name_a_store_takes_for_a_column_is_usage,
     a_name_given_is_checked_as_a_column_name_is,
+    floor_and_division_past_64_bits_are_errors_on_every_store,
     a_set_operation_answers_by_its_method_chain,
     a_search_of_all_any_and_not_terms_is_one_query,
     in_query_compares_with_what_a_query_answers,

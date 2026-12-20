@@ -1676,3 +1676,95 @@ pub fn a_name_given_is_checked_as_a_column_name_is(maker: &dyn Maker) {
         .unwrap();
     assert_eq!(grouped, [(20, 1), (10, 2), (0, 1)]);
 }
+
+/// A floor or a quotient past 64 bits is an error on every store, never a clamped integer or a
+/// real; one just inside answers.
+pub fn floor_and_division_past_64_bits_are_errors_on_every_store(maker: &dyn Maker) {
+    let table = readings();
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let two_63 = 9_223_372_036_854_775_808.0;
+    put_all(
+        &store,
+        &table,
+        &[
+            reading(1, "a", i64::MIN, 1e19, None, ""),
+            reading(2, "a", i64::MAX, -1e19, None, ""),
+            reading(3, "a", -7, two_63, None, ""),
+            reading(4, "a", 7, -two_63, None, ""),
+            reading(5, "a", 0, 9.2e18, None, ""),
+            reading(6, "a", 0, -9.2e18 - 0.5, None, ""),
+        ],
+    );
+    let col = Expr::column;
+    let one = |id: i64, expr: Expr| {
+        store.read(|tx| {
+            tx.select::<(i64,)>(
+                &Query::table(&table)
+                    .select([expr])
+                    .filter(Filter::eq("id", id)),
+            )
+        })
+    };
+    let fails = |id: i64, expr: Expr, what: &str| {
+        let failed = one(id, expr).expect_err(what);
+        assert_ne!(failed.kind(), ErrorKind::Usage, "{what}: {failed}");
+    };
+    let answers = |id: i64, expr: Expr| one(id, expr).unwrap()[0].0;
+    // Compared in a filter, a quotient or floor past 64 bits never reaches a reader that would
+    // refuse a real in place of an integer: the store itself must fail.
+    let fails_where = |id: i64, filter: Filter, what: &str| {
+        let failed = store
+            .read(|tx| tx.count_of(&Query::table(&table).filter(Filter::eq("id", id).and(filter))))
+            .expect_err(what);
+        assert_ne!(failed.kind(), ErrorKind::Usage, "{what}: {failed}");
+    };
+    let zero = || Expr::value(0);
+    fails_where(1, col("x").floor().gt(zero()), "floor of 1e19, compared");
+    fails_where(2, col("x").floor().lt(zero()), "floor of -1e19, compared");
+    fails_where(
+        1,
+        col("n").div(Expr::value(-1)).gt(zero()),
+        "the least over -1, compared",
+    );
+    fails_where(
+        1,
+        Expr::value(i64::MIN).div(Expr::value(-1)).gt(col("n")),
+        "a value over -1, compared",
+    );
+    fails(1, col("x").floor(), "floor of 1e19");
+    fails(2, col("x").floor(), "floor of -1e19");
+    fails(3, col("x").floor(), "floor of 2^63");
+    assert_eq!(answers(4, col("x").floor()), i64::MIN);
+    assert_eq!(answers(5, col("x").floor()), 9_200_000_000_000_000_000);
+    assert_eq!(answers(6, col("x").floor()), -9_200_000_000_000_000_000);
+    fails(
+        1,
+        col("n").div(Expr::value(-1)),
+        "the least integer over -1",
+    );
+    fails(
+        1,
+        col("n").div(col("n").div(col("n")).sub(Expr::value(2))),
+        "over -1 as a column",
+    );
+    assert_eq!(answers(1, col("n").div(Expr::value(1))), i64::MIN);
+    assert_eq!(answers(1, col("n").div(Expr::value(2))), i64::MIN / 2);
+    assert_eq!(answers(2, col("n").div(Expr::value(-1))), -i64::MAX);
+    assert_eq!(answers(3, col("n").div(Expr::value(-1))), 7);
+    // Values alone, which a store could work out once for the statement.
+    fails(1, Expr::value(-1e19).floor(), "floor of a value of -1e19");
+    fails(
+        1,
+        Expr::value(i64::MIN).div(Expr::value(-1)),
+        "a value over -1",
+    );
+    assert_eq!(answers(1, Expr::value(-2.5).floor()), -3);
+    assert_eq!(
+        answers(1, Expr::value(i64::MIN).div(Expr::value(2))),
+        i64::MIN / 2
+    );
+    assert_eq!(
+        answers(1, Expr::value(i64::MIN).div(Expr::value(1))),
+        i64::MIN
+    );
+}
