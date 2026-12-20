@@ -478,6 +478,7 @@ pub(crate) fn grouped(
         indexes: Vec::new(),
         groups: Vec::new(),
         uniques: Vec::new(),
+        declared: Vec::new(),
     };
     for key in &keys {
         let column = match rows.position(key) {
@@ -590,7 +591,12 @@ fn ungrouped_node(node: &Node, answer: &Def, def: &Def) -> Result<()> {
         | Node::IsNull(column)
         | Node::NotNull(column)
         | Node::Prefix(column, _)
+        | Node::Matches(column, _)
         | Node::InSelect(column, ..) => ungrouped_name(column, answer, def),
+        Node::Area(..) => Err(refused(
+            def,
+            "an area filter is of a table's rows, never of groups",
+        )),
         Node::InQuery(columns, _) => columns
             .iter()
             .try_for_each(|column| ungrouped_name(column, answer, def)),

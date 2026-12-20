@@ -14,7 +14,8 @@ use super::expr::{self, Term};
 use super::order::{Order, nullable};
 use super::query::Query;
 use super::row;
-use super::table::{ColumnKind, Def, REVISION};
+use super::table::{Area, ColumnKind, Def, REVISION};
+use super::words::Words;
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -45,9 +46,22 @@ pub(crate) enum Node {
     Expr(Op, Term, Term),
     /// The rows after a cursor in an order.
     Past(Box<Cursor>),
+    /// The rows whose text index on the column holds the words.
+    Matches(String, Words),
+    /// The rows whose bounds are inside the area, or meet it.
+    Area(Spatial, Area),
     Not(Box<Node>),
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
+}
+
+/// How an area filter compares a row's box with the area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spatial {
+    /// The box inside the area, edges included.
+    Within,
+    /// The box and the area share a point, an edge included.
+    Intersects,
 }
 
 /// A position in an order: the values of a row's order columns, then its key columns the order
@@ -258,6 +272,33 @@ impl Filter {
         })))
     }
 
+    /// Rows whose text `column` holds `words`, by the column's text index
+    /// ([`Table::text_index`](super::Table::text_index)): one of them, every one, or the phrase,
+    /// as `words` was made. A row whose column is empty, or outside a partial index's rows,
+    /// holds no word; `.or(Filter::eq(column, ""))` keeps the rows of no words as well, read by
+    /// index too when the column has a [hash index](super::Table::hash_index). The
+    /// words are parameters, so a quote or a keyword in one is only a character. A column with
+    /// no text index is `Usage`.
+    pub fn matches(column: &str, words: Words) -> Self {
+        Self(Node::Matches(column.to_owned(), words))
+    }
+
+    /// Rows whose box, the four columns of the table's bounds index
+    /// ([`Table::bounds_index`](super::Table::bounds_index)), lies inside `area`, its edges
+    /// included. The index narrows the rows, and their own columns decide, so a box on the
+    /// area's edge is inside on every store. `Usage` for a table with no bounds index, and for
+    /// an area whose least value exceeds its greatest (one across the antimeridian) or that is
+    /// not finite.
+    pub fn within(area: Area) -> Self {
+        Self(Node::Area(Spatial::Within, area))
+    }
+
+    /// Rows whose box shares a point with `area`, an edge or a corner included. As
+    /// [`within`](Self::within) otherwise.
+    pub fn intersects(area: Area) -> Self {
+        Self(Node::Area(Spatial::Intersects, area))
+    }
+
     /// Rows this filter and `other` both answer.
     pub fn and(self, other: Filter) -> Self {
         Self(Node::And(Box::new(self.0), Box::new(other.0)))
@@ -308,6 +349,32 @@ impl Filter {
         gather(&self.0, &mut found);
         found
     }
+}
+
+/// The columns a filter of columns and values names (a partial index's), each once.
+pub(crate) fn named_columns(node: &Node) -> Vec<String> {
+    fn gather(node: &Node, found: &mut Vec<String>) {
+        match node {
+            Node::Compare(column, ..)
+            | Node::In(column, _)
+            | Node::IsNull(column)
+            | Node::NotNull(column)
+            | Node::Prefix(column, _) => {
+                if !found.contains(column) {
+                    found.push(column.clone());
+                }
+            }
+            Node::Not(inner) => gather(inner, found),
+            Node::And(left, right) | Node::Or(left, right) => {
+                gather(left, found);
+                gather(right, found);
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    gather(node, &mut found);
+    found
 }
 
 fn is_all(node: &Node) -> bool {
@@ -382,6 +449,32 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>, negated: bool) -> Res
         Node::InQuery(columns, query) => check_in_query(def, columns, query, dialect, negated),
         Node::Expr(_, left, right) => expr::check_compare(def, left, right).map(|_| ()),
         Node::Past(cursor) => cursor.check(def),
+        Node::Matches(column, _) => match def.text_index(column) {
+            Some(_) => Ok(()),
+            None => Err(Error::usage(format!(
+                "table {}: a text match reads a text index, and column {column} has none",
+                def.name
+            ))),
+        },
+        Node::Area(_, area) => {
+            if def.bounds().is_none() {
+                return Err(Error::usage(format!(
+                    "table {}: an area filter reads the bounds index, and the table has none",
+                    def.name
+                )));
+            }
+            let finite = [area.min_x, area.max_x, area.min_y, area.max_y]
+                .iter()
+                .all(|value| value.is_finite());
+            if !finite || area.min_x > area.max_x || area.min_y > area.max_y {
+                return Err(Error::usage(format!(
+                    "table {}: an area is finite, each least value at most its greatest (one \
+                     across the antimeridian is two areas)",
+                    def.name
+                )));
+            }
+            Ok(())
+        }
         Node::Not(inner) => {
             if is_all(inner) {
                 return Err(Error::usage(format!(

@@ -13,15 +13,18 @@
 use alloc::collections::BTreeSet;
 
 use super::clause;
+use super::derived;
 use super::expr::{self, Kind, Lowered, Render};
-use super::filter::{Cursor, Filter, Node, Op, column_kind};
+use super::filter::{Cursor, Filter, Node, Op, Spatial, column_kind};
 use super::instant;
 use super::order::{By, Order, Sortable, nullable};
 use super::plan::{Param, Statement};
 use super::query::Body;
 use super::row;
 use super::select;
+use super::table::{Area, Declared, TextSearch};
 use super::table::{Column, ColumnKind, Def, REVISION, nanoseconds_column, sql_columns};
+use super::words::{Mode, Words};
 use crate::dialect::Dialect;
 use crate::error::Result;
 use crate::value::Value;
@@ -1098,6 +1101,135 @@ fn past(def: &Def, cursor: &Cursor, dialect: Dialect, place: &mut Place<'_>) -> 
     text
 }
 
+/// The rows whose text index `declared` holds `words`: on SQLite the rows FTS5 names, on
+/// PostgreSQL the index's expression against the words, a partial index's rows and-ed in so
+/// its index serves.
+fn matches(
+    def: &Def,
+    declared: &Declared,
+    words: &Words,
+    dialect: Dialect,
+    params: &mut Vec<Param>,
+) -> String {
+    let Declared::Text {
+        column,
+        search,
+        only,
+    } = declared
+    else {
+        return "1 = 0".to_owned();
+    };
+    if words.terms.is_empty() {
+        return "1 = 0".to_owned();
+    }
+    if dialect != Dialect::Postgres {
+        let Some(name) = derived::virtual_name(def, declared) else {
+            return "1 = 0".to_owned();
+        };
+        let at = push(params, Value::Text(words.fts5_query()));
+        let select = format!("SELECT rowid FROM {0} WHERE {0} MATCH {at}", quote(&name));
+        let mapping = derived::mapping_name(def, declared);
+        return derived::sqlite_rows(def, mapping.as_deref(), &select);
+    }
+    let of = derived::postgres_text(column, *search);
+    let found = match (search, words.mode) {
+        (TextSearch::Words, mode) => {
+            let joined = words.terms.join(" ");
+            let at = push(params, Value::Text(joined.clone()));
+            let words_of = format!("string_to_array({at}, ' ')");
+            match mode {
+                Mode::Any => format!("{of} && {words_of}"),
+                Mode::All => format!("{of} @> {words_of}"),
+                Mode::Phrase => {
+                    let spaced = push(params, Value::Text(format!(" {joined} ")));
+                    format!(
+                        "({of} @> {words_of} AND strpos(' ' || {} || ' ', {spaced}) > 0)",
+                        quote(column)
+                    )
+                }
+            }
+        }
+        (TextSearch::Simple, Mode::Any) => {
+            let each: Vec<String> = words
+                .terms
+                .iter()
+                .map(|term| {
+                    let at = push(params, Value::Text(term.clone()));
+                    format!("plainto_tsquery('simple'::regconfig, {at})")
+                })
+                .collect();
+            format!("{of} @@ ({})", each.join(" || "))
+        }
+        (TextSearch::Simple, Mode::All) => {
+            let at = push(params, Value::Text(words.terms.join(" ")));
+            format!("{of} @@ plainto_tsquery('simple'::regconfig, {at})")
+        }
+        (TextSearch::Simple, Mode::Phrase) => {
+            let at = push(params, Value::Text(words.terms.join(" ")));
+            format!("{of} @@ phraseto_tsquery('simple'::regconfig, {at})")
+        }
+    };
+    match only {
+        Some(only) => format!("({} AND {found})", written(def, only, dialect)),
+        None => found,
+    }
+}
+
+/// The rows whose box, the bounds index's `columns`, is inside or meets `area`: the index
+/// narrows (SQLite's R*Tree by the boxes meeting the area, as it keeps bounds rounded outward
+/// to 32 bits; PostgreSQL's GiST by its fuzzy box operators), and the row's own columns decide.
+fn within(
+    def: &Def,
+    columns: &[String; 4],
+    spatial: Spatial,
+    area: &Area,
+    dialect: Dialect,
+    params: &mut Vec<Param>,
+) -> String {
+    let values = [area.min_x, area.max_x, area.min_y, area.max_y];
+    let narrow = if dialect == Dialect::Postgres {
+        let [min_x, max_x, min_y, max_y] = values.map(|value| push(params, Value::Real(value)));
+        let op = match spatial {
+            Spatial::Within => "<@",
+            Spatial::Intersects => "&&",
+        };
+        format!(
+            "{} {op} box(point({min_x}, {min_y}), point({max_x}, {max_y}))",
+            derived::postgres_box(columns)
+        )
+    } else {
+        let Some(declared) = def
+            .declared
+            .iter()
+            .find(|declared| matches!(declared, Declared::Bounds(_)))
+        else {
+            return "1 = 0".to_owned();
+        };
+        let Some(name) = derived::virtual_name(def, declared) else {
+            return "1 = 0".to_owned();
+        };
+        let [min_x, max_x, min_y, max_y] = values.map(|value| push(params, Value::Real(value)));
+        let select = format!(
+            "SELECT id FROM {} WHERE max_x >= {min_x} AND min_x <= {max_x} AND max_y >= {min_y} \
+             AND min_y <= {max_y}",
+            quote(&name)
+        );
+        let mapping = derived::mapping_name(def, declared);
+        derived::sqlite_rows(def, mapping.as_deref(), &select)
+    };
+    let [x0, x1, y0, y1] = columns.each_ref().map(|column| quote(column));
+    let [min_x, max_x, min_y, max_y] = values.map(|value| push(params, Value::Real(value)));
+    let exact = match spatial {
+        Spatial::Within => {
+            format!("{x0} >= {min_x} AND {x1} <= {max_x} AND {y0} >= {min_y} AND {y1} <= {max_y}")
+        }
+        Spatial::Intersects => {
+            format!("{x0} <= {max_x} AND {x1} >= {min_x} AND {y0} <= {max_y} AND {y1} >= {min_y}")
+        }
+    };
+    format!("({narrow} AND {exact} AND {x0} <= {x1} AND {y0} <= {y1})")
+}
+
 fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope: &str) -> String {
     let kind = |column: &str| column_kind(def, column).unwrap_or(ColumnKind::Nested);
     match node {
@@ -1183,6 +1315,19 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope
             format!("{outer} IN ({})", select::subquery(query, dialect, params))
         }
         Node::Past(cursor) => past(def, cursor, dialect, place),
+        Node::Matches(column, words) => {
+            // Refused in an index, the one place values are written, and checked before.
+            let (Place::Sent(params), Some(declared)) = (place, def.text_index(column)) else {
+                return "1 = 0".to_owned();
+            };
+            matches(def, declared, words, dialect, params)
+        }
+        Node::Area(spatial, area) => {
+            let (Place::Sent(params), Some(columns)) = (place, def.bounds()) else {
+                return "1 = 0".to_owned();
+            };
+            within(def, columns, *spatial, area, dialect, params)
+        }
         Node::Not(inner) => match (&**inner, place) {
             (Node::InQuery(columns, query), Place::Sent(params)) if query.is_plain() => {
                 not_exists(def, columns, query, dialect, params, scope)

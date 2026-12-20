@@ -23,11 +23,14 @@ mod query;
 mod row;
 mod schema;
 mod table;
+mod words;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod cell;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod copy;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod derived;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod exec;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -53,4 +56,5 @@ pub use retire::{Retire, Retired};
 pub use schema::{RecordSchema, RecordSchemaBuilder, Step};
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use store::{AnyTable, Assigned, RecordTx, Store, Stored};
-pub use table::{Column, ColumnKind, REVISION, Table};
+pub use table::{Area, Bounds, Column, ColumnKind, REVISION, Table, TextSearch};
+pub use words::Words;

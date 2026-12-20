@@ -27,6 +27,20 @@ macro_rules! on_each_store {
 }
 
 on_each_store!(
+    every_write_keeps_the_text_and_bounds_indexes_in_step,
+    a_copy_into_the_same_name_or_another_keeps_the_indexes,
+    words_answer_alike_on_every_store,
+    simple_text_skips_rows_outside_a_partial_index,
+    a_box_on_the_edge_of_an_area_is_inside,
+    random_areas_answer_as_rust_does,
+    random_words_answer_as_rust_does,
+    each_declared_index_serves_its_filter,
+    a_catalogs_text_and_place_terms_run_on_declared_indexes,
+    a_step_adopts_an_identical_index_and_replaces_hand_made_objects,
+    adopting_a_database_takes_its_identical_indexes,
+    a_missing_index_is_lacking_and_a_retired_table_leaves_nothing,
+    a_replacing_step_is_checked_when_built,
+    a_catalog_at_scale_searches_by_its_indexes,
     products_floor_least_and_byte_length_answer_alike,
     a_select_answers_typed_expressions,
     grouped_counts_sums_and_averages_answer_alike,
@@ -204,6 +218,7 @@ macro_rules! on_sqlite {
 }
 
 on_sqlite!(
+    vacuum_changes_no_answer_and_no_mapping_id_is_reused,
     a_real_in_an_instant_column_is_refused_outside_a_copy,
     a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy,
     an_integer_is_read_as_microseconds_only_with_its_range_check,

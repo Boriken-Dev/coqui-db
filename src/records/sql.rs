@@ -9,6 +9,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::Write as _;
 
 use super::copy;
+use super::derived;
 use super::instant::MICROS;
 pub(crate) use super::render::{REVISIONS, VERSION_TABLE, quote, written};
 use super::render::{key_columns, part_place};
@@ -151,7 +152,7 @@ fn micros_check(name: &str) -> String {
 }
 
 /// The type of SQL column `part` (0 the column's own, 1 a `TimeSpec`'s nanoseconds) of `column`.
-fn part_type(column: &Column, part: usize, dialect: Dialect) -> &'static str {
+pub(super) fn part_type(column: &Column, part: usize, dialect: Dialect) -> &'static str {
     if part == 1 {
         "INTEGER"
     } else {
@@ -342,6 +343,7 @@ impl Migration<'_, '_> {
             )?;
         }
         add_bookkeeping(tx)?;
+        derived::refuse_unsupported(tx, &schema.tables)?;
         let (stored, adopted) = match stored_version(tx, &schema.name)? {
             Some(version) => (version, false),
             None => match adopted_at(tx, schema)? {
@@ -389,6 +391,11 @@ impl Migration<'_, '_> {
         }
         if adopted {
             index_revisions(tx, schema)?;
+            for def in &schema.tables {
+                if names(tx, &Catalog::Tables)?.contains(&def.name.to_ascii_lowercase()) {
+                    derived::make_all(tx, def, true)?;
+                }
+            }
         }
         refuse_case_twins(tx, schema)?;
         add_counters(tx, schema)?;
@@ -660,6 +667,7 @@ fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
             tx.batch(&create_table(def, &def.name, dialect))?;
             create_indexes(tx, def, &indexes)?;
             make_uniques(tx, def)?;
+            derived::make_all(tx, def, false)?;
         }
     }
     record(tx, &schema.name, schema.version)?;
@@ -1192,6 +1200,7 @@ fn run_step(
             let indexes = names(tx, &Catalog::Indexes)?;
             create_indexes(tx, def, &indexes)?;
             make_uniques(tx, def)?;
+            derived::make_all(tx, def, false)?;
             add_counter(tx, &def.name, &schema.name)
         }
         StepKind::AddColumn(_, name) => {
@@ -1207,6 +1216,15 @@ fn run_step(
             let indexes = names(tx, &Catalog::Indexes)?;
             create_indexes(tx, def, &indexes)
         }
+        StepKind::AddDeclared {
+            which, replacing, ..
+        } => match which.of(def) {
+            Some(declared) => derived::step(tx, &schema.name, def, declared, replacing),
+            None => Err(Error::usage(format!(
+                "table {} does not declare the index a step adds",
+                def.name
+            ))),
+        },
         StepKind::AddUnique(_, name) => match def.unique(name) {
             Some(unique) => make_unique(tx, def, unique),
             None => Err(Error::usage(format!(
@@ -1530,6 +1548,7 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
                 )),
             }
         }
+        lacking.extend(derived::lacking(tx, def)?);
         match have.get(REVISION) {
             None => lacking.push(format!("column {REVISION} of table {}", def.name)),
             Some(stored) => lacking.extend(unlike(

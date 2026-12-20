@@ -14,7 +14,7 @@ use core::fmt;
 
 use guatiao::MapError;
 
-use super::table::{ColumnKind, Def, Table};
+use super::table::{ColumnKind, Declared, Def, RESERVED, Table};
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::schema::Text;
@@ -30,6 +30,12 @@ pub(crate) enum StepKind {
     AddColumn(String, String),
     AddIndex(String, Vec<String>),
     AddUnique(String, String),
+    /// A text, bounds or hash index the table declares, and what of the database it replaces.
+    AddDeclared {
+        table: String,
+        which: Which,
+        replacing: Vec<String>,
+    },
     Copy {
         from: Def,
         refused: Option<String>,
@@ -40,6 +46,26 @@ pub(crate) enum StepKind {
     },
     /// A step made wrongly, refused when the schema is built.
     Refused(String),
+}
+
+/// Which declared index a step makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Which {
+    Text(String),
+    Bounds,
+    Hash(String),
+}
+
+impl Which {
+    /// The declared index of `def` it names, if `def` declares it.
+    pub(crate) fn of<'d>(&self, def: &'d Def) -> Option<&'d Declared> {
+        def.declared.iter().find(|declared| match (self, declared) {
+            (Self::Text(column), Declared::Text { column: c, .. }) => c == column,
+            (Self::Bounds, Declared::Bounds(_)) => true,
+            (Self::Hash(column), Declared::Hash(c)) => c == column,
+            _ => false,
+        })
+    }
 }
 
 /// One change that brings a store of an older version up to date, given to
@@ -67,6 +93,16 @@ impl fmt::Debug for Step {
                 .debug_tuple("AddUnique")
                 .field(table)
                 .field(name)
+                .finish(),
+            StepKind::AddDeclared {
+                table,
+                which,
+                replacing,
+            } => formatter
+                .debug_struct("AddDeclared")
+                .field("table", table)
+                .field("which", which)
+                .field("replacing", replacing)
                 .finish(),
             StepKind::Copy {
                 from,
@@ -112,6 +148,67 @@ impl Step {
     /// nothing.
     pub fn add_unique(table: &str, name: &str) -> Self {
         Self(StepKind::AddUnique(table.to_owned(), name.to_owned()))
+    }
+
+    /// Makes the text index on `column` that the table `table` declares
+    /// ([`Table::text_index`]), filled from the rows there. On PostgreSQL an index of the table
+    /// identical to it under another name (as PostgreSQL writes the two, past their names) is
+    /// taken and renamed instead, with no build; on SQLite the FTS5 table, any mapping table and
+    /// the triggers are made. [`replacing`](Self::replacing) names what it takes the place of.
+    pub fn add_text_index(table: &str, column: &str) -> Self {
+        Self::declared(table, Which::Text(column.to_owned()))
+    }
+
+    /// Makes the bounds index the table `table` declares ([`Table::bounds_index`]), as
+    /// [`add_text_index`](Self::add_text_index) makes a text index.
+    pub fn add_bounds_index(table: &str) -> Self {
+        Self::declared(table, Which::Bounds)
+    }
+
+    /// Makes the hash index on `column` that the table `table` declares
+    /// ([`Table::hash_index`]), as [`add_text_index`](Self::add_text_index) makes a text index.
+    pub fn add_hash_index(table: &str, column: &str) -> Self {
+        Self::declared(table, Which::Hash(column.to_owned()))
+    }
+
+    fn declared(table: &str, which: Which) -> Self {
+        Self(StepKind::AddDeclared {
+            table: table.to_owned(),
+            which,
+            replacing: Vec::new(),
+        })
+    }
+
+    /// Lets an `add_text_index`, `add_bounds_index` or `add_hash_index` step drop what the
+    /// declared index takes the place of, named as the database names it: an index, a table (an
+    /// FTS5 or R*Tree table goes with its shadow tables), a view, a trigger, or a column of the
+    /// step's table (a generated one), each kept by hand or by
+    /// [`objects`](RecordSchemaBuilder::objects), whose digest of it is forgotten. An index
+    /// PostgreSQL takes as the declared one is kept, renamed; every other name is dropped
+    /// before the declared index is built, columns last, and a name the database lacks is
+    /// ignored. A table a record schema owns is refused (`Usage`) when the step runs. Refused
+    /// when the schema is built (`Usage`): a name starting with `coqui_db_`, one of a table or a
+    /// unique constraint the schema declares, and this given to any other step.
+    pub fn replacing(self, names: &[&str]) -> Self {
+        match self.0 {
+            StepKind::AddDeclared {
+                table,
+                which,
+                mut replacing,
+            } => {
+                replacing.extend(names.iter().map(|&name| name.to_owned()));
+                Self(StepKind::AddDeclared {
+                    table,
+                    which,
+                    replacing,
+                })
+            }
+            StepKind::Refused(reason) => Self(StepKind::Refused(reason)),
+            other => Self(StepKind::Refused(format!(
+                "replacing is given to the step {:?}, which makes no text, bounds or hash index",
+                Self(other)
+            ))),
+        }
     }
 
     /// Moves every row of the table `from` declares, as it was, into the table `into` as the
@@ -194,7 +291,8 @@ impl Step {
             StepKind::AddTable(table)
             | StepKind::AddColumn(table, _)
             | StepKind::AddIndex(table, _)
-            | StepKind::AddUnique(table, _) => table,
+            | StepKind::AddUnique(table, _)
+            | StepKind::AddDeclared { table, .. } => table,
             StepKind::Copy { into, .. } => into,
             StepKind::Refused(_) => "",
         }
@@ -552,6 +650,36 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
                     "a step adds unique constraint {unique}, which table {name} does not declare"
                 )))
             }
+        }
+        StepKind::AddDeclared {
+            which, replacing, ..
+        } => {
+            if which.of(def).is_none() {
+                let what = match which {
+                    Which::Text(column) => format!("a text index on {column}"),
+                    Which::Bounds => "a bounds index".to_owned(),
+                    Which::Hash(column) => format!("a hash index on {column}"),
+                };
+                return Err(Error::usage(format!(
+                    "a step adds {what}, which table {name} does not declare"
+                )));
+            }
+            for replaced in replacing {
+                let declared = schema.tables.iter().any(|def| {
+                    def.name.eq_ignore_ascii_case(replaced)
+                        || def
+                            .uniques
+                            .iter()
+                            .any(|unique| unique.name.eq_ignore_ascii_case(replaced))
+                });
+                if declared || replaced.to_ascii_lowercase().starts_with(RESERVED) {
+                    return Err(Error::usage(format!(
+                        "a step replaces {replaced}, which is the schema's own: a step replaces \
+                         what was made without it"
+                    )));
+                }
+            }
+            Ok(())
         }
         StepKind::Copy { from, refused, .. } => {
             if let Some(refused) = refused {

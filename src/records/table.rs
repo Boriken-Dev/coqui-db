@@ -175,6 +175,108 @@ pub(crate) struct Def {
     pub(crate) groups: Vec<Group>,
     /// The unique constraints outside the key, in the order declared.
     pub(crate) uniques: Vec<Unique>,
+    /// The text, bounds and hash indexes, in the order declared.
+    pub(crate) declared: Vec<Declared>,
+}
+
+/// How a text index reads the words of its column; [`Filter::matches`] finds them.
+///
+/// Neither stems, drops stop words nor folds diacritics: `café` and `cafe` are two words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextSearch {
+    /// The column holds words as [`Words::split`](super::Words::split) makes them, one space
+    /// between each: what is written is what is matched, the same on every store. SQLite keeps
+    /// them in FTS5 with its `ascii` tokenizer, which splits on the spaces only and keeps every
+    /// other character; PostgreSQL in a GIN index of `string_to_array(column, ' ')`. A column
+    /// holding anything else (punctuation, upper case, two spaces) is matched otherwise on each
+    /// store.
+    Words,
+    /// The column holds free text, which each store splits itself: SQLite's FTS5 `unicode61`
+    /// tokenizer with `remove_diacritics 0`, and PostgreSQL's `to_tsvector('simple', column)`.
+    /// They agree with [`Words::split`](super::Words::split) on words of letters and digits
+    /// separated by spaces and punctuation; they differ at what each store's parser reads as one
+    /// token (`foo-bar`, `3.14` and `x²` on PostgreSQL), and at characters SQLite's Unicode
+    /// tables do not class as letters.
+    Simple,
+}
+
+/// The four columns of a table that hold a box: [`Table::bounds_index`] indexes them, and
+/// [`Filter::within`] and [`Filter::intersects`] compare an [`Area`] with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds<'a> {
+    /// The column of the box's least x.
+    pub min_x: &'a str,
+    /// The column of the box's greatest x.
+    pub max_x: &'a str,
+    /// The column of the box's least y.
+    pub min_y: &'a str,
+    /// The column of the box's greatest y.
+    pub max_y: &'a str,
+}
+
+/// A box an [`Area`] filter compares a table's bounds with, its edges included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Area {
+    /// The least x.
+    pub min_x: f64,
+    /// The greatest x.
+    pub max_x: f64,
+    /// The least y.
+    pub min_y: f64,
+    /// The greatest y.
+    pub max_y: f64,
+}
+
+/// A text, bounds or hash index a table declares.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Declared {
+    Text {
+        column: String,
+        search: TextSearch,
+        only: Option<Node>,
+    },
+    /// The columns of the least x, greatest x, least y and greatest y.
+    Bounds([String; 4]),
+    Hash(String),
+}
+
+impl Declared {
+    /// What a message calls it.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn what(&self) -> String {
+        match self {
+            Self::Text { column, .. } => format!("the text index on {column}"),
+            Self::Bounds(_) => "the bounds index".to_owned(),
+            Self::Hash(column) => format!("the hash index on {column}"),
+        }
+    }
+}
+
+impl Def {
+    /// The text index on `column`, if the table declares one.
+    pub(crate) fn text_index(&self, column: &str) -> Option<&Declared> {
+        self.declared
+            .iter()
+            .find(|declared| matches!(declared, Declared::Text { column: c, .. } if c == column))
+    }
+
+    /// The bounds index's columns, if the table declares one.
+    pub(crate) fn bounds(&self) -> Option<&[String; 4]> {
+        self.declared.iter().find_map(|declared| match declared {
+            Declared::Bounds(columns) => Some(columns),
+            _ => None,
+        })
+    }
+
+    /// Whether the key is one whole number, which a derived index names its rows by.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    pub(crate) fn integer_key(&self) -> Option<usize> {
+        match self.key[..] {
+            [index] if self.columns[index].kind == ColumnKind::Int => Some(index),
+            _ => None,
+        }
+    }
 }
 
 impl Def {
@@ -321,6 +423,7 @@ impl<T> Table<T> {
                 indexes: Vec::new(),
                 groups: Vec::new(),
                 uniques: Vec::new(),
+                declared: Vec::new(),
             },
             error: Some(format!("table {name}: {reason}")),
             row: PhantomData,
@@ -343,6 +446,7 @@ impl<T> Table<T> {
                 indexes: Vec::new(),
                 groups: Vec::new(),
                 uniques: Vec::new(),
+                declared: Vec::new(),
             },
             error: None,
             row: PhantomData,
@@ -670,6 +774,139 @@ impl<T> Table<T> {
         self
     }
 
+    /// A text index of the text column `column`, which [`Filter::matches`] reads: words by
+    /// `search`, a row whose column is empty holding none.
+    ///
+    /// SQLite keeps it in a contentless FTS5 table beside this one, named by a hash of the
+    /// declaration (`coqui_db_text_<hash>`), its rows named by the key when that is one whole
+    /// number and otherwise by a mapping table (`coqui_db_textkey_<hash>`) of the key; triggers
+    /// keep both in step with every write, SQL's included. PostgreSQL keeps it as an expression
+    /// index (`coqui_ix_<hash>`). A store that holds the table without it refuses the schema
+    /// (`SchemaLacking`) until [`Step::add_text_index`](super::Step::add_text_index) makes it.
+    /// One text index per column; refused when the table is checked (`Usage`) for a column that
+    /// is not text.
+    pub fn text_index(self, column: &str, search: TextSearch) -> Self {
+        self.add_text_index(column, search, None)
+    }
+
+    /// A text index of only the rows `only` answers, as [`index_where`](Self::index_where)
+    /// takes a filter: a row outside it matches no words. As [`text_index`](Self::text_index)
+    /// otherwise.
+    pub fn text_index_where(self, column: &str, search: TextSearch, only: &Filter) -> Self {
+        let only = match &only.0 {
+            Node::All => None,
+            node => Some(node.clone()),
+        };
+        if let Some(node) = &only {
+            let refused = Filter(node.clone())
+                .check(&self.def, None)
+                .err()
+                .map(|error| error.to_string())
+                .or_else(|| fixed(node).err());
+            if let Some(reason) = refused {
+                let mut table = self;
+                table.fail(format!("a partial text index: {reason}"));
+                return table;
+            }
+        }
+        self.add_text_index(column, search, only)
+    }
+
+    fn add_text_index(mut self, column: &str, search: TextSearch, only: Option<Node>) -> Self {
+        match self.def.position(column) {
+            Some(index) if self.def.columns[index].kind == ColumnKind::Text => {
+                if self.def.text_index(column).is_some() {
+                    self.fail(format!("column {column} has a text index already"));
+                } else {
+                    self.def.declared.push(Declared::Text {
+                        column: column.to_owned(),
+                        search,
+                        only,
+                    });
+                }
+            }
+            Some(_) => self.fail(format!(
+                "a text index is of a text column, and {column} is not one"
+            )),
+            None => self.fail(format!(
+                "a text index names column {column}, which it lacks"
+            )),
+        }
+        self
+    }
+
+    /// An index of the box the four columns `bounds` hold, which [`Filter::within`] and
+    /// [`Filter::intersects`] use: real numbers that may not be empty, one bounds index per
+    /// table.
+    ///
+    /// SQLite keeps it in an R*Tree beside this one (`coqui_db_bounds_<hash>`), its rows named
+    /// as a text index's are, kept in step by triggers; it narrows the rows, and their own
+    /// columns decide. PostgreSQL keeps a GiST index of `box(point(min_x, min_y), point(max_x,
+    /// max_y))`. A row whose least value exceeds its greatest is in no area.
+    pub fn bounds_index(mut self, bounds: Bounds<'_>) -> Self {
+        let names = [bounds.min_x, bounds.max_x, bounds.min_y, bounds.max_y];
+        if self.def.bounds().is_some() {
+            self.fail("a table has one bounds index".to_owned());
+            return self;
+        }
+        for (position, name) in names.iter().enumerate() {
+            if names[..position].contains(name) {
+                self.fail(format!("a bounds index names column {name} twice"));
+                return self;
+            }
+            match self.def.position(name) {
+                Some(index)
+                    if self.def.columns[index].kind == ColumnKind::Real
+                        && !self.def.columns[index].nullable => {}
+                Some(_) => {
+                    self.fail(format!(
+                        "a bounds index is of real columns that may not be empty, and {name} is \
+                         not one"
+                    ));
+                    return self;
+                }
+                None => {
+                    self.fail(format!(
+                        "a bounds index names column {name}, which it lacks"
+                    ));
+                    return self;
+                }
+            }
+        }
+        self.def
+            .declared
+            .push(Declared::Bounds(names.map(str::to_owned)));
+        self
+    }
+
+    /// An index of `column` for equality, which a value of any length fits: PostgreSQL's
+    /// `USING hash`, and on SQLite a B-tree of the column. [`Filter::eq`] and
+    /// [`Filter::in_list`] on it use it. A nested or time spec column is refused (`Usage`).
+    pub fn hash_index(mut self, column: &str) -> Self {
+        match self.def.position(column) {
+            Some(index)
+                if matches!(
+                    self.def.columns[index].kind,
+                    ColumnKind::Nested | ColumnKind::TimeSpec
+                ) =>
+            {
+                self.fail(format!(
+                    "a hash index is of one SQL column, and {column} is not kept in one"
+                ));
+            }
+            Some(_) => {
+                let declared = Declared::Hash(column.to_owned());
+                if !self.def.declared.contains(&declared) {
+                    self.def.declared.push(declared);
+                }
+            }
+            None => self.fail(format!(
+                "a hash index names column {column}, which it lacks"
+            )),
+        }
+        self
+    }
+
     /// The table's name.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -844,6 +1081,8 @@ fn fixed(node: &Node) -> core::result::Result<(), String> {
             fixed(right)
         }
         Node::Expr(..) => Err("an expression is refused".to_owned()),
+        Node::Matches(..) => Err("a text match is refused".to_owned()),
+        Node::Area(..) => Err("an area is refused".to_owned()),
         Node::All | Node::IsNull(_) | Node::NotNull(_) => Ok(()),
     }
 }

@@ -7,6 +7,7 @@
 
 use alloc::collections::BTreeMap;
 
+use super::derived;
 use super::instant;
 use super::plan::Param;
 use super::render::{self, OnConflict};
@@ -65,6 +66,7 @@ pub(super) fn copy(
     let views = views_over(tx, &from.name)?;
     refuse_losses(tx, from, into, dropping, objects, &views)?;
     drop_views(tx, views)?;
+    derived::drop_of(tx, &from.name)?;
     let in_place = from.name.eq_ignore_ascii_case(&into.name)
         || !tables.contains(&into.name.to_ascii_lowercase());
     let target = if in_place {
@@ -200,7 +202,8 @@ pub(super) fn copy(
     }
     let indexes = names(tx, &Catalog::Indexes)?;
     create_indexes(tx, into, &indexes)?;
-    make_uniques(tx, into)
+    make_uniques(tx, into)?;
+    derived::make_all(tx, into, false)
 }
 
 /// How the table `from` keeps each of its columns, as the database holds it, and what a query
@@ -370,9 +373,13 @@ fn refuse_losses(
         .filter(|held| declared_uniques.contains(&held.columns))
         .map(|held| held.name.to_ascii_lowercase())
         .collect();
+    // A text, bounds or hash index either declares is the store's: it goes with the old table.
+    let mut theirs = derived::index_names(from);
+    theirs.extend(derived::index_names(into));
     let made_again = |name: &str| {
         let name = name.to_ascii_lowercase();
         carried.contains(&name)
+            || theirs.contains(&name)
             || carried_uniques.contains(&name)
             || objects.iter().any(|object| object.creates == name)
     };

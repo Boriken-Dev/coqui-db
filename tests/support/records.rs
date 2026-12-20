@@ -11,12 +11,15 @@ use guatiao::schema::SchemaRef;
 use guatiao::{FromValue, List, Map, MapError, Schema, Timestamp, ToValue};
 
 mod grouping;
+mod indexes;
 mod instants;
 mod queries;
 mod revisions;
 mod writes;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use grouping::*;
+#[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
+pub use indexes::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use instants::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]

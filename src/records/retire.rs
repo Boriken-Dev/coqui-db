@@ -5,6 +5,7 @@
 //! Retiring a record schema: its tables dropped and its bookkeeping removed, as an explicit act
 //! and never as a step.
 
+use super::derived;
 use super::sql::{Catalog, OBJECTS, REVISIONS, VERSION_TABLE, counters, names, quote, spelled};
 use crate::database::Database;
 use crate::dialect::Dialect;
@@ -112,6 +113,7 @@ pub(super) fn retire(database: &Database, name: &str, rows: Retire) -> Result<Ve
             )));
         }
         for table in &retired {
+            derived::drop_of(tx, &table.table)?;
             tx.batch(&format!("DROP TABLE {}", quote(&table.table)))?;
         }
         tx.execute(
