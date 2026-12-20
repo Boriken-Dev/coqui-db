@@ -5,9 +5,10 @@
 //! The text of a checked [`Query`], per store: a read of one table, or a set operation whose
 //! text depends on neither store's precedence. Pure: a query and a dialect in, a statement out.
 
+use super::expr::{self, Lowered, Render};
 use super::filter::column_kind;
 use super::instant;
-use super::order::{Order, nullable};
+use super::order::Order;
 use super::plan::{Param, Statement};
 use super::query::{Body, Query, Select, SetOp};
 use super::render::{self, Sorted, column_parts, quote};
@@ -130,11 +131,7 @@ fn body(query: &Query, text: &mut Text<'_>, top: bool) -> String {
             let Ok(def) = select.def() else {
                 return "SELECT NULL WHERE 1 = 0".to_owned();
             };
-            let names = select.names(def);
-            let columns: Vec<String> = names
-                .iter()
-                .flat_map(|name| answered(def, name, text.read, text.dialect))
-                .collect();
+            let columns = select_list(def, select, text);
             let condition = render::condition(def, &select.filter.0, text.dialect, text.params);
             let distinct = if select.distinct { "DISTINCT " } else { "" };
             let mut sql = format!(
@@ -145,14 +142,7 @@ fn body(query: &Query, text: &mut Text<'_>, top: bool) -> String {
             let order = query.order.clone().or_else(|| top.then(Order::default));
             if let Some(order) = order {
                 let terms = if select.distinct {
-                    let kinds: Vec<(String, ColumnKind, bool)> = names
-                        .iter()
-                        .map(|name| {
-                            let kind = column_kind(def, name).unwrap_or(ColumnKind::Nested);
-                            (name.clone(), kind, nullable(def, name))
-                        })
-                        .collect();
-                    by_position(&order, &kinds, true)
+                    by_position(&order, &answer_of(select, def), true)
                 } else {
                     render::sorted(def, &order, text.dialect, text.params)
                 };
@@ -193,19 +183,52 @@ fn side(query: &Query, parent: SetOp, left: bool, text: &mut Text<'_>) -> String
     }
 }
 
+/// The SQL columns a checked read of one table answers, as `text` reads them.
+fn select_list(def: &Def, select: &Select, text: &mut Text<'_>) -> Vec<String> {
+    if select.exprs.is_none() {
+        return select
+            .names(def)
+            .iter()
+            .flat_map(|name| answered(def, name, text.read, text.dialect))
+            .collect();
+    }
+    let mut columns = Vec::new();
+    for (_, term) in select.items(def) {
+        // Checked before: an expression that does not check answers nothing.
+        let Ok((lowered, _)) = expr::check_output(def, &term) else {
+            continue;
+        };
+        match &lowered {
+            Lowered::Column(name, _) => {
+                columns.extend(answered(def, name, text.read, text.dialect));
+            }
+            _ => {
+                let mut render = Render {
+                    dialect: text.dialect,
+                    params: text.params,
+                };
+                columns.extend(render.output(&lowered));
+            }
+        }
+    }
+    columns
+}
+
+/// The names, kinds and emptiness of the columns a checked read of one table answers.
+fn answer_of(select: &Select, def: &Def) -> Vec<(String, ColumnKind, bool)> {
+    select
+        .outputs(def)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|output| (output.name, output.kind, output.empty.is_some()))
+        .collect()
+}
+
 /// The names, kinds and emptiness of the columns `query` answers: its leftmost read's.
 fn answer(query: &Query) -> Vec<(String, ColumnKind, bool)> {
     match &query.body {
         Body::Select(select) => match select.def() {
-            Ok(def) => select
-                .names(def)
-                .into_iter()
-                .map(|name| {
-                    let kind = column_kind(def, &name).unwrap_or(ColumnKind::Nested);
-                    let empty = nullable(def, &name);
-                    (name, kind, empty)
-                })
-                .collect(),
+            Ok(def) => answer_of(select, def),
             Err(_) => Vec::new(),
         },
         Body::Set(_, left, right) => {
@@ -711,5 +734,70 @@ mod tests {
             "SELECT (extract(epoch FROM \"at\") * 1000000)::int8 FROM \"stamped\" WHERE 1 = 1 \
              ORDER BY \"id\" ASC"
         );
+    }
+
+    #[test]
+    fn an_expression_select_answers_each_expression_by_its_kind() {
+        let second = core::time::Duration::from_secs(1);
+        let query = Query::table(&events()).select([
+            Expr::column("id"),
+            Expr::column("score").div(Expr::value(2)).named("half"),
+            Expr::column("at").add(Expr::duration(second)),
+            Expr::column("kind").byte_length(),
+            Expr::column("id").add(Expr::value(0.5)),
+        ]);
+        let outputs = query
+            .check(Some(Dialect::Sqlite))
+            .expect("the query checks");
+        let shown: Vec<(&str, ColumnKind, bool)> = outputs
+            .iter()
+            .map(|output| (output.name.as_str(), output.kind, output.empty.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("id", ColumnKind::Int, false),
+                ("half", ColumnKind::Int, true),
+                ("expression 3", ColumnKind::TimeSpec, false),
+                ("expression 4", ColumnKind::Int, false),
+                ("expression 5", ColumnKind::Real, false),
+            ]
+        );
+        assert_eq!(
+            select(&query, Dialect::Sqlite).sql,
+            "SELECT \"id\", (\"score\" / $1), (\"at\" + $2 + (\"at_nsec\" + $3) / 1000000000), \
+             ((\"at_nsec\" + $3) % 1000000000), length(CAST(\"kind\" AS BLOB)), CAST((\"id\" + \
+             $4) AS REAL) FROM \"events\" WHERE 1 = 1 ORDER BY \"id\" ASC"
+        );
+        assert_eq!(
+            select(&query, Dialect::Postgres).sql,
+            "SELECT \"id\", (\"score\" / NULLIF($1::int8, 0)), (\"at\" + $2::int8 + (\"at_nsec\" \
+             + $3::int8) / 1000000000), ((\"at_nsec\" + $3::int8) % 1000000000), \
+             octet_length(\"kind\"), (\"id\" + $4::float8) FROM \"events\" WHERE 1 = 1 ORDER BY \
+             \"id\" ASC"
+        );
+        // A native instant is read as its microseconds, a text value with its type said.
+        let native = Query::table(&stamped())
+            .select([
+                Expr::column("at"),
+                Expr::value("x"),
+                Expr::now().named("now"),
+            ])
+            .distinct()
+            .order(Order::desc("now"));
+        native
+            .check(Some(Dialect::Postgres))
+            .expect("the query checks");
+        assert_eq!(
+            select(&native, Dialect::Postgres).sql,
+            "SELECT DISTINCT (extract(epoch FROM \"at\") * 1000000)::int8, $1::text, $2::int8, \
+             $3::int8 FROM \"stamped\" WHERE 1 = 1 ORDER BY 3 DESC, 4 DESC, 1 ASC, 2 ASC"
+        );
+        let refused = |query: Query| query.check(Some(Dialect::Sqlite)).unwrap_err().to_string();
+        assert!(refused(Query::table(&events()).select([Expr::null()])).contains("Expr::null"));
+        assert!(refused(Query::table(&events()).select([])).contains("answers no column"));
+        let twice =
+            Query::table(&events()).select([Expr::column("id"), Expr::column("score").named("id")]);
+        assert!(refused(twice).contains("column id twice"));
     }
 }

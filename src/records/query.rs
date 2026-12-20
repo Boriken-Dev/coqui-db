@@ -13,6 +13,7 @@
 use alloc::sync::Arc;
 use core::fmt;
 
+use super::expr::{self, Expr, Term};
 use super::filter::{Filter, Node, column_kind};
 use super::order::{Order, nullable};
 use super::table::{ColumnKind, Def, Table};
@@ -83,6 +84,8 @@ pub(crate) struct Select {
     pub(crate) def: core::result::Result<Arc<Def>, String>,
     /// The columns it answers; the key columns when not chosen.
     pub(crate) columns: Option<Vec<String>>,
+    /// The expressions it answers, in place of columns.
+    pub(crate) exprs: Option<Vec<Expr>>,
     pub(crate) filter: Filter,
     pub(crate) distinct: bool,
 }
@@ -93,6 +96,7 @@ impl fmt::Debug for Select {
             .debug_struct("Select")
             .field("table", &self.name)
             .field("columns", &self.columns)
+            .field("exprs", &self.exprs)
             .field("filter", &self.filter)
             .field("distinct", &self.distinct)
             .finish()
@@ -128,8 +132,35 @@ impl Select {
         }
     }
 
-    /// The columns it answers, each a column of the table that is not nested, named once.
+    /// What it answers, each under its name: an expression [`named`](Expr::named) by it, a
+    /// column by its own, and any other expression by its position.
+    pub(crate) fn items(&self, def: &Def) -> Vec<(String, Term)> {
+        match &self.exprs {
+            Some(exprs) => exprs
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| {
+                    let name = match &expr.0 {
+                        Term::Named(_, name) | Term::Column(name) => name.clone(),
+                        _ => format!("expression {}", index + 1),
+                    };
+                    (name, expr.0.clone())
+                })
+                .collect(),
+            None => self
+                .names(def)
+                .into_iter()
+                .map(|name| (name.clone(), Term::Column(name)))
+                .collect(),
+        }
+    }
+
+    /// The columns it answers, each a column of the table that is not nested or an expression
+    /// over its columns, named once.
     pub(crate) fn outputs(&self, def: &Def) -> Result<Vec<Output>> {
+        if self.exprs.is_some() {
+            return self.expression_outputs(def);
+        }
         let names = self.names(def);
         if names.is_empty() {
             return Err(Error::usage(format!(
@@ -160,6 +191,32 @@ impl Select {
         }
         Ok(outputs)
     }
+
+    fn expression_outputs(&self, def: &Def) -> Result<Vec<Output>> {
+        let items = self.items(def);
+        if items.is_empty() {
+            return Err(Error::usage(format!(
+                "a query of table {} answers no column",
+                def.name
+            )));
+        }
+        let mut outputs: Vec<Output> = Vec::with_capacity(items.len());
+        for (name, term) in items {
+            let (lowered, nullable) = expr::check_output(def, &term)?;
+            if outputs.iter().any(|output| output.name == name) {
+                return Err(Error::usage(format!(
+                    "a query of table {} answers column {name} twice",
+                    def.name
+                )));
+            }
+            outputs.push(Output {
+                kind: expr::output_kind(&lowered),
+                empty: nullable.then(|| name.clone()),
+                name,
+            });
+        }
+        Ok(outputs)
+    }
 }
 
 impl Query {
@@ -173,6 +230,7 @@ impl Query {
             name: table.name().to_owned(),
             def,
             columns: None,
+            exprs: None,
             filter: Filter::all(),
             distinct: false,
         }))
@@ -206,6 +264,33 @@ impl Query {
     pub fn columns(mut self, names: &[&str]) -> Self {
         if let Some(select) = self.select_mut("chooses its columns") {
             select.columns = Some(names.iter().map(|&name| name.to_owned()).collect());
+            select.exprs = None;
+        }
+        self
+    }
+
+    /// The expressions `exprs` in place of the key columns or [`columns`](Self::columns), in
+    /// that order, each over a row of the table: a column, arithmetic, [`Expr::now`] and the
+    /// rest. Each is answered under its [`named`](Expr::named) name, a column under its own,
+    /// and any other expression under its position (`expression 2`).
+    ///
+    /// Each answer reads into the [`Cell`](super::Cell) of its kind: a number for arithmetic
+    /// with a number in it, an integer for [`floor`](Expr::floor) and
+    /// [`byte_length`](Expr::byte_length), an instant for an instant expression, an `Option`
+    /// where it may be empty (a nullable column, or a division by what may be zero).
+    ///
+    /// ```no_run
+    /// # use coqui_db::records::{Expr, Query, RecordTx, Table};
+    /// # fn run(tx: &mut RecordTx<'_>, frames: &Table<()>) -> coqui_db::Result<()> {
+    /// let sizes: Vec<(i64, i64)> = tx.select(
+    ///     &Query::table(frames).select([Expr::column("seq"), Expr::column("frame").byte_length()]),
+    /// )?;
+    /// # Ok(()) }
+    /// ```
+    pub fn select(mut self, exprs: impl IntoIterator<Item = Expr>) -> Self {
+        if let Some(select) = self.select_mut("chooses its columns") {
+            select.exprs = Some(exprs.into_iter().collect());
+            select.columns = None;
         }
         self
     }
@@ -344,9 +429,10 @@ impl Query {
         }
     }
 
-    /// Whether this is a plain read of one table: no set operation, distinct, limit or offset.
+    /// Whether this is a plain read of one table's columns: no set operation, expression,
+    /// distinct, limit or offset.
     pub(crate) fn is_plain(&self) -> bool {
-        matches!(&self.body, Body::Select(select) if !select.distinct)
+        matches!(&self.body, Body::Select(select) if !select.distinct && select.exprs.is_none())
             && self.limit.is_none()
             && self.offset.is_none()
             && self.refused.is_none()

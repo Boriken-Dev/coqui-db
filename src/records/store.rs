@@ -430,13 +430,17 @@ impl<'a> RecordTx<'a> {
         let def = self.def(table)?;
         let select = match &query.body {
             Body::Select(select)
-                if select.name == def.name && select.columns.is_none() && !select.distinct =>
+                if select.name == def.name
+                    && select.columns.is_none()
+                    && select.exprs.is_none()
+                    && !select.distinct =>
             {
                 select
             }
             _ => {
                 return Err(Error::usage(format!(
-                    "rows reads whole rows of table {}, from a query of it alone with no                      columns chosen, set operation or distinct",
+                    "rows reads whole rows of table {}, from a query of it alone with no \
+                     columns or expressions chosen, set operation or distinct",
                     def.name
                 )));
             }

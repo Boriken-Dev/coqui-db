@@ -28,6 +28,7 @@ macro_rules! on_each_store {
 
 on_each_store!(
     products_floor_least_and_byte_length_answer_alike,
+    a_select_answers_typed_expressions,
     a_set_operation_answers_by_its_method_chain,
     a_search_of_all_any_and_not_terms_is_one_query,
     in_query_compares_with_what_a_query_answers,

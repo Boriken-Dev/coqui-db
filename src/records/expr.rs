@@ -61,6 +61,8 @@ pub(crate) enum Term {
     Least(Box<Term>, Box<Term>),
     ByteLength(Box<Term>),
     Coalesce(Box<Term>, Box<Term>),
+    /// An expression answered under a name of the caller's.
+    Named(Box<Term>, String),
 }
 
 impl Expr {
@@ -154,6 +156,12 @@ impl Expr {
     /// This, or `other` where this is empty.
     pub fn coalesce(self, other: Expr) -> Self {
         Self(Term::Coalesce(Box::new(self.0), Box::new(other.0)))
+    }
+
+    /// This, answered by [`Query::select`](super::Query::select) as the column `name`, which an
+    /// order and a grouping name it by. Elsewhere the name changes nothing.
+    pub fn named(self, name: &str) -> Self {
+        Self(Term::Named(Box::new(self.0), name.to_owned()))
     }
 
     fn compare(self, op: Op, other: Expr) -> Filter {
@@ -325,6 +333,7 @@ fn lower(def: &Def, term: &Term) -> Result<Checked> {
             let add = matches!(term, Term::Add(..));
             arith(def, add, lower(def, left)?, lower(def, right)?)?
         }
+        Term::Named(inner, _) => lower(def, inner)?,
         Term::Mul(left, right) | Term::Div(left, right) => {
             let div = matches!(term, Term::Div(..));
             product(def, div, lower(def, left)?, lower(def, right)?)?
@@ -603,7 +612,9 @@ pub(crate) fn check_order(def: &Def, term: &Term) -> Result<(Lowered, bool)> {
             | Term::Div(left, right)
             | Term::Least(left, right)
             | Term::Coalesce(left, right) => reads_column(left) || reads_column(right),
-            Term::Floor(inner) | Term::ByteLength(inner) => reads_column(inner),
+            Term::Floor(inner) | Term::ByteLength(inner) | Term::Named(inner, _) => {
+                reads_column(inner)
+            }
             Term::Value(_) | Term::Null | Term::Duration(_) | Term::Now => false,
         }
     }
@@ -615,6 +626,34 @@ pub(crate) fn check_order(def: &Def, term: &Term) -> Result<(Lowered, bool)> {
     }
     let checked = lower(def, term)?;
     Ok((checked.lowered, checked.nullable))
+}
+
+/// `term` as a column a query answers, and whether it may be empty.
+pub(crate) fn check_output(def: &Def, term: &Term) -> Result<(Lowered, bool)> {
+    let checked = lower(def, term)?;
+    if matches!(checked.lowered, Lowered::Null(_)) {
+        return Err(refused(
+            def,
+            "a query answers no Expr::null: it only empties a column in update_where",
+        ));
+    }
+    Ok((checked.lowered, checked.nullable))
+}
+
+/// The column kind an answer of `lowered` reads as: a column's own, else its kind, an instant
+/// as a time spec's seconds and nanoseconds.
+pub(crate) fn output_kind(lowered: &Lowered) -> ColumnKind {
+    match lowered {
+        Lowered::Column(_, kind) => *kind,
+        other => match other.kind() {
+            Kind::Int => ColumnKind::Int,
+            Kind::Real => ColumnKind::Real,
+            Kind::Text => ColumnKind::Text,
+            Kind::Bytes => ColumnKind::Bytes,
+            Kind::Bool => ColumnKind::Bool,
+            Kind::Instant => ColumnKind::TimeSpec,
+        },
+    }
 }
 
 /// The two sides of a comparison, checked and of one kind.
@@ -739,6 +778,21 @@ impl Render<'_> {
             format!("CAST({text} AS REAL)")
         } else {
             text
+        }
+    }
+
+    /// The SQL columns answering an expression that is not a column: an instant as its seconds
+    /// and nanoseconds, a number made one on SQLite, where an integer side can leave it one.
+    pub(crate) fn output(&mut self, lowered: &Lowered) -> Vec<String> {
+        match lowered.kind() {
+            Kind::Instant => {
+                let (seconds, nanoseconds) = self.pair(lowered);
+                vec![seconds, nanoseconds]
+            }
+            Kind::Real if !self.postgres() => {
+                vec![format!("CAST({} AS REAL)", self.scalar(lowered))]
+            }
+            _ => vec![self.typed(lowered)],
         }
     }
 

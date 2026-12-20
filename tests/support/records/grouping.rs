@@ -1,7 +1,9 @@
 //! Arithmetic in expressions, typed selects of expressions, grouping and aggregates, each
 //! answering the same on every store.
 
-use coqui_db::records::Expr;
+use core::time::Duration;
+
+use coqui_db::records::{Expr, Query};
 
 use super::*;
 
@@ -13,6 +15,8 @@ pub struct Reading {
     pub x: f64,
     pub maybe: Option<i64>,
     pub label: String,
+    pub data: guatiao::Bytes,
+    pub at: Timestamp,
 }
 
 fn readings() -> Table<Reading> {
@@ -27,6 +31,8 @@ fn reading(id: i64, kind: &str, n: i64, x: f64, maybe: Option<i64>, label: &str)
         x,
         maybe,
         label: label.to_owned(),
+        data: guatiao::Bytes(label.as_bytes().to_vec()),
+        at: at(1_700_000_000 + id * 10, 0),
     }
 }
 
@@ -121,5 +127,73 @@ pub fn products_floor_least_and_byte_length_answer_alike(maker: &dyn Maker) {
     assert!(
         refused.to_string().contains("may not be empty"),
         "{refused}"
+    );
+}
+
+fn statements(store: &Store) -> u64 {
+    store.database().unwrap().stats().statements
+}
+
+type Typed = (i64, i64, Option<i64>, i64, i64, f64, i64, Timestamp);
+
+pub fn a_select_answers_typed_expressions(maker: &dyn Maker) {
+    let (store, table) = four_readings(maker);
+    let col = Expr::column;
+    let query = Query::table(&table).select([
+        col("id"),
+        col("n").div(Expr::value(2)),
+        col("n").div(col("maybe")),
+        col("x").floor(),
+        col("label").byte_length(),
+        col("n").add(col("x")),
+        col("data").byte_length(),
+        col("at").add(Expr::duration(Duration::from_nanos(1_500))),
+    ]);
+    let before = statements(&store);
+    let rows: Vec<Typed> = store.read(|tx| tx.select(&query)).unwrap();
+    assert_eq!(statements(&store) - before, 1, "one statement");
+    let later = |id: i64| at(1_700_000_000 + id * 10, 1_500);
+    assert_eq!(
+        rows,
+        [
+            (1, -3, Some(-3), -4, 2, -10.5, 2, later(1)),
+            (2, 3, None, 3, 2, 10.5, 2, later(2)),
+            (3, -4, None, -1, 3, -8.5, 3, later(3)),
+            (4, 0, Some(0), 2, 0, 2.0, 0, later(4)),
+        ]
+    );
+    // An expression of the clock answers the transaction's instant.
+    let (now, clock) = store
+        .read(|tx| {
+            let answered: Vec<(Timestamp,)> =
+                tx.select(&Query::table(&table).select([Expr::now()]).limit(1))?;
+            Ok::<_, Error>((answered[0].0, tx.now()?))
+        })
+        .unwrap();
+    assert_eq!(now, clock);
+    // An expression query is compared with, and ordered and paged, like any other.
+    let negated = Query::table(&table)
+        .select([col("n").mul(Expr::value(-1)).named("minus")])
+        .order(Order::desc("n"))
+        .limit(2);
+    let found = ids_where(&store, &table, Filter::in_query("n", negated));
+    assert_eq!(
+        found,
+        [1, 4],
+        "the two greatest n, 7 and 0, negated: -7 and 0"
+    );
+    let usage = |result: coqui_db::Result<Vec<(f64,)>>| {
+        let refused = result.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+        refused.to_string()
+    };
+    let floored = Query::table(&table).select([col("x").floor()]);
+    assert!(usage(store.read(|tx| tx.select(&floored))).contains("Int"));
+    let empty = Query::table(&table).select([col("n").div(col("maybe"))]);
+    let wrong = store.read(|tx| tx.select::<(i64,)>(&empty)).unwrap_err();
+    assert_eq!(
+        wrong.kind(),
+        ErrorKind::InvalidData,
+        "an empty value into an i64"
     );
 }
