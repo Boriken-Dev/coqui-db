@@ -366,6 +366,10 @@ impl<T> Table<T> {
     pub fn index(self, columns: &[&str]) -> Self;                  // columns may include REVISION
     pub fn index_where(self, columns: &[&str], only: &Filter) -> Self;   // a partial index of the rows `only` answers
     pub fn unique(self, name: &str, columns: &[&str]) -> Self;     // a UNIQUE constraint outside the key, named; may include REVISION
+    pub fn text_index(self, column: &str, search: TextSearch) -> Self;   // words of a text column, for Filter::matches
+    pub fn text_index_where(self, column: &str, search: TextSearch, only: &Filter) -> Self;   // of the rows `only` answers
+    pub fn bounds_index(self, bounds: Bounds<'_>) -> Self;         // a box of four real columns, for within and intersects
+    pub fn hash_index(self, column: &str) -> Self;                 // equality on a value of any length
     pub fn name(&self) -> &str;
     pub fn columns(&self) -> &[Column];
     pub fn key_columns(&self) -> impl Iterator<Item = &Column>;
@@ -375,6 +379,16 @@ impl Column { pub fn name(&self) -> &str; pub fn kind(&self) -> ColumnKind; pub 
               pub fn default(&self) -> Option<&guatiao::Value>; pub fn is_field(&self) -> bool;
               pub fn is_assigned(&self) -> bool; }
 #[non_exhaustive] pub enum ColumnKind { Int, Real, Text, Bytes, Bool, Timestamp, Nested, TimeSpec }   // Copy, Eq, Hash
+#[non_exhaustive] pub enum TextSearch { Words, Simple }   // Copy, Eq, Hash: pre-split words, or each store's free-text parser
+pub struct Bounds<'a> { pub min_x: &'a str, pub max_x: &'a str, pub min_y: &'a str, pub max_y: &'a str }   // column names; Copy, Eq
+pub struct Area { pub min_x: f64, pub max_x: f64, pub min_y: f64, pub max_y: f64 }   // edges included; Copy, PartialEq
+pub struct Words;   // Debug, Clone, PartialEq, Eq; #[must_use]
+impl Words {
+    pub fn any<S: AsRef<str>>(terms: impl IntoIterator<Item = S>) -> Result<Words>;   // a row holding one of them
+    pub fn all(text: &str) -> Result<Words>;      // a row holding every word of `text`
+    pub fn phrase(text: &str) -> Result<Words>;   // a row holding the words of `text` in a row, in order
+    pub fn split(text: &str) -> impl Iterator<Item = String> + '_;   // the one rule: runs of letters and digits, lower-cased
+}   // Usage when the text holds no word
 pub fn floor_microseconds(at: guatiao::Timestamp) -> guatiao::Timestamp;   // what a Timestamp column keeps of `at`
 
 pub struct RecordSchema;   // Debug, Clone
@@ -389,7 +403,7 @@ impl RecordSchemaBuilder {   // #[must_use]
     pub fn table<T>(self, table: &Table<T>) -> Self;
     pub fn step(self, version: i64, step: Step) -> Self;   // 1..=version; run by version, then as given
     pub fn existing(self, version: i64, tables: &[&str]) -> Self;   // where a database made without this crate starts
-    pub fn objects(self, text: Text) -> Self;              // indexes and views in SQL, made where missing, remade with a new version
+    #[deprecated] pub fn objects(self, text: Text) -> Self;   // indexes and views in SQL, made where missing, remade with a new version
     pub fn require_hold(self) -> Self;                     // a write to its tables needs RecordTx::hold first
     pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
 }
@@ -399,6 +413,10 @@ impl Step {
     pub fn add_column(table: &str, column: &str) -> Step;   // nullable, or with a default
     pub fn add_index(table: &str, columns: &[&str]) -> Step;
     pub fn add_unique(table: &str, name: &str) -> Step;    // makes the unique the table declares under `name`
+    pub fn add_text_index(table: &str, column: &str) -> Step;   // makes the declared index from the rows
+    pub fn add_bounds_index(table: &str) -> Step;
+    pub fn add_hash_index(table: &str, column: &str) -> Step;
+    pub fn replacing(self, names: &[&str]) -> Step;   // what such a step takes over or drops: indexes, tables, views, triggers, columns
     pub fn copy<T>(from: &Table<T>, into: &str,
                    convert: impl Fn(guatiao::Value) -> Result<guatiao::Value, guatiao::MapError> + Send + Sync + 'static) -> Step;
     pub fn dropping(self, names: &[&str]) -> Step;   // a copy's leave to drop these indexes, constraints, generated columns
@@ -415,6 +433,8 @@ impl Filter {
     pub fn tuple_in_query(columns: &[&str], query: Query) -> Filter;   // (a, b) IN (query)
     pub fn past(order: &Order, cursor: &[Value]) -> Filter;        // keyset: strictly after the cursor in `order`
     pub fn at_or_past(order: &Order, cursor: &[Value]) -> Filter;  // the cursor's row too
+    pub fn matches(column: &str, words: Words) -> Filter;          // by the column's text index
+    pub fn within(area: Area) -> Filter;  pub fn intersects(area: Area) -> Filter;   // by the table's bounds index
     #[deprecated] pub fn in_select<V: Into<Value>>(column: &str, select: &str, params: impl IntoIterator<Item = V>) -> Filter;
     pub fn and(self, other: Filter) -> Filter;  pub fn or(self, other: Filter) -> Filter;
     pub fn not(self) -> Filter;   // every row the filter does not answer, rows with empty columns included
@@ -962,7 +982,61 @@ holds that the schema did not make (another table's index, a view of the name). 
 (directly or through other views), refusing, like an undeclared index, any view the schema does not
 declare unless `dropping` names it; declared indexes of `from` go with it. The store makes the
 declared ones again once the steps are done. `retire` forgets their digests and drops none of them:
-on PostgreSQL a view over a retired table refuses the retire.
+on PostgreSQL a view over a retired table refuses the retire. Deprecated: the indexes it was for
+are declared on the `Table` (below), and a step's `replacing` takes over or drops one made here.
+
+**Text, bounds and hash indexes.** A table declares them, and the store keeps them with no SQL of
+the caller's: made with the table, by `Step::add_text_index`, `add_bounds_index` and
+`add_hash_index` (a store holding the table without one is `SchemaLacking` until its step), at
+`existing` adoption, and after a `copy` into a table that declares them; `retire` drops them.
+
+- `text_index(column, TextSearch::Words)`: the column holds words as `Words::split` makes them,
+  joined by one space (`Words::split(text).collect::<Vec<_>>().join(" ")`). The rule is runs of
+  Unicode letters and digits, lower-cased by `str::to_lowercase`: no stemming, stop words or
+  diacritic folding (`café` and `cafe` differ, `ẞ` is `ß`, a CJK run is one word, `abc123` and
+  `3`, `14` of `3.14` are words). A word over 2047 bytes is none (PostgreSQL's limit) on both.
+  SQLite keeps it in FTS5 with the `ascii` tokenizer, PostgreSQL in a GIN of
+  `string_to_array(column, ' ')`, so what is written is what matches, alike. A column holding
+  anything else (punctuation, upper case) is matched otherwise on each store.
+- `TextSearch::Simple`: free text each store splits (`unicode61 remove_diacritics 0`;
+  `to_tsvector('simple', column)`). It agrees with the rule on words of letters and digits; it
+  differs at what a store's parser takes for one token (PostgreSQL keeps `foo-bar` and `3.14`
+  whole beside their parts) and at case outside ASCII, which PostgreSQL folds by the database's
+  locale.
+- `text_index_where(column, search, only)`: a partial index; a row outside `only` holds no word.
+- `Filter::matches(column, words)`: `Words::any` (one of the words), `all` (every one), `phrase`
+  (in a row, in order). The words are one parameter, each term quoted, so a keyword (`or`, `not`,
+  `near`) or a quote is a character. A question of no word is `Usage`; one whose words were all
+  too long answers no row. Rows of no words (`""`) are kept with `.or(Filter::eq(column, ""))`;
+  a `hash_index` of the column lets PostgreSQL read both parts by index (`BitmapOr`). It composes
+  with every filter, `in_query`, set operations and keyset pages. No ranking, prefix match,
+  language or stemming.
+- `bounds_index(Bounds { min_x, max_x, min_y, max_y })`: four real columns that may not be empty;
+  `Filter::within(area)` (the box inside, edges included) and `intersects(area)` (sharing a point).
+  The index narrows and the row's columns decide, so an edge is exact on both stores; a row whose
+  least value exceeds its greatest is in no area. An `Area` with min above max (one across the
+  antimeridian is two areas) or not finite is `Usage`. SQLite keeps an R*Tree, PostgreSQL a GiST of
+  `box(point(min_x, min_y), point(max_x, max_y))`.
+- `hash_index(column)`: PostgreSQL `USING hash` (a value of any length fits), a B-tree on SQLite;
+  `eq` and `in_list` read it.
+
+On SQLite a text or bounds index is a virtual table `coqui_db_text_<hash>` / `coqui_db_bounds_<hash>`
+beside the table, its rows named by the key when that is one integer column and otherwise by a
+mapping table `coqui_db_textkey_<hash>` / `coqui_db_boundskey_<hash>` (an `AUTOINCREMENT` id per
+key, never reused), kept in step by three triggers (`<name>_i`, `_u`, `_d`) with every write, SQL's
+included, in the writing transaction. SQLite needs FTS5 and 3.43 (a contentless table that deletes)
+for a text index and the R*Tree for a bounds index: an open of a schema declaring one is
+`Unsupported` otherwise. On PostgreSQL each is one index `coqui_ix_<hash>`.
+
+`replacing(names)` on such a step names what the declared index takes the place of, as the
+database names it. On PostgreSQL an index of the table identical to the declared one (as
+PostgreSQL writes the two, past their names: an index made on an empty temporary copy of the table
+is compared) is renamed to the declared name, its OID and build kept; this happens at `existing`
+adoption too. Every other name is dropped (an index, a table, an FTS5 or R*Tree table with its
+shadow tables, a view, a trigger, then a column of the step's table such as a generated one), its
+`objects` digest forgotten, and the declared index is built from the rows. A table a record
+schema owns is refused (`Usage`); a name starting with `coqui_db_`, a declared table's or unique's,
+or `replacing` on another step is `Usage` at `build`. SQLite never adopts: it drops and builds.
 
 Limits:
 

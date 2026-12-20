@@ -60,8 +60,10 @@ cargo add coqui-db --features sqlite,postgres
   holds every table a transaction writes in one statement first (`hold`, which a schema may
   require) so check-then-write is safe across connections, refuses a write once a newer build has
   migrated the database, enforces named unique constraints outside the key (a broken one is
-  `Conflict` naming it, the transaction going on), keeps partial indexes and the indexes and
-  views a schema declares in SQL beside its tables, and runs a `RecordSchema`'s steps; a `copy`
+  `Conflict` naming it, the transaction going on), keeps partial indexes, text indexes whose
+  words answer alike on both stores (`matches`), bounds indexes of a box (`within`, `intersects`)
+  and hash indexes, each declared on the table with no SQL and kept in step with every write, and
+  runs a `RecordSchema`'s steps, which can take over or replace indexes made by hand; a `copy`
   step that cannot convert a row refuses the upgrade, naming the table and the field, and keeps
   every row. Several named schemas share one database, each with its own version, and
   `existing` adopts the tables of a database made without the store, so its steps can convert them.

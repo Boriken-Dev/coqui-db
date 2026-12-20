@@ -172,9 +172,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   written only for a key that may be empty, so PostgreSQL reads an order of columns that may not be
   from a plain index.
 
+- Records: text, bounds and hash indexes declared on a `Table` (`text_index`, `text_index_where`,
+  `bounds_index`, `hash_index`), kept by the store with no SQL: made with the table, by
+  `Step::add_text_index`, `add_bounds_index` and `add_hash_index`, at adoption, and after a copy;
+  dropped by `retire`. `Filter::matches` finds `Words` (`any`, `all`, `phrase`, split by the one
+  rule `Words::split`) through a text index; `Filter::within` and `intersects` compare an `Area`
+  with a bounds index's box, edges included. SQLite keeps FTS5 and R*Tree tables beside the table
+  (through a mapping table when the key is not one integer) in step by triggers; PostgreSQL keeps a
+  GIN, GiST or hash index. `TextSearch::Words` answers alike on both stores. `replacing` lets such a
+  step take over an identical PostgreSQL index (renamed, its OID kept) or drop what it replaces:
+  an index, an FTS5 or R*Tree table, a view, a trigger, a generated column.
+
 ### Deprecated
 
 - `Filter::in_select`: `Filter::in_query` takes a typed `Query` and needs no SQL.
+- `RecordSchemaBuilder::objects`: declare `Table::text_index`, `bounds_index` or `hash_index`, and
+  take an object made by it over with `Step::replacing`.
 
 ### Fixed
 

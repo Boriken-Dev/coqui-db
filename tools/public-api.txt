@@ -34,9 +34,22 @@ pub coqui_db::records::ColumnKind::Timestamp
 pub enum coqui_db::records::Retire
 pub coqui_db::records::Retire::EvenWithRows
 pub coqui_db::records::Retire::IfEmpty
+#[non_exhaustive] pub enum coqui_db::records::TextSearch
+pub coqui_db::records::TextSearch::Simple
+pub coqui_db::records::TextSearch::Words
+pub struct coqui_db::records::Area
+pub coqui_db::records::Area::max_x: f64
+pub coqui_db::records::Area::max_y: f64
+pub coqui_db::records::Area::min_x: f64
+pub coqui_db::records::Area::min_y: f64
 #[non_exhaustive] pub struct coqui_db::records::Assigned
 pub coqui_db::records::Assigned::key: i64
 pub coqui_db::records::Assigned::revision: i64
+pub struct coqui_db::records::Bounds<'a>
+pub coqui_db::records::Bounds::max_x: &'a str
+pub coqui_db::records::Bounds::max_y: &'a str
+pub coqui_db::records::Bounds::min_x: &'a str
+pub coqui_db::records::Bounds::min_y: &'a str
 pub struct coqui_db::records::Column
 impl coqui_db::records::Column
 pub fn coqui_db::records::Column::default(&self) -> core::option::Option<&guatiao::value::value::Value>
@@ -85,9 +98,11 @@ pub fn coqui_db::records::Filter::gt(&str, impl core::convert::Into<coqui_db::Va
 pub fn coqui_db::records::Filter::in_list<V: core::convert::Into<coqui_db::Value>>(&str, impl core::iter::traits::collect::IntoIterator<Item = V>) -> Self
 pub fn coqui_db::records::Filter::in_query(&str, coqui_db::records::Query) -> Self
 pub fn coqui_db::records::Filter::in_select<V: core::convert::Into<coqui_db::Value>>(&str, &str, impl core::iter::traits::collect::IntoIterator<Item = V>) -> Self
+pub fn coqui_db::records::Filter::intersects(coqui_db::records::Area) -> Self
 pub fn coqui_db::records::Filter::is_null(&str) -> Self
 pub fn coqui_db::records::Filter::le(&str, impl core::convert::Into<coqui_db::Value>) -> Self
 pub fn coqui_db::records::Filter::lt(&str, impl core::convert::Into<coqui_db::Value>) -> Self
+pub fn coqui_db::records::Filter::matches(&str, coqui_db::records::Words) -> Self
 pub fn coqui_db::records::Filter::ne(&str, impl core::convert::Into<coqui_db::Value>) -> Self
 pub fn coqui_db::records::Filter::not(self) -> Self
 pub fn coqui_db::records::Filter::not_null(&str) -> Self
@@ -95,6 +110,7 @@ pub fn coqui_db::records::Filter::or(self, coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Filter::past(&coqui_db::records::Order, &[coqui_db::Value]) -> Self
 pub fn coqui_db::records::Filter::prefix(&str, &str) -> Self
 pub fn coqui_db::records::Filter::tuple_in_query(&[&str], coqui_db::records::Query) -> Self
+pub fn coqui_db::records::Filter::within(coqui_db::records::Area) -> Self
 impl core::default::Default for coqui_db::records::Filter
 pub fn coqui_db::records::Filter::default() -> Self
 pub struct coqui_db::records::Order
@@ -174,12 +190,16 @@ pub coqui_db::records::Retired::rows: u64
 pub coqui_db::records::Retired::table: alloc::string::String
 pub struct coqui_db::records::Step(_)
 impl coqui_db::records::Step
+pub fn coqui_db::records::Step::add_bounds_index(&str) -> Self
 pub fn coqui_db::records::Step::add_column(&str, &str) -> Self
+pub fn coqui_db::records::Step::add_hash_index(&str, &str) -> Self
 pub fn coqui_db::records::Step::add_index(&str, &[&str]) -> Self
 pub fn coqui_db::records::Step::add_table(&str) -> Self
+pub fn coqui_db::records::Step::add_text_index(&str, &str) -> Self
 pub fn coqui_db::records::Step::add_unique(&str, &str) -> Self
 pub fn coqui_db::records::Step::copy<T>(&coqui_db::records::Table<T>, &str, impl core::ops::function::Fn(guatiao::value::value::Value) -> core::result::Result<guatiao::value::value::Value, guatiao::value::convert::MapError> + core::marker::Send + core::marker::Sync + 'static) -> Self
 pub fn coqui_db::records::Step::dropping(self, &[&str]) -> Self
+pub fn coqui_db::records::Step::replacing(self, &[&str]) -> Self
 impl core::fmt::Debug for coqui_db::records::Step
 pub fn coqui_db::records::Step::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct coqui_db::records::Store
@@ -203,8 +223,10 @@ pub fn coqui_db::records::Table::new<T: guatiao::schema::describe::Schema>(&str)
 impl<T> coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::assigned_key(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::assigned_key_field(self, &str) -> Self
+pub fn coqui_db::records::Table<T>::bounds_index(self, coqui_db::records::Bounds<'_>) -> Self
 pub fn coqui_db::records::Table<T>::columns(&self) -> &[coqui_db::records::Column]
 pub fn coqui_db::records::Table<T>::flatten(self, &str) -> Self
+pub fn coqui_db::records::Table<T>::hash_index(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::index(self, &[&str]) -> Self
 pub fn coqui_db::records::Table<T>::index_where(self, &[&str], &coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Table<T>::key(self, &[&str]) -> Self
@@ -212,12 +234,20 @@ pub fn coqui_db::records::Table<T>::key_column(self, &str, coqui_db::records::Co
 pub fn coqui_db::records::Table<T>::key_columns(&self) -> impl core::iter::traits::iterator::Iterator<Item = &coqui_db::records::Column>
 pub fn coqui_db::records::Table<T>::name(&self) -> &str
 pub fn coqui_db::records::Table<T>::native_timestamp(self, &str) -> Self
+pub fn coqui_db::records::Table<T>::text_index(self, &str, coqui_db::records::TextSearch) -> Self
+pub fn coqui_db::records::Table<T>::text_index_where(self, &str, coqui_db::records::TextSearch, &coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Table<T>::unique(self, &str, &[&str]) -> Self
 impl<T> coqui_db::records::AnyTable for coqui_db::records::Table<T>
 impl<T> core::clone::Clone for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::clone(&self) -> Self
 impl<T> core::fmt::Debug for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct coqui_db::records::Words
+impl coqui_db::records::Words
+pub fn coqui_db::records::Words::all(&str) -> coqui_db::Result<coqui_db::records::Words>
+pub fn coqui_db::records::Words::any<S: core::convert::AsRef<str>>(impl core::iter::traits::collect::IntoIterator<Item = S>) -> coqui_db::Result<coqui_db::records::Words>
+pub fn coqui_db::records::Words::phrase(&str) -> coqui_db::Result<coqui_db::records::Words>
+pub fn coqui_db::records::Words::split(&str) -> impl core::iter::traits::iterator::Iterator<Item = alloc::string::String> + '_
 pub const coqui_db::records::REVISION: &str
 pub trait coqui_db::records::AnyTable: coqui_db::records::store::sealed::Sealed + core::marker::Send + core::marker::Sync
 impl<T> coqui_db::records::AnyTable for coqui_db::records::Table<T>
