@@ -14,14 +14,15 @@ use core::convert::Infallible;
 use core::marker::PhantomData;
 
 use guatiao::value::visit::{
-    Build, Flat, FromWalk, ListVisitor, MapVisitor, MapWalker, Seed, TreeSink, Visitor, Walk,
-    Walker,
+    Build, FromWalk, ListVisitor, MapVisitor, MapWalker, Seed, Visitor, Walk, Walker,
 };
 use guatiao::value::wire::{self, Decoder};
 use guatiao::{MapError, Timestamp, ValueError};
 
 use super::flat::Slot;
-use super::table::{ColumnKind, Def};
+use super::instant::{self, INSTANTS};
+use super::table::{Column, ColumnKind, Def};
+use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -42,8 +43,12 @@ pub(crate) enum KeyGiven<'a> {
     Kept(&'a Value),
 }
 
-/// Refuses a key that does not fit `def`'s: a part too many or too few, or of another kind.
-pub(crate) fn check_key(def: &Def, key: &[Value]) -> Result<()> {
+/// The key `key` as `def` keeps it, or `Usage` for one that does not fit: a part too many or
+/// too few, or of another kind. An instant's part is its RFC 3339 text as its column keeps it
+/// (floored to its microsecond for a `Timestamp`), written as a `Timestamp` writes it, so one
+/// instant is one key however its offset was spelled, and a key names the row a write of it
+/// made.
+pub(crate) fn check_key(def: &Def, key: &[Value]) -> Result<Vec<Value>> {
     if key.len() != def.key.len() {
         return Err(Error::usage(format!(
             "table {} has a key of {} part(s), not {}",
@@ -52,17 +57,23 @@ pub(crate) fn check_key(def: &Def, key: &[Value]) -> Result<()> {
             key.len()
         )));
     }
+    let mut kept = Vec::with_capacity(key.len());
     for (part, index) in key.iter().zip(&def.key) {
         let column = &def.columns[*index];
-        let fits = matches!(
-            (column.kind(), part),
-            (ColumnKind::Int | ColumnKind::Timestamp, Value::Int(_))
-                | (ColumnKind::Text, Value::Text(_))
-                | (ColumnKind::Bytes, Value::Bytes(_))
-        );
-        if !fits {
+        let fits = match (column.kind(), part) {
+            (ColumnKind::Timestamp | ColumnKind::TimeSpec, Value::Text(text)) => {
+                instant_text(text, column.kind()).map(Value::Text)
+            }
+            (ColumnKind::Int, Value::Int(_))
+            | (ColumnKind::Text, Value::Text(_))
+            | (ColumnKind::Bytes, Value::Bytes(_)) => Some(part.clone()),
+            _ => None,
+        };
+        let Some(fits) = fits else {
             let takes = match column.kind() {
-                ColumnKind::Timestamp => "a whole number, nanoseconds since 1970-01-01T00:00:00Z",
+                ColumnKind::Timestamp | ColumnKind::TimeSpec => {
+                    "an RFC 3339 date-time as text (Value::from of a guatiao Timestamp)"
+                }
                 kind => kind_name(kind),
             };
             return Err(Error::usage(format!(
@@ -70,9 +81,10 @@ pub(crate) fn check_key(def: &Def, key: &[Value]) -> Result<()> {
                 def.name,
                 column.name(),
             )));
-        }
+        };
+        kept.push(fits);
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// The value of every column of `def` for `row`, in column order: the record's fields, a
@@ -143,7 +155,7 @@ pub(crate) fn encode<T: Walk + ?Sized>(
             None
         }
         KeyGiven::Whole(key) => {
-            check_key(def, key)?;
+            let key = check_key(def, key)?;
             for (part, index) in key.iter().zip(&def.key) {
                 if !def.columns[*index].is_field() {
                     cells[*index] = Some(part.clone());
@@ -238,24 +250,13 @@ pub(crate) fn encode<T: Walk + ?Sized>(
     Ok(out)
 }
 
-/// The record `cells`, one per column of `def`, read as a `T`. An empty column is a field the
-/// record leaves out. A timestamp column holds nanoseconds, and a real number there is refused.
+/// The record `cells`, one per column of `def` as [`from_stored`] reads them, as a `T`. An empty
+/// column is a field the record leaves out.
 pub(crate) fn decode<T: FromWalk>(def: &Def, cells: &[Value]) -> Result<T> {
-    read_row(def, cells, false)
-}
-
-/// As [`decode`], for a copy's read of the old table: a real number in a timestamp column is
-/// the Unix seconds a table of an earlier layout holds.
-pub(crate) fn decode_copied<T: FromWalk>(def: &Def, cells: &[Value]) -> Result<T> {
-    read_row(def, cells, true)
-}
-
-fn read_row<T: FromWalk>(def: &Def, cells: &[Value], seconds: bool) -> Result<T> {
     let mut failure = None;
     let read = T::from_walk(RowWalker {
         def,
         cells,
-        seconds,
         failure: &mut failure,
     });
     if let Some(failure) = failure {
@@ -317,52 +318,198 @@ fn kind_name(kind: ColumnKind) -> &'static str {
         ColumnKind::Text => "text",
         ColumnKind::Bytes => "bytes",
         ColumnKind::Bool => "true or false",
-        ColumnKind::Timestamp => "an RFC 3339 date-time",
+        ColumnKind::Timestamp | ColumnKind::TimeSpec => "an RFC 3339 date-time",
         ColumnKind::Nested => "a value",
     }
 }
 
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
-
-/// The instants a record keeps, in a timestamp column or nested: those whose nanoseconds since
-/// 1970-01-01T00:00:00Z fit in 64 bits.
-pub(crate) const INSTANTS: &str =
-    "1677-09-21T00:12:43.145224192Z to 2262-04-11T23:47:16.854775807Z";
-
-/// The nanoseconds since 1970-01-01T00:00:00Z a timestamp column holds for `at`, or `None` when
-/// `at` is outside [`INSTANTS`].
-pub(crate) fn nanoseconds_of(at: Timestamp) -> Option<i64> {
-    let nanoseconds =
-        i128::from(at.seconds()) * i128::from(NANOS_PER_SECOND) + i128::from(at.nanoseconds());
-    i64::try_from(nanoseconds).ok()
+/// The instant `text` names as a column of `kind` keeps it, written as a `Timestamp` writes it:
+/// floored to its microsecond for a `Timestamp`. `None` when `text` is not an RFC 3339
+/// date-time.
+pub(crate) fn instant_text(text: &str, kind: ColumnKind) -> Option<String> {
+    let at = text.parse::<Timestamp>().ok()?;
+    Some(match kind {
+        ColumnKind::Timestamp => instant::floor_microseconds(at).to_string(),
+        _ => at.to_string(),
+    })
 }
 
-/// The instant `nanoseconds` after 1970-01-01T00:00:00Z: every such instant is one a
-/// `Timestamp` holds.
-pub(crate) fn instant_of(nanoseconds: i64) -> Option<Timestamp> {
-    let below = u32::try_from(nanoseconds.rem_euclid(NANOS_PER_SECOND)).ok()?;
-    Timestamp::from_unix(nanoseconds.div_euclid(NANOS_PER_SECOND), below).ok()
-}
-
-/// Why `at`, a field `name` holds, is not written.
-pub(crate) fn out_of_range(name: &str, at: Timestamp) -> String {
-    format!("field {name} holds {at}, outside the instants a record keeps, {INSTANTS}")
-}
-
-/// The instant a double in a timestamp column names, to the nearest microsecond: the Unix
-/// seconds a table of an earlier layout holds, read so that a copy converts it.
-fn instant_of_seconds(seconds: f64) -> Option<Timestamp> {
-    let whole = seconds.floor();
-    let mut micros = ((seconds - whole) * 1e6).round();
-    let mut whole = whole;
-    if micros >= 1e6 {
-        whole += 1.0;
-        micros = 0.0;
+/// The instant a row's value for an instant column names, if any.
+fn instant_in(value: &Value) -> Result<Option<Timestamp>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Text(text) => text
+            .parse()
+            .map(Some)
+            .map_err(|_| Error::invalid_data("an instant is not an RFC 3339 date-time")),
+        _ => Err(Error::invalid_data(
+            "an instant is not an RFC 3339 date-time",
+        )),
     }
-    if !whole.is_finite() || whole < i64::MIN as f64 || whole >= i64::MAX as f64 {
-        return None;
+}
+
+/// How a column of a table is kept in SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// One SQL column, of the column's own kind.
+    One,
+    /// A `TimeSpec`: whole seconds, then the nanoseconds after them.
+    TimeSpec,
+    /// A `Timestamp`: its microseconds since 1970, which SQLite keeps and PostgreSQL's
+    /// `timestamptz` is read as.
+    Micros,
+    /// An instant in one column, as an earlier layout kept it: an integer of nanoseconds since
+    /// 1970-01-01T00:00:00Z, or a real number of Unix seconds. Only a copy reads it.
+    Single,
+}
+
+/// How each column of `def` is kept in a table this crate made.
+pub(crate) fn layouts(def: &Def) -> Vec<Layout> {
+    def.columns
+        .iter()
+        .map(|column| match column.kind() {
+            ColumnKind::TimeSpec => Layout::TimeSpec,
+            ColumnKind::Timestamp => Layout::Micros,
+            _ => Layout::One,
+        })
+        .collect()
+}
+
+/// The values of `column`'s SQL columns on `dialect` for its value `cell`: a `TimeSpec`'s
+/// seconds and nanoseconds, and a `Timestamp` as SQLite's microseconds or the text PostgreSQL
+/// reads it from.
+pub(crate) fn sql_values(column: &Column, cell: &Value, dialect: Dialect) -> Result<Vec<Value>> {
+    match column.kind() {
+        ColumnKind::TimeSpec => Ok(match instant_in(cell)? {
+            Some(at) => vec![
+                Value::Int(at.seconds()),
+                Value::Int(i64::from(at.nanoseconds())),
+            ],
+            None => vec![Value::Null, Value::Null],
+        }),
+        ColumnKind::Timestamp => Ok(vec![match instant_in(cell)? {
+            Some(at) if dialect == Dialect::Postgres => Value::Text(instant::postgres_text(at)),
+            Some(at) => Value::Int(instant::micros_of(at)),
+            None => Value::Null,
+        }]),
+        _ => Ok(vec![cell.clone()]),
     }
-    Timestamp::from_unix(whole as i64, micros as u32 * 1000).ok()
+}
+
+/// The values of a stored row's SQL columns, each column of `def` kept as `layouts` says, as
+/// one value per column: an instant as its RFC 3339 text. An instant of one column empty and
+/// the other not, outside what a `Timestamp` holds, or of another kind is `InvalidData`, naming
+/// the table, the row and the column.
+pub(crate) fn from_stored(def: &Def, layouts: &[Layout], stored: Vec<Value>) -> Result<Vec<Value>> {
+    let mut stored = stored.into_iter();
+    let mut cells = Vec::with_capacity(def.columns.len());
+    let mut failure = None;
+    for (column, layout) in def.columns.iter().zip(layouts) {
+        let first = stored.next().unwrap_or(Value::Null);
+        let name = column.name();
+        let read = match layout {
+            Layout::One => Ok(first),
+            Layout::TimeSpec => {
+                let second = stored.next().unwrap_or(Value::Null);
+                instant_of_timespec(name, first, second)
+            }
+            Layout::Micros => instant_of_micros(name, first),
+            Layout::Single => instant_of_single(name, first),
+        };
+        match read {
+            Ok(cell) => cells.push(cell),
+            Err(reason) => {
+                failure.get_or_insert(reason);
+                cells.push(Value::Null);
+            }
+        }
+    }
+    match failure {
+        Some(reason) => Err(Error::invalid_data(format!(
+            "table {}{}: {reason}",
+            def.name,
+            row_named(def, &cells)
+        ))),
+        None => Ok(cells),
+    }
+}
+
+/// The instant the `TimeSpec` column `name` keeps as `seconds` and `nanoseconds`.
+fn instant_of_timespec(
+    name: &str,
+    seconds: Value,
+    nanoseconds: Value,
+) -> core::result::Result<Value, String> {
+    match (seconds, nanoseconds) {
+        (Value::Null, Value::Null) => Ok(Value::Null),
+        (Value::Int(seconds), Value::Int(nanoseconds)) => {
+            instant::timespec_instant(seconds, nanoseconds)
+                .map(|at| Value::Text(at.to_string()))
+                .ok_or_else(|| {
+                    format!(
+                        "column {name} holds {seconds} seconds and {nanoseconds} nanoseconds, \
+                         outside the instants a record keeps, {INSTANTS}"
+                    )
+                })
+        }
+        (Value::Null, _) | (_, Value::Null) => Err(format!(
+            "column {name} holds an instant with one of its two columns empty: its seconds and \
+             its nanoseconds are both empty or neither"
+        )),
+        // A table that is not STRICT takes a real from SQL into an INTEGER column.
+        (Value::Real(number), _) | (_, Value::Real(number)) => Err(format!(
+            "column {name} holds the real number {number:?}, where whole seconds and \
+             nanoseconds are kept"
+        )),
+        _ => Err(format!(
+            "column {name} holds a value of another kind than an instant's seconds and \
+             nanoseconds"
+        )),
+    }
+}
+
+/// The instant the `Timestamp` column `name` keeps as `micros` since 1970.
+fn instant_of_micros(name: &str, micros: Value) -> core::result::Result<Value, String> {
+    match micros {
+        Value::Null => Ok(Value::Null),
+        Value::Int(micros) => instant::micros_instant(micros)
+            .map(|at| Value::Text(at.to_string()))
+            .ok_or_else(|| {
+                format!(
+                    "column {name} holds {micros} microseconds since 1970, outside the instants \
+                     a record keeps, {INSTANTS}"
+                )
+            }),
+        // A table that is not STRICT takes a real from SQL into an INTEGER column.
+        Value::Real(number) => Err(format!(
+            "column {name} holds the real number {number:?}, where whole microseconds are kept"
+        )),
+        _ => Err(format!(
+            "column {name} holds a value of another kind than an instant"
+        )),
+    }
+}
+
+/// The instant an instant column of an earlier layout keeps in one column: an integer is
+/// nanoseconds since 1970-01-01T00:00:00Z, a real number Unix seconds.
+fn instant_of_single(name: &str, value: Value) -> core::result::Result<Value, String> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Int(nanoseconds) => instant::instant_of(nanoseconds)
+            .map(|at| Value::Text(at.to_string()))
+            .ok_or_else(|| format!("column {name} holds {nanoseconds} nanoseconds, no instant")),
+        Value::Real(seconds) => instant::instant_of_seconds(seconds)
+            .map(|at| Value::Text(at.to_string()))
+            .ok_or_else(|| {
+                format!(
+                    "column {name} holds {seconds:?} Unix seconds, outside the instants a record \
+                     keeps, {INSTANTS}"
+                )
+            }),
+        _ => Err(format!(
+            "column {name} holds a value of another kind than an instant"
+        )),
+    }
 }
 
 /// Why a record could not be written.
@@ -633,18 +780,7 @@ fn cell_of<W: Walk + ?Sized>(
     let column = &def.columns[index];
     let name = column.name();
     if column.kind() == ColumnKind::Nested {
-        let bytes = match &column.instants {
-            Some(instants) => {
-                let mut sink = TreeSink::new();
-                value.walk(Flat(&mut sink))?;
-                let tree = sink.into_value()?;
-                instants
-                    .check(&tree)
-                    .map_err(|at| Refusal::Field(out_of_range(name, at)))?;
-                wire::to_bytes(&tree)?
-            }
-            None => wire::to_bytes_of(value)?,
-        };
+        let bytes = wire::to_bytes_of(value)?;
         if bytes == wire::to_bytes(&guatiao::Value::absent())? {
             return Ok(None);
         }
@@ -679,13 +815,12 @@ fn cell_of<W: Walk + ?Sized>(
         (ColumnKind::Text, Scalar::Text(text)) => Value::Text(text),
         (ColumnKind::Bytes, Scalar::Bytes(bytes)) => Value::Bytes(bytes),
         (ColumnKind::Bool, Scalar::Bool(flag)) => Value::from(flag),
-        (ColumnKind::Timestamp, Scalar::Text(text)) => match text.parse::<Timestamp>() {
-            Ok(at) => match nanoseconds_of(at) {
-                Some(nanoseconds) => Value::Int(nanoseconds),
-                None => return Err(Refusal::Field(out_of_range(name, at))),
-            },
-            Err(_) => return Err(refused("text that is not a date-time")),
-        },
+        (ColumnKind::Timestamp | ColumnKind::TimeSpec, Scalar::Text(text)) => {
+            match instant_text(&text, column.kind()) {
+                Some(at) => Value::Text(at),
+                None => return Err(refused("text that is not a date-time")),
+            }
+        }
         (_, other) => return Err(refused(other.what())),
     };
     Ok(Some(cell))
@@ -785,20 +920,12 @@ impl MapVisitor for Skipped<Scalar> {
 struct RowWalker<'a> {
     def: &'a Def,
     cells: &'a [Value],
-    /// Whether a real number in a timestamp column is read as Unix seconds.
-    seconds: bool,
     failure: &'a mut Option<Error>,
 }
 
 impl Walker for RowWalker<'_> {
     fn build<B: Build>(self, build: B) -> core::result::Result<B::Out, MapError> {
-        build.map(StoredFields::new(
-            self.def,
-            self.cells,
-            None,
-            self.seconds,
-            self.failure,
-        ))
+        build.map(StoredFields::new(self.def, self.cells, None, self.failure))
     }
 }
 
@@ -807,7 +934,6 @@ struct GroupWalker<'a> {
     def: &'a Def,
     cells: &'a [Value],
     group: usize,
-    seconds: bool,
     failure: &'a mut Option<Error>,
 }
 
@@ -817,7 +943,6 @@ impl Walker for GroupWalker<'_> {
             self.def,
             self.cells,
             Some(self.group),
-            self.seconds,
             self.failure,
         ))
     }
@@ -831,7 +956,6 @@ struct StoredFields<'a> {
     slots: Vec<Slot>,
     next: usize,
     pending: Option<Slot>,
-    seconds: bool,
     failure: &'a mut Option<Error>,
 }
 
@@ -840,7 +964,6 @@ impl<'a> StoredFields<'a> {
         def: &'a Def,
         cells: &'a [Value],
         container: Option<usize>,
-        seconds: bool,
         failure: &'a mut Option<Error>,
     ) -> Self {
         Self {
@@ -849,7 +972,6 @@ impl<'a> StoredFields<'a> {
             slots: def.slots(container),
             next: 0,
             pending: None,
-            seconds,
             failure,
         }
     }
@@ -907,7 +1029,6 @@ impl MapWalker for StoredFields<'_> {
                     def: self.def,
                     cells: self.cells,
                     group,
-                    seconds: self.seconds,
                     failure: &mut *self.failure,
                 });
             }
@@ -936,28 +1057,9 @@ impl MapWalker for StoredFields<'_> {
             (ColumnKind::Text, Value::Text(text)) => seed.read(Cell::Text(text)),
             (ColumnKind::Bytes, Value::Bytes(bytes)) => seed.read(Cell::Bytes(bytes)),
             (ColumnKind::Bool, Value::Int(value)) => seed.read(Cell::Bool(*value != 0)),
-            (ColumnKind::Timestamp, Value::Int(nanoseconds)) => match instant_of(*nanoseconds) {
-                Some(at) => seed.read(Cell::Text(&at.to_string())),
-                None => Err(self.fail(format!(
-                    "column {name} holds {nanoseconds} nanoseconds, outside the instants a record \
-                     keeps, {INSTANTS}"
-                ))),
-            },
-            (ColumnKind::Timestamp, Value::Real(seconds)) if self.seconds => {
-                match instant_of_seconds(*seconds) {
-                    Some(at) => seed.read(Cell::Text(&at.to_string())),
-                    None => Err(self.fail(format!(
-                        "column {name} holds {seconds:?} Unix seconds, outside the instants a \
-                         record keeps, {INSTANTS}"
-                    ))),
-                }
+            (ColumnKind::Timestamp | ColumnKind::TimeSpec, Value::Text(at)) => {
+                seed.read(Cell::Text(at))
             }
-            // A table that is not STRICT takes a real from SQL into an INTEGER column, and keeps
-            // a whole one as an integer: reading either as seconds would mix two units.
-            (ColumnKind::Timestamp, Value::Real(number)) => Err(self.fail(format!(
-                "column {name} holds the real number {number:?}, where a whole number of \
-                 nanoseconds since 1970-01-01T00:00:00Z is kept"
-            ))),
             _ => Err(self.fail(format!(
                 "column {name} holds a value of another kind than {}",
                 kind_name(column.kind())
@@ -997,30 +1099,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_instants_kept_are_the_nanoseconds_of_64_bits() {
-        let (first, last) = INSTANTS.split_once(" to ").unwrap();
-        let (first, last): (Timestamp, Timestamp) = (first.parse().unwrap(), last.parse().unwrap());
-        assert_eq!(nanoseconds_of(first), Some(i64::MIN));
-        assert_eq!(nanoseconds_of(last), Some(i64::MAX));
-        assert_eq!(instant_of(i64::MIN), Some(first));
-        assert_eq!(instant_of(i64::MAX), Some(last));
-        let before = Timestamp::from_unix(first.seconds(), first.nanoseconds() - 1).unwrap();
-        let after = Timestamp::from_unix(last.seconds(), last.nanoseconds() + 1).unwrap();
-        assert_eq!(nanoseconds_of(before), None);
-        assert_eq!(nanoseconds_of(after), None);
-        let just_before_1970 = Timestamp::from_unix(-1, 999_999_999).unwrap();
-        assert_eq!(nanoseconds_of(just_before_1970), Some(-1));
-        assert_eq!(instant_of(-1), Some(just_before_1970));
+    fn a_timespec_reads_from_both_columns_or_neither() {
+        assert_eq!(
+            instant_of_timespec("at", Value::Int(-2), Value::Int(500_000_000)),
+            Ok(Value::from("1969-12-31T23:59:58.5Z"))
+        );
+        assert_eq!(
+            instant_of_timespec("at", Value::Null, Value::Null),
+            Ok(Value::Null)
+        );
+        for (seconds, nanoseconds) in [
+            (Value::Int(1), Value::Null),
+            (Value::Null, Value::Int(1)),
+            (Value::Int(1), Value::Int(1_000_000_000)),
+            (Value::Int(1), Value::Int(-1)),
+            (Value::Int(i64::MAX), Value::Int(0)),
+            (Value::Int(1), Value::Real(0.5)),
+        ] {
+            let refused = instant_of_timespec("at", seconds.clone(), nanoseconds.clone());
+            assert!(refused.is_err(), "{seconds:?}, {nanoseconds:?}");
+        }
     }
 
     #[test]
-    fn a_double_of_unix_seconds_reads_to_its_microsecond() {
-        let seconds = -2.0 + 999_999.0 / 1e6;
+    fn a_timestamp_reads_from_its_microseconds() {
+        assert!(instant_of_micros("at", Value::Real(1.5)).is_err());
         assert_eq!(
-            instant_of_seconds(seconds),
-            Some(Timestamp::from_unix(-2, 999_999_000).unwrap())
+            instant_of_micros("at", Value::Int(-1_500_000)),
+            Ok(Value::from("1969-12-31T23:59:58.5Z"))
         );
-        assert_eq!(instant_of_seconds(f64::NAN), None);
+        assert!(instant_of_micros("at", Value::Int(i64::MAX)).is_err());
+    }
+
+    #[test]
+    fn a_written_instant_is_floored_only_in_a_timestamp() {
+        let given = "1969-12-31T23:59:59.999999999Z";
+        assert_eq!(
+            instant_text(given, ColumnKind::TimeSpec).as_deref(),
+            Some(given)
+        );
+        assert_eq!(
+            instant_text(given, ColumnKind::Timestamp).as_deref(),
+            Some("1969-12-31T23:59:59.999999Z")
+        );
+        assert_eq!(
+            instant_text("10000-01-01T00:00:00Z", ColumnKind::TimeSpec),
+            None
+        );
     }
 
     #[test]

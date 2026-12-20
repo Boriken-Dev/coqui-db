@@ -14,7 +14,7 @@
 mod clause;
 mod filter;
 mod flat;
-mod instants;
+mod instant;
 mod row;
 mod schema;
 mod table;
@@ -29,6 +29,7 @@ mod sql;
 mod store;
 
 pub use filter::{Filter, Order};
+pub use instant::floor_microseconds;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use retire::{Retire, Retired};
 pub use schema::{RecordSchema, RecordSchemaBuilder, Step};

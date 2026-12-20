@@ -7,12 +7,14 @@
 
 use alloc::collections::BTreeMap;
 
-use super::row::{self, KeyGiven};
+use super::instant;
+use super::row::{self, KeyGiven, Layout};
 use super::sql::{
-    Catalog, REVISIONS, add_counter, assign_past, bump, counters, create_indexes, create_table,
-    index_name, insert, last_assigned, made_name, names, quote, refuse_case_twin, written,
+    Catalog, REVISIONS, add_counter, assign_past, bump, columns, counters, create_indexes,
+    create_table, index_name, insert, keeps_microseconds, last_assigned, made_name, names, quote,
+    refuse_case_twin, written,
 };
-use super::table::{Def, Index};
+use super::table::{Def, Index, is_instant, nanoseconds_column, sql_columns};
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::lex::{Brackets, Skipped, skip};
@@ -88,7 +90,7 @@ pub(super) fn copy(
     add_counter(tx, &into.name, owner)?;
     let revision = bump(&mut *tx, &into.name)?;
     // Only the columns `from` declares: a table made without this crate has no revision.
-    let fields: Vec<String> = from.columns.iter().map(|c| quote(c.name())).collect();
+    let (layouts, fields) = stored_layouts(tx, from)?;
     let read = format!("SELECT {} FROM {}", fields.join(", "), quote(&from.name));
     let kept = into.kept_key_from(from);
     let outside: Vec<usize> = from
@@ -98,8 +100,8 @@ pub(super) fn copy(
         .filter(|index| !from.columns[*index].is_field())
         .collect();
     for stored in tx.query(&read, &[])? {
-        let cells = stored.into_values();
-        let old: guatiao::Value = row::decode_copied(from, &cells)?;
+        let cells = row::from_stored(from, &layouts, stored.into_values())?;
+        let old: guatiao::Value = row::decode(from, &cells)?;
         let keyed = row::shown_key(&row::key_of(from, &cells));
         let new = convert(old).map_err(|error| {
             Error::invalid_data(format!(
@@ -180,6 +182,51 @@ pub(super) fn copy(
     create_indexes(tx, into, &indexes)
 }
 
+/// How the table `from` keeps each of its columns, as the database holds it, and what a query
+/// reads each with. An instant column may be in an earlier layout or of the other kind: a
+/// `TimeSpec` when its nanoseconds column is there, else a `Timestamp` when the database keeps
+/// microseconds (PostgreSQL's `timestamptz`, SQLite's INTEGER with this crate's range check),
+/// else one column of an earlier layout, an integer of nanoseconds or a real number of seconds.
+fn stored_layouts(tx: &mut Transaction<'_>, from: &Def) -> Result<(Vec<Layout>, Vec<String>)> {
+    let dialect = tx.dialect();
+    let have = columns(tx, &from.name)?;
+    let mut layouts = Vec::with_capacity(from.columns.len());
+    let mut fields = Vec::with_capacity(from.columns.len());
+    for column in &from.columns {
+        let name = column.name();
+        let layout = if !is_instant(column.kind()) {
+            Layout::One
+        } else if have.contains_key(&nanoseconds_column(name).to_ascii_lowercase()) {
+            Layout::TimeSpec
+        } else {
+            let kind = have
+                .get(&name.to_ascii_lowercase())
+                .map_or("", |stored| stored.kind.as_str());
+            let microseconds = match dialect {
+                Dialect::Postgres => kind.starts_with("timestamptz"),
+                _ => kind == "INTEGER" && keeps_microseconds(tx, &from.name, name)?,
+            };
+            if microseconds {
+                Layout::Micros
+            } else {
+                Layout::Single
+            }
+        };
+        match layout {
+            Layout::TimeSpec => {
+                fields.push(quote(name));
+                fields.push(quote(&nanoseconds_column(name)));
+            }
+            Layout::Micros if dialect == Dialect::Postgres => {
+                fields.push(instant::postgres_micros(&quote(name)));
+            }
+            _ => fields.push(quote(name)),
+        }
+        layouts.push(layout);
+    }
+    Ok((layouts, fields))
+}
+
 /// Gives the primary key of `table` the name PostgreSQL gives the key of a table it makes,
 /// rather than the name of the table it was made as.
 fn name_key(tx: &mut Transaction<'_>, table: &str) -> Result<()> {
@@ -258,6 +305,9 @@ fn refuse_losses(
     views: &BTreeMap<String, View>,
 ) -> Result<()> {
     let dialect = tx.dialect();
+    // Indexes of the two tables are alike when they name the same declared columns, however
+    // each table keeps them; an index the database holds is like a declared one when it is on
+    // the SQL columns that keep them.
     let like = |def: &Def, index: &Index| -> (Vec<String>, Option<String>) {
         let columns = index
             .columns
@@ -269,6 +319,19 @@ fn refuse_losses(
     };
     let declared: Vec<(Vec<String>, Option<String>)> =
         into.indexes.iter().map(|index| like(into, index)).collect();
+    let plain: Vec<Vec<String>> = into
+        .indexes
+        .iter()
+        .filter(|index| index.only.is_none())
+        .map(|index| {
+            index
+                .columns
+                .iter()
+                .flat_map(|column| sql_columns(&into.columns[*column]))
+                .map(|name| name.to_ascii_lowercase())
+                .collect()
+        })
+        .collect();
     // An index `from` declares, which `into` declares as well: gone with the old table and made
     // on the new one.
     let carried: Vec<String> = from
@@ -293,7 +356,7 @@ fn refuse_losses(
             !extra
                 .columns
                 .as_ref()
-                .is_some_and(|columns| declared.contains(&(columns.clone(), None)))
+                .is_some_and(|columns| plain.contains(columns))
         })
         .filter(|extra| !made_again(&extra.name))
         .filter(|extra| !dropping.iter().any(|name| name == &extra.name))

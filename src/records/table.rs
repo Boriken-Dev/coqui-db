@@ -11,7 +11,6 @@ use guatiao::schema::{FieldRef, KindRef as Kind, SchemaRef};
 
 use super::filter::{Filter, Node};
 use super::flat::{self, Group};
-use super::instants::Instants;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -39,18 +38,24 @@ pub enum ColumnKind {
     Bytes,
     /// True or false: a schema's `boolean`.
     Bool,
-    /// An instant, kept exactly as a whole number of 64 bits on every store: nanoseconds since
-    /// 1970-01-01T00:00:00Z. A `string` of `format: date-time`, which is how a guatiao
-    /// `Timestamp` describes itself. It holds 1677-09-21T00:12:43.145224192Z to
-    /// 2262-04-11T23:47:16.854775807Z; an instant outside, here or inside a nested field, is
-    /// `InvalidData` when written.
+    /// An instant in the store's own type, to the microsecond, 0000 to 9999 on both:
+    /// `timestamptz` on PostgreSQL, and on SQLite an `INTEGER` of microseconds since
+    /// 1970-01-01T00:00:00Z, with a CHECK holding it to that range, which its date functions
+    /// read as `"at" / 1e6, 'unixepoch'`. A field of `format: date-time` is one when
+    /// [`Table::native_timestamp`] names it. A finer instant is floored to its microsecond
+    /// when written ([`floor_microseconds`](super::floor_microseconds)).
     Timestamp,
     /// Any other shape (a struct, a list, a map, a union, any value), kept as one column of
-    /// bytes in guatiao's wire encoding. An instant inside it is kept whole; where its schema
-    /// says so through fields, items, map values, tuple positions and a tagged variant's arms, it
-    /// is held to the range a `Timestamp` column keeps, so a field can always be flattened
-    /// (inside an untagged union it is kept as given).
+    /// bytes in guatiao's wire encoding. An instant inside it is kept whole.
     Nested,
+    /// An instant as POSIX's `timespec` keeps one, exact to the nanosecond and the same on every
+    /// store: the column of the field's name holds whole seconds since 1970-01-01T00:00:00Z
+    /// (negative before it), a whole number of 64 bits, and the column `<name>_nsec` beside it
+    /// the nanoseconds after them, an `INTEGER` held to 0 to 999 999 999 by a CHECK. A
+    /// `string` of `format: date-time`, which
+    /// is how a guatiao `Timestamp` describes itself, is one unless
+    /// [`Table::native_timestamp`] says otherwise.
+    TimeSpec,
 }
 
 /// One column of a table: a field of the record's schema, or a key column the caller named.
@@ -71,8 +76,6 @@ pub struct Column {
     pub(crate) group: Option<usize>,
     /// For a nested field that is a map of fixed fields, its schema: what flattening reads.
     pub(crate) nested: Option<guatiao::Value>,
-    /// For a nested field, where its value holds instants.
-    pub(crate) instants: Option<Instants>,
 }
 
 impl Column {
@@ -133,7 +136,7 @@ pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
         Kind::Str {
             format: Some("date-time"),
             ..
-        } => ColumnKind::Timestamp,
+        } => ColumnKind::TimeSpec,
         Kind::Str { .. } => ColumnKind::Text,
         Kind::Enum(_) if field.declared_type() == Some("string") => ColumnKind::Text,
         Kind::Bytes => ColumnKind::Bytes,
@@ -141,10 +144,6 @@ pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
     };
     let nested = match (kind, field.kind()) {
         (ColumnKind::Nested, Kind::Map(schema)) => Some(schema.clone()),
-        _ => None,
-    };
-    let instants = match kind {
-        ColumnKind::Nested => Instants::of(field.kind()),
         _ => None,
     };
     let default = field.default().cloned();
@@ -160,7 +159,6 @@ pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
         assigned: false,
         group: None,
         nested,
-        instants,
     }
 }
 
@@ -356,8 +354,9 @@ impl<T> Table<T> {
 
     /// A key column outside the record, named and typed by the caller, after any key named
     /// before: [`ColumnKind::Int`], [`Text`](ColumnKind::Text), [`Bytes`](ColumnKind::Bytes) or
-    /// [`Timestamp`](ColumnKind::Timestamp). Its value is given beside the record, as part of
-    /// the key: a timestamp's as a [`Value::Int`] of nanoseconds since 1970-01-01T00:00:00Z.
+    /// [`TimeSpec`](ColumnKind::TimeSpec) or [`Timestamp`](ColumnKind::Timestamp). Its value is
+    /// given beside the record, as part of the key: an instant's as an RFC 3339 date-time in a
+    /// [`Value::Text`], which `Value::from` makes of a guatiao `Timestamp`.
     pub fn key_column(self, name: &str, kind: ColumnKind) -> Self {
         self.outside_key(name, kind, false)
     }
@@ -450,7 +449,6 @@ impl<T> Table<T> {
                 assigned,
                 group: None,
                 nested: None,
-                instants: None,
             },
         );
         for key in &mut self.def.key {
@@ -474,7 +472,11 @@ impl<T> Table<T> {
         let name = column.name.clone();
         if !matches!(
             column.kind,
-            ColumnKind::Int | ColumnKind::Text | ColumnKind::Bytes | ColumnKind::Timestamp
+            ColumnKind::Int
+                | ColumnKind::Text
+                | ColumnKind::Bytes
+                | ColumnKind::Timestamp
+                | ColumnKind::TimeSpec
         ) {
             self.fail(format!(
                 "key column {name} is not an integer, text, bytes or an instant"
@@ -507,6 +509,33 @@ impl<T> Table<T> {
     pub fn flatten(mut self, column: &str) -> Self {
         if let Err(reason) = flat::flatten(&mut self.def, column) {
             self.fail(reason);
+        }
+        self
+    }
+
+    /// Keeps the instant column `column`, a [`TimeSpec`](ColumnKind::TimeSpec) unless named
+    /// here, in the store's own type instead: a [`Timestamp`](ColumnKind::Timestamp), to the
+    /// microsecond, which SQL tools and the store's date functions read as a time. A finer
+    /// instant is floored to its microsecond when written. A column of a flattened field is
+    /// named as flattening names it, so this comes after [`flatten`](Self::flatten). Changing a
+    /// column's kind a store already holds changes its columns: the store refuses the schema
+    /// (`SchemaLacking`) until a [`Step::copy`](super::Step::copy) moves the rows.
+    pub fn native_timestamp(mut self, column: &str) -> Self {
+        match self.def.position(column) {
+            Some(index)
+                if matches!(
+                    self.def.columns[index].kind,
+                    ColumnKind::TimeSpec | ColumnKind::Timestamp
+                ) =>
+            {
+                self.def.columns[index].kind = ColumnKind::Timestamp;
+            }
+            Some(_) => self.fail(format!(
+                "native_timestamp names column {column}, which is not an instant"
+            )),
+            None => self.fail(format!(
+                "native_timestamp names column {column}, which it lacks"
+            )),
         }
         self
     }
@@ -603,8 +632,61 @@ impl<T> Table<T> {
                 self.def.name
             )));
         }
+        if let Err(reason) = check_nanosecond_columns(&self.def) {
+            return Err(Error::usage(format!("table {}: {reason}", self.def.name)));
+        }
         Ok(&self.def)
     }
+}
+
+/// What the name of a `TimeSpec` column's nanoseconds ends with, after the column's own name.
+pub(crate) const NANOSECONDS: &str = "_nsec";
+
+/// The name of the column that keeps the nanoseconds of the `TimeSpec` column `name`.
+pub(crate) fn nanoseconds_column(name: &str) -> String {
+    format!("{name}{NANOSECONDS}")
+}
+
+/// The SQL columns that keep `column`: its own name, and for a `TimeSpec` the nanoseconds
+/// beside it, in that order.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn sql_columns(column: &Column) -> Vec<String> {
+    match column.kind {
+        ColumnKind::TimeSpec => vec![column.name.clone(), nanoseconds_column(&column.name)],
+        _ => vec![column.name.clone()],
+    }
+}
+
+/// Whether `kind` holds an instant.
+pub(crate) fn is_instant(kind: ColumnKind) -> bool {
+    matches!(kind, ColumnKind::TimeSpec | ColumnKind::Timestamp)
+}
+
+/// Refuses an instant column whose nanoseconds column could not be made: a name another column
+/// has, letter case aside, or one longer than a name may be. A `Timestamp` keeps the name free
+/// too, so a copy can turn it into a `TimeSpec`.
+fn check_nanosecond_columns(def: &Def) -> core::result::Result<(), String> {
+    for column in def.columns.iter().filter(|c| is_instant(c.kind)) {
+        let made = nanoseconds_column(&column.name);
+        check_name("an instant's nanoseconds column", &made).map_err(|reason| {
+            format!(
+                "instant column {} keeps its nanoseconds in column {made}: {reason}",
+                column.name
+            )
+        })?;
+        if let Some(other) = def
+            .columns
+            .iter()
+            .find(|other| other.name.eq_ignore_ascii_case(&made))
+        {
+            return Err(format!(
+                "instant column {} keeps its nanoseconds in column {made}, and column {} is \
+                 named so too",
+                column.name, other.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a name no store can keep as it is: empty, longer than 63 bytes, or holding a

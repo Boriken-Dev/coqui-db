@@ -99,6 +99,15 @@ impl From<&[u8]> for Value {
     }
 }
 
+#[cfg(feature = "guatiao")]
+impl From<guatiao::Timestamp> for Value {
+    /// Its RFC 3339 text, `2026-10-21T13:45:00.5Z`: how a record filter and key take an
+    /// instant. Plain SQL writes an instant column in the column's own form.
+    fn from(value: guatiao::Timestamp) -> Self {
+        Self::Text(value.to_string())
+    }
+}
+
 impl<T: Into<Value>> From<Option<T>> for Value {
     /// `None` is [`Value::Null`].
     fn from(value: Option<T>) -> Self {

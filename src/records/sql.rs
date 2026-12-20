@@ -10,10 +10,13 @@ use core::fmt::Write as _;
 
 use super::clause;
 use super::copy;
-use super::filter::{self, Filter, Node, Op, Order, column_kind};
+use super::filter::{Filter, Node, Op, Order, column_kind};
+use super::instant::{self, MICROS};
 use super::row;
 use super::schema::{RecordSchema, Step, StepKind};
-use super::table::{ColumnKind, Def, Index, REVISION};
+use super::table::{
+    Column, ColumnKind, Def, Index, REVISION, is_instant, nanoseconds_column, sql_columns,
+};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
@@ -75,8 +78,9 @@ fn sql_type(kind: ColumnKind, dialect: Dialect) -> &'static str {
         ColumnKind::Int if postgres => "BIGINT",
         ColumnKind::Bool if postgres => "BOOLEAN",
         ColumnKind::Int | ColumnKind::Bool => "INTEGER",
-        ColumnKind::Timestamp if postgres => "BIGINT",
-        ColumnKind::Timestamp => "INTEGER",
+        ColumnKind::TimeSpec if postgres => "BIGINT",
+        ColumnKind::Timestamp if postgres => "TIMESTAMPTZ",
+        ColumnKind::TimeSpec | ColumnKind::Timestamp => "INTEGER",
         ColumnKind::Real if postgres => "DOUBLE PRECISION",
         ColumnKind::Real => "REAL",
         ColumnKind::Text if postgres => "TEXT COLLATE \"C\"",
@@ -132,6 +136,66 @@ pub(super) fn written(def: &Def, node: &Node, dialect: Dialect) -> String {
     render(def, node, dialect, &mut Place::Written)
 }
 
+/// `CHECK (…)` holding the `TimeSpec` nanoseconds column `name` to the nanoseconds of one
+/// second.
+fn nanoseconds_check(name: &str) -> String {
+    format!("CHECK ({0} >= 0 AND {0} < 1000000000)", quote(name))
+}
+
+/// `CHECK (…)` holding the SQLite `Timestamp` column `name` to the microseconds of the instants
+/// it keeps. SQLite types it as it typed an earlier layout's nanoseconds, so this is also what
+/// tells the two apart when a store opens.
+fn micros_check(name: &str) -> String {
+    format!(
+        "CHECK ({} BETWEEN {} AND {})",
+        quote(name),
+        MICROS.0,
+        MICROS.1
+    )
+}
+
+/// The type of SQL column `part` (0 the column's own, 1 a `TimeSpec`'s nanoseconds) of `column`.
+fn part_type(column: &Column, part: usize, dialect: Dialect) -> &'static str {
+    if part == 1 {
+        "INTEGER"
+    } else {
+        sql_type(column.kind(), dialect)
+    }
+}
+
+/// The CHECK of SQL column `part` of `column`, with a space before it, if it has one.
+fn part_check(column: &Column, part: usize, dialect: Dialect) -> String {
+    match (column.kind(), part) {
+        (ColumnKind::TimeSpec, 1) => {
+            format!(" {}", nanoseconds_check(&nanoseconds_column(column.name())))
+        }
+        (ColumnKind::Timestamp, _) if dialect == Dialect::Sqlite => {
+            format!(" {}", micros_check(column.name()))
+        }
+        _ => String::new(),
+    }
+}
+
+/// What stands for parameter `n`, a value of `column`: PostgreSQL reads a `Timestamp` from its
+/// text.
+fn part_place(column: &Column, n: usize, dialect: Dialect) -> String {
+    if column.kind() == ColumnKind::Timestamp && dialect == Dialect::Postgres {
+        format!("${n}::text::timestamptz")
+    } else {
+        format!("${n}")
+    }
+}
+
+/// What a query reads SQL column `name` of `column` with: PostgreSQL's `Timestamp` as its
+/// microseconds since 1970.
+fn part_select(column: &Column, name: &str, dialect: Dialect) -> String {
+    if column.kind() == ColumnKind::Timestamp && dialect == Dialect::Postgres {
+        instant::postgres_micros(&quote(name))
+    } else {
+        quote(name)
+    }
+}
+
 pub(super) fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
     let mut sql = format!("CREATE TABLE {} (", quote(name));
     let assigned = def.assigned();
@@ -144,12 +208,15 @@ pub(super) fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
             (false, _) if column.is_nullable() => "",
             (false, _) => " NOT NULL",
         };
-        let _ = write!(
-            sql,
-            "{} {}{constraint}, ",
-            quote(column.name()),
-            sql_type(column.kind(), dialect),
-        );
+        for (part, part_name) in sql_columns(column).iter().enumerate() {
+            let _ = write!(
+                sql,
+                "{} {}{constraint}{}, ",
+                quote(part_name),
+                part_type(column, part, dialect),
+                part_check(column, part, dialect),
+            );
+        }
     }
     if assigned.is_some() && dialect == Dialect::Sqlite {
         let _ = write!(
@@ -159,11 +226,7 @@ pub(super) fn create_table(def: &Def, name: &str, dialect: Dialect) -> String {
         );
         return sql;
     }
-    let key: Vec<String> = def
-        .key
-        .iter()
-        .map(|index| quote(def.columns[*index].name()))
-        .collect();
+    let key = key_columns(def);
     // The default is the revision of a row written by SQL that leaves the column out, as an
     // adopted table's rows are: one state for every table, however it was made.
     let _ = write!(
@@ -192,7 +255,8 @@ pub(super) fn create_indexes(
         let columns: Vec<String> = index
             .columns
             .iter()
-            .map(|column| quote(def.columns[*column].name()))
+            .flat_map(|column| sql_columns(&def.columns[*column]))
+            .map(|name| quote(&name))
             .collect();
         let only = index.only.as_ref().map_or_else(String::new, |only| {
             format!(" WHERE {}", written(def, only, tx.dialect()))
@@ -207,31 +271,83 @@ pub(super) fn create_indexes(
     Ok(())
 }
 
-fn columns_list(def: &Def) -> String {
-    let mut names: Vec<String> = def.columns.iter().map(|c| quote(c.name())).collect();
+/// Every SQL column of `def`, quoted, then the revision: what an insert names.
+fn column_names(def: &Def) -> String {
+    let mut names: Vec<String> = def
+        .columns
+        .iter()
+        .flat_map(sql_columns)
+        .map(|name| quote(&name))
+        .collect();
     names.push(quote(REVISION));
     names.join(", ")
 }
 
-/// `"k1" = $n AND "k2" = $n+1 …`, the key's values pushed onto `params`.
-fn key_condition(def: &Def, key: &[Value], params: &mut Vec<Value>) -> String {
-    let mut parts = Vec::with_capacity(key.len());
-    for (part, index) in key.iter().zip(&def.key) {
-        params.push(part.clone());
-        parts.push(format!(
-            "{} = ${}",
-            quote(def.columns[*index].name()),
-            params.len()
-        ));
-    }
-    parts.join(" AND ")
+/// What a query reads each SQL column of `def` with, then the revision.
+fn select_list(def: &Def, dialect: Dialect) -> String {
+    let mut names: Vec<String> = def
+        .columns
+        .iter()
+        .flat_map(|column| {
+            sql_columns(column)
+                .into_iter()
+                .map(move |name| part_select(column, &name, dialect))
+        })
+        .collect();
+    names.push(quote(REVISION));
+    names.join(", ")
 }
 
-/// A row as stored, split into its columns and its revision.
-fn split(row: Row) -> Result<(Vec<Value>, i64)> {
+/// The SQL columns of `def`'s key, quoted, in order.
+fn key_columns(def: &Def) -> Vec<String> {
+    def.key
+        .iter()
+        .flat_map(|index| sql_columns(&def.columns[*index]))
+        .map(|name| quote(&name))
+        .collect()
+}
+
+/// Pushes the values of `column`'s SQL columns for `cell` onto `params`, and answers each SQL
+/// column quoted, with what stands for its value.
+fn put_cell(
+    column: &Column,
+    cell: &Value,
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+) -> Result<Vec<(String, String)>> {
+    let values = row::sql_values(column, cell, dialect)?;
+    let mut placed = Vec::with_capacity(values.len());
+    for (name, value) in sql_columns(column).iter().zip(values) {
+        params.push(value);
+        placed.push((quote(name), part_place(column, params.len(), dialect)));
+    }
+    Ok(placed)
+}
+
+/// `"k1" = $n AND "k2" = $n+1 …`, the key's values pushed onto `params`: a key as
+/// [`row::check_key`] keeps it.
+fn key_condition(
+    def: &Def,
+    key: &[Value],
+    dialect: Dialect,
+    params: &mut Vec<Value>,
+) -> Result<String> {
+    let mut parts = Vec::with_capacity(key.len());
+    for (part, index) in key.iter().zip(&def.key) {
+        for (name, place) in put_cell(&def.columns[*index], part, dialect, params)? {
+            parts.push(format!("{name} = {place}"));
+        }
+    }
+    Ok(parts.join(" AND "))
+}
+
+/// A row of `def` as stored, read into its columns and its revision.
+fn split(def: &Def, row: Row) -> Result<(Vec<Value>, i64)> {
     let mut values = row.into_values();
     match values.pop() {
-        Some(Value::Int(revision)) => Ok((values, revision)),
+        Some(Value::Int(revision)) => {
+            Ok((row::from_stored(def, &row::layouts(def), values)?, revision))
+        }
         _ => Err(Error::invalid_data("a stored row has no revision")),
     }
 }
@@ -274,18 +390,23 @@ pub(crate) fn insert(
     revision: i64,
     replace: bool,
 ) -> Result<u64> {
-    let mut params = cells.to_vec();
+    let dialect = sql.dialect();
+    let mut params = Vec::new();
+    let mut places = Vec::new();
+    for (column, cell) in def.columns.iter().zip(cells) {
+        places.extend(
+            put_cell(column, cell, dialect, &mut params)?
+                .into_iter()
+                .map(|(_, place)| place),
+        );
+    }
     params.push(Value::Int(revision));
-    let places: Vec<String> = (1..=params.len()).map(|n| format!("${n}")).collect();
-    let key: Vec<String> = def
-        .key
-        .iter()
-        .map(|index| quote(def.columns[*index].name()))
-        .collect();
+    places.push(format!("${}", params.len()));
+    let key = key_columns(def);
     let mut statement = format!(
         "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) DO ",
         quote(name),
-        columns_list(def),
+        column_names(def),
         places.join(", "),
         key.join(", ")
     );
@@ -295,9 +416,9 @@ pub(crate) fn insert(
             .iter()
             .enumerate()
             .filter(|(index, _)| !def.is_key(*index))
-            .map(|(_, column)| column.name())
-            .chain([REVISION])
-            .map(|name| format!("{0} = excluded.{0}", quote(name)))
+            .flat_map(|(_, column)| sql_columns(column))
+            .chain([REVISION.to_owned()])
+            .map(|name| format!("{0} = excluded.{0}", quote(&name)))
             .collect();
         let _ = write!(statement, "UPDATE SET {}", set.join(", "));
     } else {
@@ -315,17 +436,21 @@ pub(crate) fn insert_assigned(
     cells: &[Value],
     revision: i64,
 ) -> Result<i64> {
+    let dialect = sql.dialect();
     let mut names = Vec::with_capacity(cells.len());
+    let mut places = Vec::with_capacity(cells.len());
     let mut params = Vec::with_capacity(cells.len());
     for (index, column) in def.columns.iter().enumerate() {
         if index != assigned {
-            names.push(quote(column.name()));
-            params.push(cells[index].clone());
+            for (name, place) in put_cell(column, &cells[index], dialect, &mut params)? {
+                names.push(name);
+                places.push(place);
+            }
         }
     }
     names.push(quote(REVISION));
     params.push(Value::Int(revision));
-    let places: Vec<String> = (1..=params.len()).map(|n| format!("${n}")).collect();
+    places.push(format!("${}", params.len()));
     let statement = format!(
         "INSERT INTO {} ({}) VALUES ({}) RETURNING {}",
         quote(&def.name),
@@ -405,16 +530,16 @@ pub(crate) fn get(
     key: &[Value],
 ) -> Result<Option<(Vec<Value>, i64)>> {
     let mut params = Vec::new();
-    let condition = key_condition(def, key, &mut params);
+    let condition = key_condition(def, key, sql.dialect(), &mut params)?;
     let statement = format!(
         "SELECT {} FROM {} WHERE {condition}",
-        columns_list(def),
+        select_list(def, sql.dialect()),
         quote(&def.name)
     );
     sql.query(&statement, &params)?
         .into_iter()
         .next()
-        .map(split)
+        .map(|row| split(def, row))
         .transpose()
 }
 
@@ -430,15 +555,17 @@ pub(crate) fn update_if(
 ) -> Result<u64> {
     let mut params = Vec::new();
     let mut set = Vec::new();
+    let dialect = sql.dialect();
     for (index, column) in def.columns.iter().enumerate() {
         if !def.is_key(index) {
-            params.push(cells[index].clone());
-            set.push(format!("{} = ${}", quote(column.name()), params.len()));
+            for (name, place) in put_cell(column, &cells[index], dialect, &mut params)? {
+                set.push(format!("{name} = {place}"));
+            }
         }
     }
     params.push(Value::Int(revision));
     set.push(format!("{} = ${}", quote(REVISION), params.len()));
-    let condition = key_condition(def, key, &mut params);
+    let condition = key_condition(def, key, dialect, &mut params)?;
     params.push(Value::Int(expected));
     let statement = format!(
         "UPDATE {} SET {} WHERE {condition} AND {} = ${}",
@@ -462,7 +589,7 @@ pub(crate) fn delete_where(sql: &mut dyn Sql, def: &Def, filter: &Filter) -> Res
 
 pub(crate) fn delete(sql: &mut dyn Sql, def: &Def, key: &[Value]) -> Result<u64> {
     let mut params = Vec::new();
-    let condition = key_condition(def, key, &mut params);
+    let condition = key_condition(def, key, sql.dialect(), &mut params)?;
     sql.execute(
         &format!("DELETE FROM {} WHERE {condition}", quote(&def.name)),
         &params,
@@ -478,33 +605,40 @@ pub(crate) fn find(
 ) -> Result<Vec<(Vec<Value>, i64)>> {
     let mut params = Vec::new();
     let condition = condition(def, &filter.0, sql.dialect(), &mut params);
+    // A time spec orders by its seconds, then its nanoseconds.
     let mut by: Vec<String> = order
         .0
         .iter()
-        .map(|(column, descending)| {
-            if *descending {
-                format!("{} DESC NULLS LAST", quote(column))
-            } else {
-                format!("{} ASC NULLS FIRST", quote(column))
-            }
+        .flat_map(|(column, descending)| {
+            let names = match column_kind(def, column) {
+                Ok(ColumnKind::TimeSpec) => vec![column.clone(), nanoseconds_column(column)],
+                _ => vec![column.clone()],
+            };
+            names.into_iter().map(move |name| {
+                if *descending {
+                    format!("{} DESC NULLS LAST", quote(&name))
+                } else {
+                    format!("{} ASC NULLS FIRST", quote(&name))
+                }
+            })
         })
         .collect();
     by.extend(
-        def.key
-            .iter()
-            .map(|index| format!("{} ASC", quote(def.columns[*index].name()))),
+        key_columns(def)
+            .into_iter()
+            .map(|name| format!("{name} ASC")),
     );
     params.push(Value::from(limit));
     let statement = format!(
         "SELECT {} FROM {} WHERE {condition} ORDER BY {} LIMIT ${}",
-        columns_list(def),
+        select_list(def, sql.dialect()),
         quote(&def.name),
         by.join(", "),
         params.len()
     );
     sql.query(&statement, &params)?
         .into_iter()
-        .map(split)
+        .map(|row| split(def, row))
         .collect()
 }
 
@@ -536,14 +670,10 @@ enum Place<'a> {
 }
 
 impl Place<'_> {
-    /// The text that stands for `value` of a column of kind `kind`: an instant given as text is
-    /// its nanoseconds, as the column holds it, so integers compare in the instants' order.
+    /// The text that stands for `value` of a column of kind `kind`.
     fn put(&mut self, value: &Value, kind: ColumnKind, dialect: Dialect) -> String {
         let value = match (kind, value) {
             (ColumnKind::Real, Value::Int(number)) => Value::Real(*number as f64),
-            (ColumnKind::Timestamp, Value::Text(text)) => {
-                filter::nanoseconds_in(text).map_or_else(|| value.clone(), Value::Int)
-            }
             _ => value.clone(),
         };
         match self {
@@ -553,6 +683,105 @@ impl Place<'_> {
             }
             Place::Written => literal(&value, kind, dialect),
         }
+    }
+
+    /// What stands for the instant `at` in a `Timestamp` column: PostgreSQL's text of it, read
+    /// as a `timestamptz`, or SQLite's microseconds.
+    fn timestamp(&mut self, at: guatiao::Timestamp, dialect: Dialect) -> String {
+        if dialect != Dialect::Postgres {
+            return self.put(
+                &Value::Int(instant::micros_of(at)),
+                ColumnKind::Int,
+                dialect,
+            );
+        }
+        let text = instant::postgres_text(at);
+        match self {
+            Place::Sent(params) => {
+                params.push(Value::Text(text));
+                format!("${}::text::timestamptz", params.len())
+            }
+            Place::Written => format!("'{text}'::timestamptz"),
+        }
+    }
+}
+
+/// The instant a checked filter's `value` names. A filter is checked before it is written, so
+/// `value` is an instant's text.
+fn instant_value(value: &Value) -> Option<guatiao::Timestamp> {
+    match value {
+        Value::Text(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+/// `column`, a `TimeSpec`, compared with `value` by `op` over its two columns: equality as both
+/// columns equal, and an order as a row comparison of (seconds, nanoseconds), which an index
+/// on the two columns serves on both stores.
+fn compare_timespec(
+    column: &str,
+    op: &str,
+    value: &Value,
+    dialect: Dialect,
+    place: &mut Place<'_>,
+) -> String {
+    let Some(at) = instant_value(value) else {
+        return "1 = 0".to_owned();
+    };
+    let seconds = place.put(&Value::Int(at.seconds()), ColumnKind::Int, dialect);
+    let nanoseconds = place.put(
+        &Value::Int(i64::from(at.nanoseconds())),
+        ColumnKind::Int,
+        dialect,
+    );
+    let (whole, below) = (quote(column), quote(&nanoseconds_column(column)));
+    if op == "=" {
+        format!("({whole} = {seconds} AND {below} = {nanoseconds})")
+    } else {
+        format!("({whole}, {below}) {op} ({seconds}, {nanoseconds})")
+    }
+}
+
+/// `column`, a `Timestamp`, compared with `value` by `op`. A value finer than the microseconds
+/// the column keeps keeps its meaning against the values stored: with `f` the value floored,
+/// below it is `<= f`, above it `> f`, equal to it no row, and other than it every row with a
+/// value.
+fn compare_timestamp(
+    column: &str,
+    op: Op,
+    value: &Value,
+    dialect: Dialect,
+    place: &mut Place<'_>,
+) -> String {
+    let Some(at) = instant_value(value) else {
+        return "1 = 0".to_owned();
+    };
+    let floor = instant::floor_microseconds(at);
+    let symbol = if floor == at {
+        symbol(op)
+    } else {
+        match op {
+            Op::Lt | Op::Le => "<=",
+            Op::Gt | Op::Ge => ">",
+            Op::Eq => return "1 = 0".to_owned(),
+            Op::Ne => return format!("{} IS NOT NULL", quote(column)),
+        }
+    };
+    format!(
+        "{} {symbol} {}",
+        quote(column),
+        place.timestamp(floor, dialect)
+    )
+}
+
+fn symbol(op: Op) -> &'static str {
+    match op {
+        Op::Eq => "=",
+        Op::Ne => "<>",
+        Op::Lt => "<",
+        Op::Le => "<=",
+        Op::Gt => ">",
+        Op::Ge => ">=",
     }
 }
 
@@ -582,22 +811,37 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>) -> St
     let kind = |column: &str| column_kind(def, column).unwrap_or(ColumnKind::Nested);
     match node {
         Node::All => "1 = 1".to_owned(),
-        Node::Compare(column, op, value) => {
-            let op = match op {
-                Op::Eq => "=",
-                Op::Ne => "<>",
-                Op::Lt => "<",
-                Op::Le => "<=",
-                Op::Gt => ">",
-                Op::Ge => ">=",
-            };
-            format!(
-                "{} {op} {}",
+        Node::Compare(column, op, value) => match kind(column) {
+            ColumnKind::TimeSpec => compare_timespec(column, symbol(*op), value, dialect, place),
+            ColumnKind::Timestamp => compare_timestamp(column, *op, value, dialect, place),
+            column_kind => format!(
+                "{} {} {}",
                 quote(column),
-                place.put(value, kind(column), dialect)
-            )
-        }
+                symbol(*op),
+                place.put(value, column_kind, dialect)
+            ),
+        },
         Node::In(_, values) if values.is_empty() => "1 = 0".to_owned(),
+        Node::In(column, values) if kind(column) == ColumnKind::TimeSpec => {
+            let each: Vec<String> = values
+                .iter()
+                .map(|value| compare_timespec(column, "=", value, dialect, place))
+                .collect();
+            format!("({})", each.join(" OR "))
+        }
+        // A value finer than the column's microseconds equals none of them.
+        Node::In(column, values) if kind(column) == ColumnKind::Timestamp => {
+            let places: Vec<String> = values
+                .iter()
+                .filter_map(instant_value)
+                .filter(|at| instant::floor_microseconds(*at) == *at)
+                .map(|at| place.timestamp(at, dialect))
+                .collect();
+            if places.is_empty() {
+                return "1 = 0".to_owned();
+            }
+            format!("{} IN ({})", quote(column), places.join(", "))
+        }
         Node::In(column, values) => {
             let places: Vec<String> = values
                 .iter()
@@ -1061,21 +1305,25 @@ pub(super) fn spelled(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<Vec
 }
 
 /// A column as the database keeps it.
-struct StoredColumn {
-    /// PostgreSQL's type name (`int8`, `text`, ...), or the SQLite type affinity
-    /// (`INTEGER`, `TEXT`, `BLOB`, `REAL`, `NUMERIC`).
-    kind: String,
+pub(super) struct StoredColumn {
+    /// PostgreSQL's type name (`int8`, `text`, ...; `timestamptz` of microseconds, and
+    /// `timestamptz(n)` of fewer digits), or the SQLite type affinity (`INTEGER`, `TEXT`,
+    /// `BLOB`, `REAL`, `NUMERIC`).
+    pub(super) kind: String,
     not_null: bool,
     /// PostgreSQL's collation of a text column; empty otherwise.
     collation: String,
 }
 
 /// The columns of the table `table`, by their names in lower case.
-fn columns(tx: &mut Transaction<'_>, table: &str) -> Result<BTreeMap<String, StoredColumn>> {
+pub(super) fn columns(
+    tx: &mut Transaction<'_>,
+    table: &str,
+) -> Result<BTreeMap<String, StoredColumn>> {
     let postgres = tx.dialect() == Dialect::Postgres;
     let sql = if postgres {
         "SELECT a.attname::text, t.typname::text, a.attnotnull, \
-         COALESCE(co.collname::text, '') FROM pg_catalog.pg_attribute a \
+         COALESCE(co.collname::text, ''), a.atttypmod FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
@@ -1083,17 +1331,21 @@ fn columns(tx: &mut Transaction<'_>, table: &str) -> Result<BTreeMap<String, Sto
          WHERE n.nspname = current_schema() AND c.relname::text = $1 \
          AND a.attnum > 0 AND NOT a.attisdropped"
     } else {
-        "SELECT name, type, \"notnull\", '' FROM pragma_table_info($1)"
+        "SELECT name, type, \"notnull\", '', -1 FROM pragma_table_info($1)"
     };
     tx.query(sql, &[Value::from(table)])?
         .iter()
         .map(|row| {
             let declared = row.text(1)?;
+            let modifier = row.int(4)?;
             let column = StoredColumn {
-                kind: if postgres {
-                    declared
-                } else {
-                    sqlite_affinity(&declared).to_owned()
+                kind: match declared.as_str() {
+                    // -1 is the type's own precision, six digits.
+                    "timestamptz" if postgres && !matches!(modifier, -1 | 6) => {
+                        format!("timestamptz({modifier})")
+                    }
+                    _ if postgres => declared,
+                    _ => sqlite_affinity(&declared).to_owned(),
                 },
                 not_null: row.int(2)? != 0,
                 collation: row.text(3)?,
@@ -1133,8 +1385,9 @@ fn accepted(kind: ColumnKind, dialect: Dialect) -> &'static [&'static str] {
         ColumnKind::Int if postgres => &["int8", "int4", "int2"],
         ColumnKind::Bool if postgres => &["bool"],
         ColumnKind::Int | ColumnKind::Bool => &["INTEGER"],
-        ColumnKind::Timestamp if postgres => &["int8"],
-        ColumnKind::Timestamp => &["INTEGER"],
+        ColumnKind::TimeSpec if postgres => &["int8"],
+        ColumnKind::Timestamp if postgres => &["timestamptz"],
+        ColumnKind::TimeSpec | ColumnKind::Timestamp => &["INTEGER"],
         ColumnKind::Real if postgres => &["float8"],
         ColumnKind::Real => &["REAL"],
         ColumnKind::Text if postgres => &["text", "varchar"],
@@ -1154,11 +1407,32 @@ fn unlike(
     key: bool,
     stored: &StoredColumn,
 ) -> Option<String> {
-    if !accepted(kind, dialect).contains(&stored.kind.as_str()) {
+    unlike_typed(
+        dialect,
+        table,
+        name,
+        (kind, accepted(kind, dialect), sql_type(kind, dialect)),
+        nullable,
+        key,
+        stored,
+    )
+}
+
+/// As [`unlike`], for a column of `kind` whose stored types are `accepted` and whose type, as
+/// a message names it, is `needed`.
+fn unlike_typed(
+    dialect: Dialect,
+    table: &str,
+    name: &str,
+    (kind, accepted, needed): (ColumnKind, &[&str], &str),
+    nullable: bool,
+    key: bool,
+    stored: &StoredColumn,
+) -> Option<String> {
+    if !accepted.contains(&stored.kind.as_str()) {
         return Some(format!(
-            "column {name} of table {table} is {} where {} is needed",
+            "column {name} of table {table} is {} where {needed} is needed",
             stored.kind,
-            sql_type(kind, dialect)
         ));
     }
     if dialect == Dialect::Postgres && kind == ColumnKind::Text && stored.collation != "C" {
@@ -1262,36 +1536,48 @@ pub(super) fn owner_of(tx: &mut Transaction<'_>, table: &str) -> Result<Option<S
         .map(|(_, owner)| owner))
 }
 
-/// Adds column `index` of `def`, the rows already there taking its default.
+/// Adds column `index` of `def` (a time spec's two), the rows already there taking its default.
 fn add_column(tx: &mut Transaction<'_>, def: &Def, index: usize) -> Result<()> {
     let column = &def.columns[index];
     let dialect = tx.dialect();
-    let default = row::default_cell(def, index)?;
+    let defaults = row::sql_values(column, &row::default_cell(def, index)?, dialect)?;
     let table = quote(&def.name);
-    let name = quote(column.name());
-    let kind = sql_type(column.kind(), dialect);
-    if dialect == Dialect::Postgres {
-        tx.batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))?;
+    for (part, (name, default)) in sql_columns(column).iter().zip(defaults).enumerate() {
+        let kind = part_type(column, part, dialect);
+        let check = part_check(column, part, dialect);
+        let name = quote(name);
+        if dialect == Dialect::Postgres {
+            tx.batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {name} {kind}{check}"
+            ))?;
+            if default != Value::Null {
+                let place = if part == 0 {
+                    part_place(column, 1, dialect)
+                } else {
+                    "$1".to_owned()
+                };
+                tx.execute(&format!("UPDATE {table} SET {name} = {place}"), &[default])?;
+            }
+            if !column.is_nullable() {
+                tx.batch(&format!(
+                    "ALTER TABLE {table} ALTER COLUMN {name} SET NOT NULL"
+                ))?;
+            }
+            continue;
+        }
+        // SQLite adds a column that may not be empty only with a constant default, written in
+        // the statement itself.
+        let mut statement = format!("ALTER TABLE {table} ADD COLUMN {name} {kind}");
         if default != Value::Null {
-            tx.execute(&format!("UPDATE {table} SET {name} = $1"), &[default])?;
+            let _ = write!(statement, " DEFAULT {}", sqlite_literal(&default)?);
         }
         if !column.is_nullable() {
-            tx.batch(&format!(
-                "ALTER TABLE {table} ALTER COLUMN {name} SET NOT NULL"
-            ))?;
+            statement.push_str(" NOT NULL");
         }
-        return Ok(());
+        statement.push_str(&check);
+        tx.batch(&statement)?;
     }
-    // SQLite adds a column that may not be empty only with a constant default, written in the
-    // statement itself.
-    let mut statement = format!("ALTER TABLE {table} ADD COLUMN {name} {kind}");
-    if default != Value::Null {
-        let _ = write!(statement, " DEFAULT {}", sqlite_literal(&default)?);
-    }
-    if !column.is_nullable() {
-        statement.push_str(" NOT NULL");
-    }
-    tx.batch(&statement)
+    Ok(())
 }
 
 fn sqlite_literal(value: &Value) -> Result<String> {
@@ -1337,6 +1623,103 @@ fn assigns(tx: &mut Transaction<'_>, table: &str, column: &str) -> Result<bool> 
     Ok(text.is_some_and(|text| text.to_ascii_uppercase().contains("AUTOINCREMENT")))
 }
 
+/// Whether the SQLite table `table` declares the `Timestamp` column `column` with the range
+/// check this crate gives one, which tells microseconds from an earlier layout's nanoseconds.
+pub(super) fn keeps_microseconds(
+    tx: &mut Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool> {
+    let row = tx.query_opt(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = $1 COLLATE NOCASE",
+        &[Value::from(table)],
+    )?;
+    let text = row.map(|row| row.opt_text(0)).transpose()?.flatten();
+    Ok(text.is_some_and(|text| text.contains(&micros_check(column))))
+}
+
+/// Why the instant `column` of `def` (at `index`), as the database keeps it in the columns
+/// `have`, is not as declared, if it is not: an earlier layout, the other instant kind, another
+/// type or nullability.
+fn instant_unlike(
+    tx: &mut Transaction<'_>,
+    def: &Def,
+    index: usize,
+    have: &BTreeMap<String, StoredColumn>,
+) -> Result<Vec<String>> {
+    let dialect = tx.dialect();
+    let column = &def.columns[index];
+    let (name, table) = (column.name(), def.name.as_str());
+    let Some(stored) = have.get(&name.to_ascii_lowercase()) else {
+        return Ok(vec![format!("column {name} of table {table}")]);
+    };
+    let nanoseconds = nanoseconds_column(name);
+    let beside = have.get(&nanoseconds.to_ascii_lowercase());
+    let needed = match (column.kind(), dialect) {
+        (ColumnKind::TimeSpec, _) => {
+            format!("whole seconds, and nanoseconds in {nanoseconds} beside it")
+        }
+        (_, Dialect::Postgres) => "a timestamptz".to_owned(),
+        _ => "an INTEGER of microseconds with this crate's range check".to_owned(),
+    };
+    let earlier = |what: String| {
+        vec![format!(
+            "column {name} of table {table} keeps an instant {what}, where {needed} is needed (a \
+             copy converts it)"
+        )]
+    };
+    let nullable = column.is_nullable();
+    let key = def.is_key(index);
+    if column.kind() == ColumnKind::TimeSpec {
+        let Some(beside) = beside else {
+            return Ok(earlier(format!("in one column of {}", stored.kind)));
+        };
+        let mut found: Vec<String> =
+            unlike(dialect, table, name, column.kind(), nullable, key, stored)
+                .into_iter()
+                .collect();
+        let integer: &[&str] = if dialect == Dialect::Postgres {
+            &["int4"]
+        } else {
+            &["INTEGER"]
+        };
+        found.extend(unlike_typed(
+            dialect,
+            table,
+            &nanoseconds,
+            (ColumnKind::Int, integer, "INTEGER"),
+            nullable,
+            key,
+            beside,
+        ));
+        return Ok(found);
+    }
+    if beside.is_some() {
+        return Ok(earlier(format!(
+            "as a TimeSpec, its nanoseconds in {nanoseconds}"
+        )));
+    }
+    let microseconds = match dialect {
+        Dialect::Postgres => stored.kind.starts_with("timestamptz"),
+        _ => stored.kind == "INTEGER" && keeps_microseconds(tx, table, name)?,
+    };
+    if !microseconds && !stored.kind.starts_with("timestamptz") {
+        let what = if stored.kind == "INTEGER" {
+            "in an INTEGER without this crate's range check, which may be the nanoseconds since \
+             1970 an earlier layout kept"
+                .to_owned()
+        } else {
+            format!("in one column of {}", stored.kind)
+        };
+        return Ok(earlier(what));
+    }
+    Ok(
+        unlike(dialect, table, name, column.kind(), nullable, key, stored)
+            .into_iter()
+            .collect(),
+    )
+}
+
 /// Whether the SQLite table `table` is `STRICT`, so a column takes only values of its type.
 fn strict(tx: &mut Transaction<'_>, table: &str) -> Result<bool> {
     let row = tx.query_opt(
@@ -1347,8 +1730,9 @@ fn strict(tx: &mut Transaction<'_>, table: &str) -> Result<bool> {
 }
 
 /// Refuses a database that lacks a table, column or index the schema declares, or keeps a
-/// column otherwise than declared: of another type, collation or nullability; on SQLite, a
-/// table holding a timestamp column must be `STRICT`.
+/// column otherwise than declared: of another type, collation or nullability, or an instant in
+/// an earlier layout or as the other kind; on SQLite, a table holding an instant column must be
+/// `STRICT`.
 fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     let dialect = tx.dialect();
     let tables = names(tx, &Catalog::Tables)?;
@@ -1361,6 +1745,10 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
         }
         let have = columns(tx, &def.name)?;
         for (index, column) in def.columns.iter().enumerate() {
+            if is_instant(column.kind()) {
+                lacking.extend(instant_unlike(tx, def, index, &have)?);
+                continue;
+            }
             match have.get(&column.name().to_ascii_lowercase()) {
                 None => lacking.push(format!("column {} of table {}", column.name(), def.name)),
                 Some(stored) => lacking.extend(unlike(
@@ -1377,13 +1765,13 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
         let instants: Vec<&str> = def
             .columns
             .iter()
-            .filter(|column| column.kind() == ColumnKind::Timestamp)
-            .map(super::table::Column::name)
+            .filter(|column| is_instant(column.kind()))
+            .map(Column::name)
             .collect();
         if dialect == Dialect::Sqlite && !instants.is_empty() && !strict(tx, &def.name)? {
             lacking.push(format!(
-                "table {} is not STRICT, which its timestamp columns ({}) need: SQL could write a \
-                 real number there, and a whole one would read as nanoseconds",
+                "table {} is not STRICT, which its instant columns ({}) need: SQL could write a \
+                 real number there",
                 def.name,
                 instants.join(", ")
             ));

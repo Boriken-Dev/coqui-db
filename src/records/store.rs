@@ -491,10 +491,10 @@ impl<'a> RecordTx<'a> {
         key: &[Value],
     ) -> Result<Option<Stored<T>>> {
         let def = self.def(table)?;
-        row::check_key(def, key)?;
-        match sql::get(&mut self.sql, def, key)? {
+        let key = row::check_key(def, key)?;
+        match sql::get(&mut self.sql, def, &key)? {
             Some((cells, revision)) => Ok(Some(Stored {
-                key: key.to_vec(),
+                key,
                 revision,
                 row: row::decode(def, &cells)?,
             })),
@@ -521,8 +521,9 @@ impl<'a> RecordTx<'a> {
         self.sql
             .require_write("a record is written in a write transaction")?;
         let cells = row::encode(def, row, KeyGiven::Whole(key))?;
+        let key = row::check_key(def, key)?;
         let stamped = self.revision(def)?;
-        if sql::update_if(&mut self.sql, def, key, revision, &cells, stamped)? == 0 {
+        if sql::update_if(&mut self.sql, def, &key, revision, &cells, stamped)? == 0 {
             return Err(Error::new(
                 ErrorKind::Conflict,
                 format!(
@@ -543,9 +544,9 @@ impl<'a> RecordTx<'a> {
         let def = self.def(table)?;
         self.sql
             .require_write("a record is removed in a write transaction")?;
-        row::check_key(def, key)?;
+        let key = row::check_key(def, key)?;
         self.hold(def)?;
-        let removed = sql::delete(&mut self.sql, def, key)? > 0;
+        let removed = sql::delete(&mut self.sql, def, &key)? > 0;
         if removed {
             self.revision(def)?;
         }
@@ -671,8 +672,9 @@ impl<'a> RecordTx<'a> {
         self.sql.note(answer)
     }
 
-    /// The store's clock, the database's own, as a [`Timestamp`](guatiao::Timestamp): the type a
-    /// [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp) column holds. It is one instant
+    /// The store's clock, the database's own, as a [`Timestamp`](guatiao::Timestamp): the type an
+    /// instant column ([`ColumnKind::TimeSpec`](super::ColumnKind::TimeSpec) or
+    /// [`ColumnKind::Timestamp`](super::ColumnKind::Timestamp)) holds. It is one instant
     /// per transaction, the one [`Transaction::now`] answers: PostgreSQL's transaction start,
     /// SQLite's clock at the first call. SQLite's clock counts milliseconds and PostgreSQL's
     /// microseconds; the digits below are zero.
@@ -682,7 +684,7 @@ impl<'a> RecordTx<'a> {
     /// When the database cannot be asked.
     pub fn now(&mut self) -> Result<guatiao::Timestamp> {
         let nanoseconds = self.sql.now()?;
-        row::instant_of(nanoseconds).ok_or_else(|| {
+        super::instant::instant_of(nanoseconds).ok_or_else(|| {
             Error::invalid_data(format!(
                 "the database's clock reads {nanoseconds} nanoseconds, outside what a record holds"
             ))

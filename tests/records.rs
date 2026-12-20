@@ -28,13 +28,24 @@ macro_rules! on_each_store {
 
 on_each_store!(
     every_column_type_round_trips,
-    a_timestamp_is_kept_to_the_nanosecond_in_a_column_and_a_key,
-    filters_and_orders_compare_instants_by_their_nanoseconds,
-    the_store_clock_is_nanoseconds_since_1970,
+    a_time_spec_is_kept_to_the_nanosecond_in_two_columns_and_a_key,
+    a_time_spec_compares_and_orders_as_its_seconds_then_nanoseconds,
+    an_index_on_an_instant_serves_its_comparisons,
+    a_timestamp_keeps_microseconds_in_the_store_own_type,
+    an_instant_past_9999_is_refused,
+    a_filter_finer_than_a_timestamp_keeps_its_meaning,
+    the_store_clock_is_an_instant_both_kinds_keep,
     the_store_clock_is_one_instant_per_transaction,
+    an_instant_with_one_of_its_two_columns_empty_is_refused,
+    a_column_named_as_an_instant_nanoseconds_is_refused,
+    an_old_instant_layout_is_schema_lacking_until_a_copy,
+    a_copy_converts_nanoseconds_since_1970_into_either_kind,
+    a_copy_converts_unix_seconds_into_either_kind,
+    a_copy_converts_between_the_two_kinds,
     a_copy_refusing_an_instant_names_its_row_and_value,
-    a_timestamp_column_of_unix_seconds_is_schema_lacking_without_a_copy,
-    a_copy_converts_a_timestamp_column_of_unix_seconds_to_its_microsecond,
+    a_nested_instant_is_kept_whole_flattened_or_not,
+    plain_sql_writes_both_kinds_from_the_clock_and_from_parameters,
+    add_column_adds_each_column_of_an_instant,
     an_assigned_key_follows_insertion_and_is_never_reused,
     a_copy_keeps_assigned_keys_and_assigns_past_them,
     a_flattened_field_is_a_column_per_field,
@@ -79,8 +90,6 @@ on_each_store!(
     delete_where_refuses_no_criteria_and_delete_all_empties,
     a_declared_object_changes_only_with_the_version,
     in_select_text_stays_inside_its_parentheses,
-    a_nested_timestamp_is_kept_whole_flattened_or_not,
-    an_instant_outside_64_bit_nanoseconds_is_refused,
     in_select_text_is_held_to_what_its_store_reads_one_way,
     an_assigned_key_field_round_trips_the_record_whole,
     an_assigned_key_field_follows_insertion_and_is_never_reused,
@@ -91,7 +100,7 @@ on_each_store!(
 );
 
 /// Runs each named test of the suite on SQLite only: PostgreSQL's columns are typed, so a
-/// `BIGINT` never holds a real number.
+/// `BIGINT` never holds a real number, and its `timestamptz` is not an integer.
 macro_rules! on_sqlite {
     ($($name:ident),* $(,)?) => {$(
         #[cfg(feature = "sqlite")]
@@ -105,8 +114,9 @@ macro_rules! on_sqlite {
 }
 
 on_sqlite!(
-    a_real_in_a_timestamp_column_is_refused_outside_a_copy,
-    a_table_not_strict_holding_a_timestamp_is_schema_lacking_until_a_copy,
+    a_real_in_an_instant_column_is_refused_outside_a_copy,
+    a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy,
+    an_integer_is_read_as_microseconds_only_with_its_range_check,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

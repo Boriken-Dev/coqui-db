@@ -29,6 +29,7 @@ pub coqui_db::records::ColumnKind::Int
 pub coqui_db::records::ColumnKind::Nested
 pub coqui_db::records::ColumnKind::Real
 pub coqui_db::records::ColumnKind::Text
+pub coqui_db::records::ColumnKind::TimeSpec
 pub coqui_db::records::ColumnKind::Timestamp
 pub enum coqui_db::records::Retire
 pub coqui_db::records::Retire::EvenWithRows
@@ -141,11 +142,13 @@ pub fn coqui_db::records::Table<T>::key(self, &[&str]) -> Self
 pub fn coqui_db::records::Table<T>::key_column(self, &str, coqui_db::records::ColumnKind) -> Self
 pub fn coqui_db::records::Table<T>::key_columns(&self) -> impl core::iter::traits::iterator::Iterator<Item = &coqui_db::records::Column>
 pub fn coqui_db::records::Table<T>::name(&self) -> &str
+pub fn coqui_db::records::Table<T>::native_timestamp(self, &str) -> Self
 impl<T> core::clone::Clone for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::clone(&self) -> Self
 impl<T> core::fmt::Debug for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub const coqui_db::records::REVISION: &str
+pub fn coqui_db::records::floor_microseconds(guatiao::value::time::timestamp::Timestamp) -> guatiao::value::time::timestamp::Timestamp
 pub mod coqui_db::testing
 pub struct coqui_db::testing::TestSchema
 impl coqui_db::testing::TestSchema
@@ -218,6 +221,8 @@ impl core::convert::From<bool> for coqui_db::Value
 pub fn coqui_db::Value::from(bool) -> Self
 impl core::convert::From<f64> for coqui_db::Value
 pub fn coqui_db::Value::from(f64) -> Self
+impl core::convert::From<guatiao::value::time::timestamp::Timestamp> for coqui_db::Value
+pub fn coqui_db::Value::from(guatiao::value::time::timestamp::Timestamp) -> Self
 impl core::convert::From<i32> for coqui_db::Value
 pub fn coqui_db::Value::from(i32) -> Self
 impl core::convert::From<i64> for coqui_db::Value

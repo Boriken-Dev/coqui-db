@@ -46,15 +46,23 @@ pub(crate) enum Node {
 /// row's last write.
 /// A value is the column's own kind: [`Value::Int`] for an integer, [`Value::Real`] (or an
 /// integer) for a number, [`Value::Text`], [`Value::Bytes`], `true`/`false` as
-/// [`Value::from`] makes them for a boolean. A timestamp takes a [`Value::Int`] of nanoseconds
-/// since 1970-01-01T00:00:00Z, as its column holds it, or an RFC 3339 date-time as text
-/// (`Value::from(at.to_string())` for a guatiao `Timestamp`), converted to those nanoseconds; an
-/// instant the column could not hold is `InvalidData`, and a [`Value::Real`] is refused. A
-/// nested column takes [`is_null`](Self::is_null) only. Text and bytes compare by their bytes,
-/// the same on every store. A condition on a column is false for a row where the column is
-/// empty, except `is_null`.
+/// [`Value::from`] makes them for a boolean. An instant column ([`TimeSpec`] or [`Timestamp`])
+/// takes an instant: a guatiao `Timestamp` (`Value::from(at)` is its RFC 3339 text) or any
+/// RFC 3339 date-time as [`Value::Text`]; an integer or a real number is refused, since neither
+/// says its unit. A `TimeSpec` compares to the nanosecond, as the row (seconds, nanoseconds).
+/// A `Timestamp` keeps microseconds, and a value finer than that keeps its meaning against
+/// the values stored: with `f` the value floored to its microsecond, `lt` and `le` are `<= f`,
+/// `gt` and `ge` are `> f`, `eq` matches no row, `ne` every row whose column is not empty, and
+/// `in_list` leaves such a value out. [`floor_microseconds`](super::floor_microseconds) is
+/// what a write keeps. A nested column takes [`is_null`](Self::is_null) only. Text and bytes
+/// compare by their bytes, the same on every store. A condition on a column is false for a row
+/// where the column is empty, except `is_null`.
 ///
-/// [`in_select`](Self::in_select) asks SQL which values a column may hold.
+/// [`TimeSpec`]: super::ColumnKind::TimeSpec
+/// [`Timestamp`]: super::ColumnKind::Timestamp
+///
+/// [`in_select`](Self::in_select) asks SQL which values a column may hold; a `TimeSpec`, kept
+/// in two columns, is refused there.
 ///
 /// What a filter names is checked against the table before anything is sent: an unknown
 /// column, a value of another kind and `NULL` as a value are `Usage`.
@@ -216,11 +224,21 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>) -> Result<()> {
             ))),
         },
         Node::InSelect(column, select, params) => {
-            if column_kind(def, column)? == ColumnKind::Nested {
-                return Err(Error::usage(format!(
-                    "table {}: a nested column takes is_null only, and {column} is one",
-                    def.name
-                )));
+            match column_kind(def, column)? {
+                ColumnKind::Nested => {
+                    return Err(Error::usage(format!(
+                        "table {}: a nested column takes is_null only, and {column} is one",
+                        def.name
+                    )));
+                }
+                ColumnKind::TimeSpec => {
+                    return Err(Error::usage(format!(
+                        "table {}: in_select compares one column, and time spec {column} is kept \
+                         in two, its seconds and its nanoseconds",
+                        def.name
+                    )));
+                }
+                _ => {}
             }
             // The text sits inside the store's own SQL: it is read as that store reads it. With
             // no store (a partial index), it is refused elsewhere.
@@ -263,12 +281,6 @@ fn check_parameters(def: &Def, found: &[clause::Parameter], given: usize) -> Res
     Ok(())
 }
 
-/// The nanoseconds since 1970-01-01T00:00:00Z of the RFC 3339 instant `text`, when a timestamp
-/// column could hold it.
-pub(crate) fn nanoseconds_in(text: &str) -> Option<i64> {
-    row::nanoseconds_of(text.parse().ok()?)
-}
-
 fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
     let kind = column_kind(def, column)?;
     let fits = match (kind, value) {
@@ -278,19 +290,10 @@ fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
                 def.name
             )));
         }
-        (ColumnKind::Timestamp, Value::Text(text)) => match text.parse::<guatiao::Timestamp>() {
-            Ok(at) if row::nanoseconds_of(at).is_some() => true,
-            Ok(at) => {
-                return Err(Error::invalid_data(format!(
-                    "table {}: {column} is compared with {at}, outside the instants a record \
-                     keeps, {}",
-                    def.name,
-                    row::INSTANTS
-                )));
-            }
-            Err(_) => false,
-        },
-        (ColumnKind::Int | ColumnKind::Timestamp, Value::Int(_))
+        (ColumnKind::Timestamp | ColumnKind::TimeSpec, Value::Text(text)) => {
+            row::instant_text(text, kind).is_some()
+        }
+        (ColumnKind::Int, Value::Int(_))
         | (ColumnKind::Real, Value::Int(_) | Value::Real(_))
         | (ColumnKind::Text, Value::Text(_))
         | (ColumnKind::Bytes, Value::Bytes(_)) => true,
@@ -305,9 +308,9 @@ fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
             def.name,
             match kind {
                 ColumnKind::Nested => "a nested column takes is_null only",
-                ColumnKind::Timestamp => {
-                    "a timestamp takes nanoseconds since 1970-01-01T00:00:00Z as an integer, or \
-                     an RFC 3339 date-time"
+                ColumnKind::Timestamp | ColumnKind::TimeSpec => {
+                    "give a Timestamp or RFC 3339 text: an instant column takes an instant, never \
+                     a number"
                 }
                 _ => "it is of another kind",
             }
