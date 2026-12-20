@@ -811,7 +811,7 @@ fn check_unique(def: &Def, unique: &Unique) -> core::result::Result<(), String> 
 
 /// Refuses a name no store can keep as it is: empty, longer than 63 bytes, or holding a
 /// control character.
-fn check_name(what: &str, name: &str) -> core::result::Result<(), String> {
+pub(crate) fn check_name(what: &str, name: &str) -> core::result::Result<(), String> {
     if name.is_empty() || name.len() > LONGEST_NAME || name.chars().any(char::is_control) {
         return Err(format!(
             "{what}'s name is 1 to {LONGEST_NAME} bytes with no control character"

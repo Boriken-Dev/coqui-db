@@ -765,7 +765,10 @@ columns or expressions chosen, grouping, set operation or `distinct`). `count_of
 `SELECT count(*) FROM (query)`, `exists` `SELECT EXISTS (query)`.
 
 `select(exprs)` answers expressions in place of columns, each named by `named`, its column, or
-`expression {n}`: an instant expression reads as a `Timestamp`, a number as `f64` (made one on SQLite),
+`expression {n}`. A `named` name is checked as a column's (1 to 63 bytes, no control character, not
+starting with `coqui_db_`) and is `Usage` when it matches, letter case aside, a column of the table
+(an instant's `<column>_nsec` and the revision included) or another item's name, which SQLite would
+take it for. An instant expression reads as a `Timestamp`, a number as `f64` (made one on SQLite),
 `floor` as `i64`. `mul` and `div` take numbers (`/ 0` is empty on both stores, integers divide toward
 zero), `floor` is an integer (toward minus infinity), `least` takes two numbers that may not be empty,
 `byte_length` counts the bytes of text or bytes.

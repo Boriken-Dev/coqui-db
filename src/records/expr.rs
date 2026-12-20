@@ -239,6 +239,12 @@ impl Expr {
 
     /// This, answered by [`Query::select`](super::Query::select) as the column `name`, which an
     /// order and a grouping name it by. Elsewhere the name changes nothing.
+    ///
+    /// A query is `Usage` when the name is not one a column could have (1 to 63 bytes, no
+    /// control character, not starting with `coqui_db_`), or when it matches, letter case
+    /// aside, a column of the table (an instant's `<column>_nsec` and the revision included) or
+    /// another item's name: SQLite reads names without letter case, and would take one for the
+    /// other.
     pub fn named(self, name: &str) -> Self {
         Self(Term::Named(Box::new(self.0), name.to_owned()))
     }

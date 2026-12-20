@@ -148,7 +148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `f64`, `bool`, `String`, `Vec<u8>`, `Timestamp`, `Value`, `Option` of one), `rows` reads whole
   rows, and `count_of` and `exists` answer how many and whether. Checked before anything is sent.
 - Records: `Query::select` answers typed expressions in place of columns, each under its
-  `Expr::named` name; `Expr::mul`, `div` (`/ 0` is empty on both stores), `floor`, `least` and
+  `Expr::named` name, which is refused when a store would take it for a column of the table or
+  for another name, letter case aside; `Expr::mul`, `div` (`/ 0` is empty on both stores), `floor`, `least` and
   `byte_length` answer alike on SQLite and PostgreSQL.
 - Records: `Query::group_by` and `having`, with the aggregates `Expr::count`, `count_distinct`,
   `min`, `max`, `avg` and `sum`, read in one statement on both stores; a group key may be an

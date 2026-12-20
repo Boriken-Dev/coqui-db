@@ -1060,8 +1060,7 @@ mod tests {
         let refused = |query: Query| query.check(Some(Dialect::Sqlite)).unwrap_err().to_string();
         assert!(refused(Query::table(&events()).select([Expr::null()])).contains("Expr::null"));
         assert!(refused(Query::table(&events()).select([])).contains("answers no column"));
-        let twice =
-            Query::table(&events()).select([Expr::column("id"), Expr::column("score").named("id")]);
+        let twice = Query::table(&events()).select([Expr::column("id"), Expr::column("id")]);
         assert!(refused(twice).contains("column id twice"));
     }
 
@@ -1230,7 +1229,7 @@ mod tests {
                     .select([col("score").named("kind"), Expr::count()])
                     .group_by(&["kind"])
             )
-            .contains("named kind, a column of the table")
+            .contains("named kind, which a store takes for the table's column kind")
         );
         assert!(
             refused(Query::table(&events()).order(Order::desc_by(Expr::count())))
@@ -1331,7 +1330,7 @@ mod tests {
         );
         assert!(
             refused(Query::table(&events()).select([sum().named("kind")]))
-                .contains("named kind, a column of the table")
+                .contains("named kind, which a store takes for the table's column kind")
         );
     }
 }

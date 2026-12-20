@@ -1554,3 +1554,125 @@ pub fn a_running_sum_reads_and_prunes_within_a_budget(maker: &dyn Maker) {
         .unwrap();
     assert_eq!(quarters, [(1, -3.5), (2, 0.0), (3, -0.5), (4, 1.5)]);
 }
+
+/// A store over `readings` and `stamped_readings`, holding four readings in each.
+fn both_readings(maker: &dyn Maker) -> (Store, Table<Reading>, Table<Reading>) {
+    let (spec, native) = (readings(), stamped_readings());
+    let schema = RecordSchema::builder("test", 1)
+        .table(&spec)
+        .table(&native)
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).unwrap();
+    let rows = [
+        reading(1, "a", 0, 0.5, None, "x"),
+        reading(2, "a", 1, 1.5, None, "y"),
+        reading(3, "b", 1, 2.5, None, "z"),
+        reading(4, "b", 2, 3.5, None, "w"),
+    ];
+    put_all(&store, &spec, &rows);
+    put_all(&store, &native, &rows);
+    (store, spec, native)
+}
+
+/// `query` refused with `Usage` before anything is sent, its message.
+fn refused_unsent(store: &Store, query: &Query) -> String {
+    let before = statements(store);
+    let refused = store.read(|tx| tx.select::<(i64,)>(query)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert_eq!(statements(store), before, "nothing is sent: {refused}");
+    refused.to_string()
+}
+
+/// A name `named` gives that a store would take for a column of the table, letter case aside,
+/// a time spec's nanoseconds and the revision included, is refused wherever the name is used.
+pub fn a_name_a_store_takes_for_a_column_is_usage(maker: &dyn Maker) {
+    let (store, spec, native) = both_readings(maker);
+    let col = Expr::column;
+    let tens = || col("n").mul(Expr::value(10));
+    let cases: [(&Table<Reading>, &[&str]); 2] = [
+        (
+            &spec,
+            &[
+                "ID",
+                "N",
+                "Kind",
+                "AT",
+                "at_nsec",
+                "AT_NSEC",
+                "Coqui_DB_Revision",
+            ],
+        ),
+        (&native, &["At", "at_nsec", "At_Nsec"]),
+    ];
+    for (table, names) in cases {
+        for &name in names {
+            let shapes = [
+                Query::table(table)
+                    .select([tens().named(name), Expr::count()])
+                    .group_by(&[name]),
+                Query::table(table)
+                    .select([col("kind"), Expr::sum(col("n")).named(name)])
+                    .group_by(&["kind"]),
+                Query::table(table).select([
+                    col("id"),
+                    Expr::running_sum("n", &Order::asc("id")).named(name),
+                ]),
+                Query::table(table).select([tens().named(name)]),
+            ];
+            for query in &shapes {
+                let message = refused_unsent(&store, query);
+                assert!(
+                    message.contains("which a store takes for"),
+                    "{name}: {message}"
+                );
+            }
+        }
+    }
+    // Two names alike but for letter case, and a name of the crate's own.
+    let twice = Query::table(&spec)
+        .select([tens().named("t"), Expr::count().named("T")])
+        .group_by(&["t"]);
+    assert!(refused_unsent(&store, &twice).contains("two selected expressions are named t and T"));
+    let own = Query::table(&spec).select([Expr::count(), Expr::sum(col("n")).named("coqui_db_a2")]);
+    assert!(refused_unsent(&store, &own).contains("is this crate's own"));
+    // A name of its own groups by the expression.
+    let grouped: Vec<(i64, i64)> = store
+        .read(|tx| {
+            tx.select(
+                &Query::table(&spec)
+                    .select([tens().named("n_tens"), Expr::count()])
+                    .group_by(&["n_tens"]),
+            )
+        })
+        .unwrap();
+    assert_eq!(grouped, [(0, 1), (10, 2), (20, 1)]);
+}
+
+/// A name `named` gives is checked as a column's name is: 1 to 63 bytes, no control character.
+pub fn a_name_given_is_checked_as_a_column_name_is(maker: &dyn Maker) {
+    let (store, spec, _) = both_readings(maker);
+    let tens = || Expr::column("n").mul(Expr::value(10));
+    let long = "a".repeat(64);
+    for name in ["", "a\0b", "tab\there", long.as_str()] {
+        let query = Query::table(&spec)
+            .select([tens().named(name), Expr::count()])
+            .group_by(&[name]);
+        let message = refused_unsent(&store, &query);
+        assert!(message.contains("1 to 63 bytes"), "{name:?}: {message}");
+        let plain = Query::table(&spec).select([tens().named(name)]);
+        assert!(refused_unsent(&store, &plain).contains("1 to 63 bytes"));
+    }
+    let longest = "b".repeat(63);
+    let grouped: Vec<(i64, i64)> = store
+        .read(|tx| {
+            tx.select(
+                &Query::table(&spec)
+                    .select([tens().named(&longest), Expr::count()])
+                    .group_by(&[longest.as_str()])
+                    .order(Order::desc(&longest)),
+            )
+        })
+        .unwrap();
+    assert_eq!(grouped, [(20, 1), (10, 2), (0, 1)]);
+}

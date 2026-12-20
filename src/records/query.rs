@@ -206,6 +206,7 @@ impl Select {
     }
 
     fn expression_outputs(&self, def: &Def) -> Result<Vec<Output>> {
+        group::check_names(self, def)?;
         let items = self.items(def);
         if items.is_empty() {
             return Err(Error::usage(format!(

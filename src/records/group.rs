@@ -18,7 +18,9 @@ use super::expr::{self, Aggregate, Kind, Lowered, Term};
 use super::filter::{Filter, Node};
 use super::order::{By, Order, Sortable};
 use super::query::{Output, Select};
-use super::table::{Column, ColumnKind, Def, REVISION};
+use super::table::{
+    Column, ColumnKind, Def, RESERVED, REVISION, check_name, is_instant, nanoseconds_column,
+};
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 
@@ -58,6 +60,56 @@ const LIFTED: &str = "coqui_db_a";
 
 fn refused(def: &Def, reason: impl core::fmt::Display) -> Error {
     Error::usage(format!("table {}: {reason}", def.name))
+}
+
+/// Refuses a name [`Expr::named`](super::Expr::named) gives an item of `select` that a store
+/// could take for another: it is checked as a column's name is, may not start with the crate's
+/// prefix, and differs, letter case aside (SQLite reads names so), from every column the table
+/// holds (each instant's nanoseconds column and the revision included) and from the other names.
+pub(crate) fn check_names(select: &Select, def: &Def) -> Result<()> {
+    let mut physical: Vec<String> = vec![REVISION.to_owned()];
+    for column in &def.columns {
+        physical.push(column.name.clone());
+        if is_instant(column.kind) {
+            physical.push(nanoseconds_column(&column.name));
+        }
+    }
+    let mut given: Vec<&str> = Vec::new();
+    for expr in select.exprs.iter().flatten() {
+        let Term::Named(_, name) = &expr.0 else {
+            continue;
+        };
+        check_name("a selected expression", name).map_err(|reason| refused(def, reason))?;
+        if let Some(column) = physical
+            .iter()
+            .find(|column| column.eq_ignore_ascii_case(name))
+        {
+            return Err(refused(
+                def,
+                format!(
+                    "a selected expression is named {name}, which a store takes for the table's \
+                     column {column}"
+                ),
+            ));
+        }
+        if name.to_ascii_lowercase().starts_with(RESERVED) {
+            return Err(refused(
+                def,
+                format!(
+                    "a selected expression is named {name}, and a name starting with {RESERVED} \
+                     is this crate's own"
+                ),
+            ));
+        }
+        if let Some(other) = given.iter().find(|other| other.eq_ignore_ascii_case(name)) {
+            return Err(refused(
+                def,
+                format!("two selected expressions are named {other} and {name}"),
+            ));
+        }
+        given.push(name);
+    }
+    Ok(())
 }
 
 /// Whether `term` holds an aggregate.
@@ -155,6 +207,7 @@ pub(crate) fn windowed(
     order: Option<&Order>,
     dialect: Option<Dialect>,
 ) -> Result<Windowed> {
+    check_names(select, def)?;
     let aggregates = select
         .exprs
         .iter()
@@ -322,6 +375,7 @@ pub(crate) fn grouped(
     order: Option<&Order>,
     dialect: Option<Dialect>,
 ) -> Result<Grouped> {
+    check_names(select, def)?;
     let having_aggregates = select
         .having
         .as_ref()
@@ -349,15 +403,6 @@ pub(crate) fn grouped(
     for (index, key) in keys.iter().enumerate() {
         if keys[..index].contains(key) {
             return Err(refused(def, format!("group_by names {key} twice")));
-        }
-    }
-    // A named item whose name is a column of the table would shadow it.
-    for (name, term) in &items {
-        if matches!(term, Term::Named(..)) && is_table_column(def, name) {
-            return Err(refused(
-                def,
-                format!("a selected expression is named {name}, a column of the table"),
-            ));
         }
     }
     let mut rows = def.clone();
