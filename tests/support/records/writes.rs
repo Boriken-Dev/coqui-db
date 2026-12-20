@@ -773,8 +773,22 @@ pub fn a_unique_serves_lookups_on_its_columns(maker: &dyn Maker) {
     let database = store.database().unwrap();
     let found = plan(database, "SELECT id FROM tokens WHERE digest = 'd1'");
     assert!(found.contains("tokens_digest_key"), "{found}");
+    // Its first column leads: a lookup on it alone searches the index.
     let leading = plan(database, "SELECT id FROM tokens WHERE sender = 's'");
     assert!(leading.contains("tokens_sender_idem_key"), "{leading}");
+    if database.dialect() == coqui_db::Dialect::Postgres {
+        let made = database
+            .read_one(
+                "SELECT pg_get_indexdef('tokens_sender_idem_key'::regclass)",
+                &[],
+            )
+            .unwrap()[0]
+            .text(0)
+            .unwrap();
+        assert!(made.ends_with("(sender, idem)"), "{made}");
+    } else {
+        assert!(leading.contains("SEARCH"), "{leading}");
+    }
 }
 
 #[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
@@ -1279,11 +1293,14 @@ pub fn instant_arithmetic_keeps_nanoseconds_and_refuses_reals(maker: &dyn Maker)
     assert_eq!(real.kind(), ErrorKind::Usage, "{real}");
 }
 
-/// PostgreSQL's plan for `query` once prepared with one text parameter, `value`.
-fn prepared_plan(database: &coqui_db::Database, query: &str, values: &str) -> String {
+/// PostgreSQL's plan for `query`, prepared, with `values` for its parameters; with the sequential
+/// scan turned off when `forced`.
+fn prepared_plan(database: &coqui_db::Database, query: &str, values: &str, forced: bool) -> String {
     database
         .write(|tx| {
-            tx.batch("SET LOCAL enable_seqscan = off")?;
+            if forced {
+                tx.batch("SET LOCAL enable_seqscan = off")?;
+            }
             tx.batch(&format!("PREPARE swept AS {query}"))?;
             let lines = tx
                 .query(&format!("EXPLAIN EXECUTE swept({values})"), &[])?
@@ -1296,35 +1313,93 @@ fn prepared_plan(database: &coqui_db::Database, query: &str, values: &str) -> St
         .unwrap()
 }
 
+/// The statement the store sends to remove what `expires < Expr::now()` answers, as PostgreSQL
+/// shows it while a row lock held by another connection makes it wait.
+fn sent_sweep(maker: &dyn Maker, store: &Store, table: &Table<Lease>) -> String {
+    let (locker, watcher) = (maker.database().unwrap(), maker.database().unwrap());
+    let (locked, release) = (Barrier::new(2), Barrier::new(2));
+    std::thread::scope(|scope| {
+        let (locked, release) = (&locked, &release);
+        scope.spawn(move || {
+            locker
+                .write(|tx| {
+                    tx.query(
+                        "SELECT 1 FROM expiring WHERE key = 'k00000' FOR UPDATE",
+                        &[],
+                    )?;
+                    locked.wait();
+                    release.wait();
+                    Ok::<_, Error>(())
+                })
+                .unwrap();
+        });
+        locked.wait();
+        let sweep = scope.spawn(|| {
+            store
+                .write(|tx| tx.delete_where(table, &Expr::column("expires").lt(Expr::now())))
+                .unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let sent = loop {
+            let found = watcher
+                .read_one(
+                    "SELECT query FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                     AND query LIKE 'DELETE FROM \"expiring\"%'",
+                    &[],
+                )
+                .unwrap();
+            if let Some(row) = found.first() {
+                break row.text(0).unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sweep never waited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        release.wait();
+        assert_eq!(sweep.join().unwrap(), 10, "the due rows went");
+        sent
+    })
+}
+
+/// The statement the store writes for `expires < Expr::now()` uses the column's index: chosen
+/// by the planner over 5000 rows of which 10 are due, and with the sequential scan turned off.
 pub fn an_expr_now_comparison_uses_the_column_index(maker: &dyn Maker) {
-    let (store, _table) = due_store(maker, true);
-    let database = store.database().unwrap();
-    // The forms the store renders for `expires < now()`: a Timestamp against its text, and a
-    // TimeSpec as the row of its two columns.
-    let native = prepared_plan(
-        database,
-        "SELECT key FROM expiring WHERE \"expires\" < $1::text::timestamptz",
-        "'2026-01-01 00:00:00+00'",
-    );
-    assert!(native.contains("Index"), "{native}");
-    drop(store);
-    maker
-        .database()
-        .unwrap()
-        .write(|tx| {
-            tx.batch("DROP TABLE expiring")?;
-            tx.execute("DELETE FROM coqui_db_revisions WHERE tbl = 'expiring'", &[])?;
-            tx.execute("DELETE FROM coqui_db_schema WHERE name = 'expiring'", &[])
-        })
-        .unwrap();
-    let (store, _table) = due_store(maker, false);
-    let database = store.database().unwrap();
-    let spec = prepared_plan(
-        database,
-        "SELECT key FROM expiring WHERE (\"expires\", \"expires_nsec\") < ($1::int8, $2::int8)",
-        "1700000000, 5",
-    );
-    assert!(spec.contains("Index"), "{spec}");
+    for native in [false, true] {
+        let (store, table) = due_store(maker, native);
+        store
+            .write(|tx| {
+                let now = tx.now()?;
+                for n in 0..5000 {
+                    let off = if n < 10 {
+                        -60_000_000_000
+                    } else {
+                        3_600_000_000_000 + i128::from(n)
+                    };
+                    tx.put(&table, &lease(&format!("k{n:05}"), moved(now, off)))?;
+                }
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let database = store.database().unwrap();
+        database.write(|tx| tx.batch("ANALYZE expiring")).unwrap();
+        let sent = sent_sweep(maker, &store, &table);
+        let values = if native {
+            "'2026-01-01 00:00:00.000001+00'"
+        } else {
+            "1767225600, 1000"
+        };
+        for forced in [false, true] {
+            let found = prepared_plan(database, &sent, values, forced);
+            assert!(
+                found.contains("Index"),
+                "native {native}, forced {forced}: {sent}\n{found}"
+            );
+        }
+        drop(store);
+        forget(maker, "expiring", "expiring");
+    }
 }
 
 pub fn two_increments_answer_every_number_once(maker: &dyn Maker) {
@@ -1705,4 +1780,602 @@ pub fn writers_that_hold_what_they_write_never_deadlock(maker: &dyn Maker) {
         })
         .unwrap();
     assert_eq!(purge_against_claims(maker, true), 0, "no writer runs again");
+}
+
+fn nanos_between(a: Timestamp, b: Timestamp) -> i128 {
+    (i128::from(b.seconds()) * 1_000_000_000 + i128::from(b.nanoseconds()))
+        - (i128::from(a.seconds()) * 1_000_000_000 + i128::from(a.nanoseconds()))
+}
+
+/// Removes the schema `name`'s one table `table` and its bookkeeping, so a test makes it again.
+fn forget(maker: &dyn Maker, table: &str, name: &str) {
+    maker
+        .database()
+        .unwrap()
+        .write(|tx| {
+            tx.batch(&format!("DROP TABLE {table}"))?;
+            tx.execute(
+                "DELETE FROM coqui_db_revisions WHERE tbl = $1",
+                &[text(table)],
+            )?;
+            tx.execute("DELETE FROM coqui_db_schema WHERE name = $1", &[text(name)])
+        })
+        .unwrap();
+}
+
+pub fn take_answers_rows_in_the_order_given(maker: &dyn Maker) {
+    let table = tallies("ordered_mail");
+    let store = maker.store(&named("ordered_mail", 1, &[&table])).unwrap();
+    store
+        .write(|tx| {
+            for n in [5, 3, 9, 1, 7, 2, 8] {
+                tx.put(&table, &tally(&format!("m{n}"), n))?;
+            }
+            for key in ["t2", "t1"] {
+                let mut row = tally(key, 9);
+                row.note = Some("tied".to_owned());
+                tx.put(&table, &row)?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let taken = store
+        .write(|tx| tx.take::<Tally>(&table, &Filter::all(), &Order::desc("n"), 5))
+        .unwrap();
+    let seen: Vec<(String, i64)> = taken
+        .iter()
+        .map(|row| (row.row.key.clone(), row.row.n))
+        .collect();
+    let want = [("m9", 9), ("t1", 9), ("t2", 9), ("m8", 8), ("m7", 7)];
+    let want: Vec<(String, i64)> = want.iter().map(|(k, n)| ((*k).to_owned(), *n)).collect();
+    assert_eq!(seen, want, "the order given, ties by key");
+    assert!(taken.iter().all(|row| row.revision == 1));
+    // Empty values first when ascending.
+    let taken = store
+        .write(|tx| {
+            tx.take::<Tally>(
+                &table,
+                &Filter::all(),
+                &Order::asc("note").then_desc("n"),
+                10,
+            )
+        })
+        .unwrap();
+    let keys: Vec<&str> = taken.iter().map(|row| row.row.key.as_str()).collect();
+    assert_eq!(keys, ["m5", "m3", "m2", "m1"]);
+}
+
+pub fn hold_itself_refuses_a_schema_a_newer_build_migrated(maker: &dyn Maker) {
+    let old = tallies("versioned");
+    let v1 = named("versioned", 1, &[&old]);
+    let a = maker.store(&v1).expect("version 1 opens");
+    a.write(|tx| tx.put(&old, &tally("x", 1))).unwrap();
+    let new = Table::new::<TallyV2>("versioned").key(&["key"]);
+    let v2 = RecordSchema::builder("versioned", 2)
+        .table(&new)
+        .step(2, Step::add_column("versioned", "extra"))
+        .build()
+        .unwrap();
+    let _b = maker.store(&v2).expect("version 2 migrates the database");
+    let at_hold = a
+        .write(|tx| Ok::<_, Error>(tx.hold(&[&old]).map_err(|error| error.kind())))
+        .unwrap();
+    assert_eq!(at_hold, Err(ErrorKind::SchemaNewer), "hold itself refuses");
+    let taken = a
+        .write(|tx| tx.take::<Tally>(&old, &Filter::all(), &Order::by_key(), 1))
+        .unwrap_err();
+    assert_eq!(taken.kind(), ErrorKind::SchemaNewer, "{taken}");
+    let updated = a
+        .write(|tx| tx.update_where(&old, &Filter::all(), &[("n", Expr::value(5))]))
+        .unwrap_err();
+    assert_eq!(updated.kind(), ErrorKind::SchemaNewer, "{updated}");
+    let incremented = a
+        .write(|tx| tx.increment(&old, &tally("x", 1), "n", 1))
+        .unwrap_err();
+    assert_eq!(incremented.kind(), ErrorKind::SchemaNewer, "{incremented}");
+}
+
+/// The counters of a schema, by table, with the version each carries.
+fn counter_versions(maker: &dyn Maker, owner: &str) -> Vec<(String, Option<i64>)> {
+    maker
+        .database()
+        .unwrap()
+        .read_one(
+            "SELECT tbl, version FROM coqui_db_revisions WHERE owner = $1 ORDER BY tbl",
+            &[text(owner)],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.text(0).unwrap(), row.opt_int(1).unwrap()))
+        .collect()
+}
+
+pub fn counters_carry_their_schema_version_and_an_older_database_gains_it(maker: &dyn Maker) {
+    let (first, second) = (tallies("kept_a"), tallies("kept_b"));
+    let v1 = named("kept", 1, &[&first, &second]);
+    let store = maker.store(&v1).unwrap();
+    store.write(|tx| tx.put(&first, &tally("x", 1))).unwrap();
+    let at = |version| {
+        vec![
+            ("kept_a".to_owned(), Some(version)),
+            ("kept_b".to_owned(), Some(version)),
+        ]
+    };
+    assert_eq!(counter_versions(maker, "kept"), at(1));
+    drop(store);
+    // A database an earlier build kept: its counters carry no version.
+    maker
+        .database()
+        .unwrap()
+        .write(|tx| tx.batch("ALTER TABLE coqui_db_revisions DROP COLUMN version"))
+        .unwrap();
+    let old = maker
+        .store(&v1)
+        .expect("an open gives the counters their version");
+    assert_eq!(counter_versions(maker, "kept"), at(1));
+    old.write(|tx| {
+        tx.hold(&[&first])?;
+        tx.put(&first, &tally("y", 1))
+    })
+    .unwrap();
+    let (first_v2, second_v2) = (
+        Table::new::<TallyV2>("kept_a").key(&["key"]),
+        Table::new::<TallyV2>("kept_b").key(&["key"]),
+    );
+    let v2 = RecordSchema::builder("kept", 2)
+        .table(&first_v2)
+        .table(&second_v2)
+        .step(2, Step::add_column("kept_a", "extra"))
+        .step(2, Step::add_column("kept_b", "extra"))
+        .build()
+        .unwrap();
+    let new = maker.store(&v2).unwrap();
+    assert_eq!(
+        counter_versions(maker, "kept"),
+        at(2),
+        "a migration moves every counter"
+    );
+    let refused = old.write(|tx| tx.hold(&[&second])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaNewer, "{refused}");
+    // A counter an earlier build added carries none: the schema's kept version stands for it.
+    maker
+        .database()
+        .unwrap()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE coqui_db_revisions SET version = NULL WHERE tbl = 'kept_b'",
+                &[],
+            )
+        })
+        .unwrap();
+    let mut row = TallyV2 {
+        key: "z".to_owned(),
+        n: 1,
+        note: None,
+        blob: guatiao::Bytes(vec![]),
+        extra: 3,
+    };
+    new.write(|tx| tx.put(&second_v2, &row)).unwrap();
+    row.key = "w".to_owned();
+    new.write(|tx| {
+        tx.hold(&[&second_v2])?;
+        tx.put(&second_v2, &row)
+    })
+    .unwrap();
+    let refused = old.write(|tx| tx.put(&second, &tally("w", 1))).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaNewer, "{refused}");
+}
+
+/// A migration that altered a table and has not yet recorded its version when a write of the
+/// version before reaches the table: the write is refused, or commits before the migration does.
+/// The migration waits on another table a third connection reads, between its two `ALTER`s.
+pub fn a_write_between_a_migrations_alter_and_its_commit_is_refused(maker: &dyn Maker) {
+    let (first, second) = (tallies("mid_a"), tallies("mid_b"));
+    let v1 = RecordSchema::builder("mid", 1)
+        .table(&first)
+        .table(&second)
+        .require_hold()
+        .build()
+        .unwrap();
+    let writer = maker.store(&v1).unwrap();
+    writer
+        .write(|tx| {
+            tx.hold(&[&first])?;
+            tx.put(&first, &tally("x", 1))
+        })
+        .unwrap();
+    let v2 = RecordSchema::builder("mid", 2)
+        .table(&Table::new::<TallyV2>("mid_a").key(&["key"]))
+        .table(&Table::new::<TallyV2>("mid_b").key(&["key"]))
+        .require_hold()
+        .step(2, Step::add_column("mid_a", "extra"))
+        .step(2, Step::add_column("mid_b", "extra"))
+        .build()
+        .unwrap();
+    let (blocker, migrator, watcher) = (
+        maker.database().unwrap(),
+        maker.database().unwrap(),
+        maker.database().unwrap(),
+    );
+    let reading = Barrier::new(2);
+    let release = Barrier::new(2);
+    let runs = AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    let (written, written_at, migrated_at) = std::thread::scope(|scope| {
+        let (reading, release) = (&reading, &release);
+        scope.spawn(move || {
+            blocker
+                .read(|tx| {
+                    tx.query("SELECT count(*) FROM mid_b", &[])?;
+                    reading.wait();
+                    release.wait();
+                    Ok::<_, Error>(())
+                })
+                .unwrap();
+        });
+        reading.wait();
+        let migration = scope.spawn(move || {
+            drop(Store::with_database(migrator, &v2).expect("the migration finishes"));
+            started.elapsed()
+        });
+        // The migration has altered mid_a once it waits on mid_b.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiting = watcher
+                .read_one(
+                    "SELECT count(*) FROM pg_locks WHERE NOT granted \
+                     AND relation = 'mid_b'::regclass",
+                    &[],
+                )
+                .unwrap()[0]
+                .int(0)
+                .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the migration never reached mid_b"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let write = scope.spawn(|| {
+            let result = writer.write(|tx| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                tx.hold(&[&first])?;
+                tx.put(&first, &tally("y", 2))
+            });
+            (
+                result.map_err(|error| (error.kind(), error.to_string())),
+                started.elapsed(),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release.wait();
+        let (written, written_at) = write.join().unwrap();
+        (written, written_at, migration.join().unwrap())
+    });
+    assert!(
+        matches!(written, Err((ErrorKind::SchemaNewer, _)))
+            || (written.is_ok() && written_at < migrated_at),
+        "a write of version 1 committed after the migration to version 2: {written:?} at \
+         {written_at:?}, the migration at {migrated_at:?}"
+    );
+    // The migration took the counters before its first step, so the writer waited on them and
+    // was refused at once: no deadlock ran it again.
+    assert!(
+        matches!(written, Err((ErrorKind::SchemaNewer, _))),
+        "{written:?}"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the write ran once");
+}
+
+/// A write while a migration runs a step: refused, or kept. On SQLite the write waits for the
+/// whole migration, its write lock taken at BEGIN, and finds the new version.
+pub fn a_write_beside_a_running_migration_is_refused_or_kept(maker: &dyn Maker) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let old = tallies("live_copy");
+    let writer = maker.store(&named("live_copy", 1, &[&old])).unwrap();
+    writer.write(|tx| tx.put(&old, &tally("x", 1))).unwrap();
+    let running = Arc::new(Barrier::new(2));
+    let once = Arc::new(AtomicBool::new(false));
+    let convert = {
+        let (running, once) = (Arc::clone(&running), Arc::clone(&once));
+        move |value| {
+            if !once.swap(true, Ordering::SeqCst) {
+                running.wait();
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            Ok(value)
+        }
+    };
+    let new = Table::new::<TallyV2>("live_copy").key(&["key"]);
+    let v2 = RecordSchema::builder("live_copy", 2)
+        .table(&new)
+        .step(2, Step::copy(&old, "live_copy", convert))
+        .build()
+        .unwrap();
+    let migrator = maker.database().unwrap();
+    let started = std::time::Instant::now();
+    let (written, written_at, migrated_at, store) = std::thread::scope(|scope| {
+        let migration = scope.spawn(move || {
+            let store = Store::with_database(migrator, &v2).expect("the migration finishes");
+            (store, started.elapsed())
+        });
+        running.wait();
+        let result = writer.write(|tx| {
+            tx.hold(&[&old])?;
+            tx.put(&old, &tally("y", 2))
+        });
+        let written_at = started.elapsed();
+        let (store, migrated_at) = migration.join().unwrap();
+        (
+            result.map_err(|error| error.kind()),
+            written_at,
+            migrated_at,
+            store,
+        )
+    });
+    let kept = store.read(|tx| tx.get(&new, &[text("y")])).unwrap();
+    match written {
+        Ok(_) => assert!(kept.is_some(), "a write of version 1 was lost to the copy"),
+        Err(kind) => assert_eq!(kind, ErrorKind::SchemaNewer),
+    }
+    if store.database().unwrap().dialect() == coqui_db::Dialect::Sqlite {
+        assert_eq!(written, Err(ErrorKind::SchemaNewer));
+        assert!(
+            written_at >= migrated_at,
+            "{written_at:?} before {migrated_at:?}"
+        );
+    }
+}
+
+/// A migration while a transaction holds: neither deadlocks, and the held write commits before
+/// the migration does or is refused.
+pub fn a_migration_beside_a_hold_waits_or_refuses(maker: &dyn Maker) {
+    for read_first in [false, true] {
+        let name = if read_first {
+            "beside_read"
+        } else {
+            "beside_hold"
+        };
+        let old = Table::new::<Tally>(name).key(&["key"]);
+        let a = maker.store(&named(name, 1, &[&old])).unwrap();
+        a.write(|tx| tx.put(&old, &tally("x", 1))).unwrap();
+        let v2 = RecordSchema::builder(name, 2)
+            .table(&Table::new::<TallyV2>(name).key(&["key"]))
+            .step(2, Step::add_column(name, "extra"))
+            .build()
+            .unwrap();
+        let held = Barrier::new(2);
+        let migrator = maker.database().unwrap();
+        let started = std::time::Instant::now();
+        let (written, written_at, migrated_at) = std::thread::scope(|scope| {
+            let held = &held;
+            let writer = scope.spawn(|| {
+                let result = a.write(|tx| {
+                    tx.hold(&[&old])?;
+                    if read_first {
+                        tx.get(&old, &[text("x")])?;
+                    }
+                    held.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    tx.put(&old, &tally("y", 2))
+                });
+                (result.map_err(|error| error.kind()), started.elapsed())
+            });
+            let v2 = &v2;
+            let migration = scope.spawn(move || {
+                held.wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                drop(Store::with_database(migrator, v2).expect("the migration finishes"));
+                started.elapsed()
+            });
+            let (written, written_at) = writer.join().unwrap();
+            (written, written_at, migration.join().unwrap())
+        });
+        match written {
+            Ok(_) => assert!(
+                migrated_at >= written_at,
+                "read first {read_first}: the write committed after the migration"
+            ),
+            Err(kind) => assert_eq!(kind, ErrorKind::SchemaNewer, "read first {read_first}"),
+        }
+        assert!(migrated_at < std::time::Duration::from_secs(5));
+    }
+}
+
+fn claim_schema() -> (RecordSchema, Table<Brief>, Table<BriefLease>) {
+    let briefs = Table::new::<Brief>("claimed_briefs").key(&["id"]);
+    let leases = Table::new::<BriefLease>("claimed_leases").key(&["brief"]);
+    let schema = RecordSchema::builder("claimed", 1)
+        .table(&briefs)
+        .table(&leases)
+        .require_hold()
+        .build()
+        .unwrap();
+    (schema, briefs, leases)
+}
+
+/// A claim (hold, read the lease and the brief, decide, write both) from two connections: one
+/// claim a round, and no error reaches a caller.
+pub fn a_held_claim_from_two_connections_has_one_winner(maker: &dyn Maker) {
+    let (schema, briefs, leases) = claim_schema();
+    let stores = [maker.store(&schema).unwrap(), maker.store(&schema).unwrap()];
+    let errors = AtomicUsize::new(0);
+    for round in 0..200 {
+        stores[0]
+            .write(|tx| {
+                tx.hold(&[&briefs, &leases])?;
+                tx.put(
+                    &briefs,
+                    &Brief {
+                        id: "b".into(),
+                        state: "new".into(),
+                    },
+                )?;
+                tx.delete(&leases, &[text("b")])?;
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let meet = Barrier::new(2);
+        let claimed: Vec<bool> = std::thread::scope(|scope| {
+            let claimers: Vec<_> = stores
+                .iter()
+                .enumerate()
+                .map(|(side, store)| {
+                    let (briefs, leases, meet, errors) = (&briefs, &leases, &meet, &errors);
+                    scope.spawn(move || {
+                        meet.wait();
+                        let result = store.write(|tx| {
+                            tx.hold(&[briefs, leases])?;
+                            let now = tx.now()?;
+                            let lease = tx.get(leases, &[text("b")])?;
+                            let brief = tx.get(briefs, &[text("b")])?;
+                            let free = lease.is_none_or(|lease| lease.row.expires < now)
+                                && brief.is_some_and(|brief| brief.row.state == "new");
+                            if round % 2 == side {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            if !free {
+                                return Ok::<_, Error>(false);
+                            }
+                            tx.put(
+                                leases,
+                                &BriefLease {
+                                    brief: "b".into(),
+                                    holder: format!("side{side}"),
+                                    expires: moved(now, 60_000_000_000),
+                                },
+                            )?;
+                            tx.update_where(
+                                briefs,
+                                &Filter::eq("id", "b"),
+                                &[("state", Expr::value("leased"))],
+                            )?;
+                            Ok(true)
+                        });
+                        result.unwrap_or_else(|error| {
+                            eprintln!("round {round}, side {side}: {error}");
+                            errors.fetch_add(1, Ordering::SeqCst);
+                            false
+                        })
+                    })
+                })
+                .collect();
+            claimers
+                .into_iter()
+                .map(|claimer| claimer.join().unwrap())
+                .collect()
+        });
+        assert_eq!(
+            claimed.iter().filter(|claimed| **claimed).count(),
+            1,
+            "round {round}: {claimed:?}"
+        );
+    }
+    assert_eq!(
+        errors.load(Ordering::SeqCst),
+        0,
+        "no error reached a caller"
+    );
+}
+
+/// On SQLite a write transaction holds the write lock from BEGIN: another connection's write
+/// waits even while the first has sent no statement.
+pub fn a_sqlite_write_holds_the_lock_from_begin(maker: &dyn Maker) {
+    let (schema, ..) = claim_schema();
+    let store = maker.store(&schema).unwrap();
+    let other = maker.database().unwrap();
+    let meet = Barrier::new(2);
+    let waited = std::thread::scope(|scope| {
+        let meet = &meet;
+        scope.spawn(|| {
+            store
+                .write(|_tx| {
+                    meet.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    Ok::<_, Error>(())
+                })
+                .unwrap();
+        });
+        let other = &other;
+        scope
+            .spawn(move || {
+                meet.wait();
+                let started = std::time::Instant::now();
+                other
+                    .write(|tx| tx.batch("CREATE TABLE IF NOT EXISTS lock_probe (x INTEGER)"))
+                    .unwrap();
+                started.elapsed()
+            })
+            .join()
+            .unwrap()
+    });
+    assert!(
+        waited >= std::time::Duration::from_millis(250),
+        "{waited:?}"
+    );
+}
+
+/// The clock a transaction reads after waiting on another's hold is the time after the wait,
+/// once per transaction, and `Expr::now` writes it.
+pub fn now_after_a_hold_wait_is_the_later_instant(maker: &dyn Maker) {
+    let (store, table) = due_store(maker, false);
+    let other = maker.store(&named("expiring", 1, &[&table])).unwrap();
+    store
+        .write(|tx| tx.put(&table, &lease("k", at(1_000, 0))))
+        .unwrap();
+    let held = Barrier::new(2);
+    let (first, second) = std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            store
+                .write(|tx| {
+                    tx.hold(&[&table])?;
+                    let first = tx.now()?;
+                    held.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    Ok::<_, Error>(first)
+                })
+                .unwrap()
+        });
+        let waiter = scope.spawn(|| {
+            held.wait();
+            other
+                .write(|tx| {
+                    tx.hold(&[&table])?;
+                    let second = tx.now()?;
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    assert_eq!(tx.now()?, second, "one instant per transaction");
+                    tx.update_where(&table, &Filter::all(), &[("expires", Expr::now())])?;
+                    let stored = tx.get(&table, &[text("k")])?.unwrap().row.expires;
+                    assert_eq!(stored, second, "Expr::now writes tx.now");
+                    Ok::<_, Error>(second)
+                })
+                .unwrap()
+        });
+        (holder.join().unwrap(), waiter.join().unwrap())
+    });
+    let gap = nanos_between(first, second);
+    assert!(gap >= 190_000_000, "{gap} ns");
+}
+
+/// SQLite's plans for the forms the store writes for `expires < Expr::now()`.
+pub fn a_sqlite_expr_now_comparison_uses_the_column_index(maker: &dyn Maker) {
+    let (store, _table) = due_store(maker, false);
+    let spec = plan(
+        store.database().unwrap(),
+        "DELETE FROM \"expiring\" WHERE (\"expires\", \"expires_nsec\") < (1700000000, 5)",
+    );
+    assert!(spec.contains("INDEX"), "{spec}");
+    drop(store);
+    forget(maker, "expiring", "expiring");
+    let (store, _table) = due_store(maker, true);
+    let native = plan(
+        store.database().unwrap(),
+        "DELETE FROM \"expiring\" WHERE \"expires\" < 1700000000000000",
+    );
+    assert!(native.contains("INDEX"), "{native}");
 }

@@ -117,6 +117,17 @@ on_each_store!(
     an_expr_now_sweep_removes_only_what_is_due,
     expr_now_is_the_transaction_clock_for_every_row,
     instant_arithmetic_keeps_nanoseconds_and_refuses_reals,
+    take_answers_rows_in_the_order_given,
+    hold_itself_refuses_a_schema_a_newer_build_migrated,
+    counters_carry_their_schema_version_and_an_older_database_gains_it,
+    a_write_beside_a_running_migration_is_refused_or_kept,
+    a_migration_beside_a_hold_waits_or_refuses,
+    a_held_claim_from_two_connections_has_one_winner,
+    now_after_a_hold_wait_is_the_later_instant,
+    two_increments_answer_every_number_once,
+    two_takes_share_the_mail_and_never_take_one_twice,
+    a_held_count_then_insert_keeps_its_cap,
+    two_held_elections_have_one_winner,
 );
 
 #[test]
@@ -124,8 +135,8 @@ fn unique_build_refusals() {
     support::records::unique_build_refusals();
 }
 
-/// Runs each named test of the suite on PostgreSQL only: two connections racing, which SQLite's
-/// one writer never lets cross, and PostgreSQL's own plans.
+/// Runs each named test of the suite on PostgreSQL only: interleavings SQLite's one writer never
+/// lets happen, and PostgreSQL's own plans and catalogs.
 macro_rules! on_postgres {
     ($($name:ident),* $(,)?) => {$(
         #[cfg(feature = "testing")]
@@ -141,12 +152,9 @@ macro_rules! on_postgres {
 
 on_postgres!(
     an_expr_now_comparison_uses_the_column_index,
-    two_increments_answer_every_number_once,
-    two_takes_share_the_mail_and_never_take_one_twice,
-    a_held_count_then_insert_keeps_its_cap,
-    two_held_elections_have_one_winner,
     a_held_recover_never_wipes_a_lease_handed_over,
     writers_that_hold_what_they_write_never_deadlock,
+    a_write_between_a_migrations_alter_and_its_commit_is_refused,
 );
 
 /// Runs each named test of the suite on SQLite only: PostgreSQL's columns are typed, so a
@@ -167,6 +175,8 @@ on_sqlite!(
     a_real_in_an_instant_column_is_refused_outside_a_copy,
     a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy,
     an_integer_is_read_as_microseconds_only_with_its_range_check,
+    a_sqlite_write_holds_the_lock_from_begin,
+    a_sqlite_expr_now_comparison_uses_the_column_index,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.
