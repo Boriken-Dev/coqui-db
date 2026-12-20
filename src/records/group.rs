@@ -1,0 +1,467 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A grouped read of one table, checked: the rows with the expressions a grouping names, the
+//! groups with each aggregate as a column of their own, and the answer over those columns.
+//! Pure: a query in, its levels out, so the text of each is written by name and a `GROUP BY`
+//! never repeats an expression (PostgreSQL tells `$1` from `$5`, and reads a name as an input
+//! column before an output one).
+
+#![cfg_attr(
+    not(any(feature = "sqlite", feature = "postgres")),
+    allow(dead_code, reason = "only a store runs a query")
+)]
+
+use super::expr::{self, Aggregate, Kind, Lowered, Term};
+use super::filter::{Filter, Node};
+use super::order::{By, Order, Sortable};
+use super::query::{Output, Select};
+use super::table::{Column, ColumnKind, Def, REVISION};
+use crate::dialect::Dialect;
+use crate::error::{Error, Result};
+
+/// A grouped read, as three levels: rows, groups and the answer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Grouped {
+    /// The table with the named expressions the grouping computes per row, as columns.
+    pub(crate) rows: Def,
+    /// Those expressions, by name.
+    pub(crate) computed: Vec<(String, Term)>,
+    /// The columns of `rows` the groups are made by; none for one group of every row.
+    pub(crate) keys: Vec<String>,
+    /// Each aggregate, the column of the groups it is answered in.
+    pub(crate) lifted: Vec<Lifted>,
+    /// The groups as the answer reads them: the keys, then the aggregates; keyed by the keys.
+    pub(crate) answer: Def,
+    /// What the answer holds, each over `answer`'s columns, by name.
+    pub(crate) items: Vec<(String, Term)>,
+    pub(crate) having: Option<Filter>,
+    pub(crate) order: Option<Order>,
+    pub(crate) outputs: Vec<Output>,
+}
+
+/// An aggregate answered as a column of the groups.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Lifted {
+    pub(crate) name: String,
+    pub(crate) aggregate: Aggregate,
+    /// What it is of, a term over the rows; none for `count()`.
+    pub(crate) of: Option<Term>,
+    pub(crate) kind: ColumnKind,
+}
+
+/// The prefix of the name of an aggregate's column the caller did not name. The crate's own
+/// prefix, which no column of a table may take.
+const LIFTED: &str = "coqui_db_a";
+
+fn refused(def: &Def, reason: impl core::fmt::Display) -> Error {
+    Error::usage(format!("table {}: {reason}", def.name))
+}
+
+/// Whether `term` holds an aggregate.
+pub(crate) fn has_aggregate(term: &Term) -> bool {
+    let mut found = false;
+    term.visit(&mut |term| found |= matches!(term, Term::Aggregate(..)));
+    found
+}
+
+fn node_has_aggregate(node: &Node) -> bool {
+    match node {
+        Node::Expr(_, left, right) => has_aggregate(left) || has_aggregate(right),
+        Node::Not(inner) => node_has_aggregate(inner),
+        Node::And(left, right) | Node::Or(left, right) => {
+            node_has_aggregate(left) || node_has_aggregate(right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a read of one table is grouped: it names a grouping, or answers or filters by an
+/// aggregate.
+pub(crate) fn is_grouped(select: &Select) -> bool {
+    select.group.is_some()
+        || select.having.is_some()
+        || select
+            .exprs
+            .iter()
+            .flatten()
+            .any(|expr| has_aggregate(&expr.0))
+}
+
+/// The levels of a grouped read of `def`, checked before anything is sent to a store of
+/// `dialect`, in `order` when it has one.
+pub(crate) fn grouped(
+    select: &Select,
+    def: &Def,
+    order: Option<&Order>,
+    dialect: Option<Dialect>,
+) -> Result<Grouped> {
+    let having_aggregates = select
+        .having
+        .as_ref()
+        .is_some_and(|having| node_has_aggregate(&having.0));
+    let item_aggregates = select
+        .exprs
+        .iter()
+        .flatten()
+        .any(|expr| has_aggregate(&expr.0));
+    if select.group.is_none() && !having_aggregates && !item_aggregates {
+        return Err(refused(
+            def,
+            "having filters groups: a query with no group_by and no aggregate is filtered with \
+             filter",
+        ));
+    }
+    if select.distinct {
+        return Err(refused(
+            def,
+            "a grouped query answers each group once, and takes no distinct",
+        ));
+    }
+    let items = select.items(def);
+    let keys = select.group.clone().unwrap_or_default();
+    for (index, key) in keys.iter().enumerate() {
+        if keys[..index].contains(key) {
+            return Err(refused(def, format!("group_by names {key} twice")));
+        }
+    }
+    // A named item whose name is a column of the table would shadow it.
+    for (name, term) in &items {
+        if matches!(term, Term::Named(..)) && is_table_column(def, name) {
+            return Err(refused(
+                def,
+                format!("a selected expression is named {name}, a column of the table"),
+            ));
+        }
+    }
+    let mut rows = def.clone();
+    let mut computed = Vec::new();
+    for key in &keys {
+        if is_table_column(def, key) {
+            if expr::kind_of(super::filter::column_kind(def, key)?).is_none() {
+                return Err(refused(def, format!("nested column {key} makes no group")));
+            }
+            continue;
+        }
+        let named = items.iter().find_map(|(name, term)| match term {
+            Term::Named(inner, _) if name == key => Some(&**inner),
+            _ => None,
+        });
+        let Some(inner) = named else {
+            return Err(refused(
+                def,
+                format!(
+                    "group_by names {key}, which is neither a column of the table nor a \
+                     selected expression named so"
+                ),
+            ));
+        };
+        if has_aggregate(inner) {
+            return Err(refused(
+                def,
+                format!("group_by names {key}, an aggregate: a group is made by row values"),
+            ));
+        }
+        let (lowered, nullable) = expr::check_output(def, inner)?;
+        if lowered.kind() == Kind::Instant {
+            return Err(refused(
+                def,
+                format!("group_by names {key}, an instant expression: group by an instant column"),
+            ));
+        }
+        rows.columns
+            .push(made(key, expr::output_kind(&lowered), nullable));
+        computed.push((key.clone(), inner.clone()));
+    }
+    let mut lifter = Lifter {
+        rows: &rows,
+        lifted: Vec::new(),
+    };
+    let mut lifted_items = Vec::with_capacity(items.len());
+    for (name, term) in &items {
+        let term = match term {
+            // A computed key is answered as the groups' column.
+            Term::Named(_, named) if computed.iter().any(|(key, _)| key == named) => {
+                Term::Column(named.clone())
+            }
+            Term::Named(inner, named) if matches!(**inner, Term::Aggregate(..)) => {
+                Term::Named(Box::new(lifter.lift(inner, Some(named))?), named.clone())
+            }
+            term => lifter.lift(term, None)?,
+        };
+        lifted_items.push((name.clone(), term));
+    }
+    let having = match &select.having {
+        Some(having) => Some(Filter(lifter.lift_node(&having.0)?)),
+        None => None,
+    };
+    let order = match order {
+        Some(order) => Some(lifter.lift_order(order)?),
+        None => None,
+    };
+    let lifted = lifter.lifted;
+    let mut answer = Def {
+        name: def.name.clone(),
+        columns: Vec::with_capacity(keys.len() + lifted.len()),
+        key: (0..keys.len()).collect(),
+        indexes: Vec::new(),
+        groups: Vec::new(),
+        uniques: Vec::new(),
+    };
+    for key in &keys {
+        let column = match rows.position(key) {
+            Some(index) => rows.columns[index].clone(),
+            None => made(REVISION, ColumnKind::Int, false),
+        };
+        answer.columns.push(column);
+    }
+    for lift in &lifted {
+        if answer.position(&lift.name).is_some() {
+            return Err(refused(
+                def,
+                format!(
+                    "an aggregate is named {}, a column the groups are made by",
+                    lift.name
+                ),
+            ));
+        }
+        let nullable = lift.nullable(&rows, !keys.is_empty())?;
+        answer.columns.push(made(&lift.name, lift.kind, nullable));
+    }
+    let mut outputs = Vec::with_capacity(lifted_items.len());
+    for (name, term) in &lifted_items {
+        ungrouped_term(term, &answer, def)?;
+        let (lowered, nullable) = expr::check_output(&answer, term)?;
+        if outputs.iter().any(|output: &Output| output.name == *name) {
+            return Err(refused(def, format!("a query answers column {name} twice")));
+        }
+        outputs.push(Output {
+            kind: expr::output_kind(&lowered),
+            empty: nullable.then(|| name.clone()),
+            name: name.clone(),
+        });
+    }
+    if outputs.is_empty() {
+        return Err(refused(def, "a query answers no column"));
+    }
+    if let Some(having) = &having {
+        ungrouped_node(&having.0, &answer, def)?;
+        having.check(&answer, dialect)?;
+    }
+    if let Some(order) = &order {
+        for key in &order.keys {
+            match &key.by {
+                By::Column(name) => ungrouped_name(name, &answer, def)?,
+                By::Expr(Sortable(term)) => ungrouped_term(term, &answer, def)?,
+            }
+        }
+        order.check(&answer)?;
+    }
+    Ok(Grouped {
+        rows,
+        computed,
+        keys,
+        lifted,
+        answer,
+        items: lifted_items,
+        having,
+        order,
+        outputs,
+    })
+}
+
+/// Whether `name` is a column of `def`, the revision included.
+fn is_table_column(def: &Def, name: &str) -> bool {
+    name == REVISION || def.position(name).is_some()
+}
+
+/// A column a level of a query makes, of `kind`.
+fn made(name: &str, kind: ColumnKind, nullable: bool) -> Column {
+    Column {
+        name: name.to_owned(),
+        key: name.to_owned(),
+        kind,
+        nullable,
+        optional: nullable,
+        default: None,
+        in_model: true,
+        assigned: false,
+        group: None,
+        nested: None,
+    }
+}
+
+/// Refuses a column of the table `def` that the groups `answer` do not hold.
+fn ungrouped_name(name: &str, answer: &Def, def: &Def) -> Result<()> {
+    if answer.position(name).is_none() && is_table_column(def, name) {
+        return Err(refused(
+            def,
+            format!("column {name} is neither grouped nor inside an aggregate"),
+        ));
+    }
+    Ok(())
+}
+
+fn ungrouped_term(term: &Term, answer: &Def, def: &Def) -> Result<()> {
+    let mut result = Ok(());
+    term.visit(&mut |term| {
+        if let (Term::Column(name), Ok(())) = (term, &result) {
+            result = ungrouped_name(name, answer, def);
+        }
+    });
+    result
+}
+
+fn ungrouped_node(node: &Node, answer: &Def, def: &Def) -> Result<()> {
+    match node {
+        Node::Compare(column, ..)
+        | Node::In(column, _)
+        | Node::IsNull(column)
+        | Node::NotNull(column)
+        | Node::Prefix(column, _)
+        | Node::InSelect(column, ..) => ungrouped_name(column, answer, def),
+        Node::InQuery(columns, _) => columns
+            .iter()
+            .try_for_each(|column| ungrouped_name(column, answer, def)),
+        Node::Expr(_, left, right) => {
+            ungrouped_term(left, answer, def)?;
+            ungrouped_term(right, answer, def)
+        }
+        Node::Past(cursor) => cursor.order.keys.iter().try_for_each(|key| match &key.by {
+            By::Column(name) => ungrouped_name(name, answer, def),
+            By::Expr(Sortable(term)) => ungrouped_term(term, answer, def),
+        }),
+        Node::Not(inner) => ungrouped_node(inner, answer, def),
+        Node::And(left, right) | Node::Or(left, right) => {
+            ungrouped_node(left, answer, def)?;
+            ungrouped_node(right, answer, def)
+        }
+        Node::All => Ok(()),
+    }
+}
+
+/// Puts each aggregate of a query in a column of the groups, an aggregate written twice in one.
+struct Lifter<'a> {
+    rows: &'a Def,
+    lifted: Vec<Lifted>,
+}
+
+impl Lifter<'_> {
+    /// `term` with each aggregate in it the column that answers it; `named` names the column
+    /// of an aggregate standing alone.
+    fn lift(&mut self, term: &Term, named: Option<&str>) -> Result<Term> {
+        Ok(match term {
+            Term::Aggregate(aggregate, of) => {
+                if of.as_deref().is_some_and(has_aggregate) {
+                    return Err(refused(
+                        self.rows,
+                        "an aggregate is never inside an aggregate",
+                    ));
+                }
+                let of = of.as_deref().cloned();
+                if let Some(found) = self
+                    .lifted
+                    .iter()
+                    .find(|lift| lift.aggregate == *aggregate && lift.of == of)
+                {
+                    return Ok(Term::Column(found.name.clone()));
+                }
+                let kind = aggregate_kind(self.rows, *aggregate, of.as_ref())?;
+                let taken = |name: &str| self.lifted.iter().any(|lift| lift.name == name);
+                let name = match named {
+                    Some(name) if !taken(name) => name.to_owned(),
+                    _ => format!("{LIFTED}{}", self.lifted.len() + 1),
+                };
+                self.lifted.push(Lifted {
+                    name: name.clone(),
+                    aggregate: *aggregate,
+                    of,
+                    kind,
+                });
+                Term::Column(name)
+            }
+            other => other.map(&mut |inner| self.lift(inner, None))?,
+        })
+    }
+
+    fn lift_node(&mut self, node: &Node) -> Result<Node> {
+        Ok(match node {
+            Node::Expr(op, left, right) => {
+                Node::Expr(*op, self.lift(left, None)?, self.lift(right, None)?)
+            }
+            Node::Not(inner) => Node::Not(Box::new(self.lift_node(inner)?)),
+            Node::And(left, right) => Node::And(
+                Box::new(self.lift_node(left)?),
+                Box::new(self.lift_node(right)?),
+            ),
+            Node::Or(left, right) => Node::Or(
+                Box::new(self.lift_node(left)?),
+                Box::new(self.lift_node(right)?),
+            ),
+            other => other.clone(),
+        })
+    }
+
+    fn lift_order(&mut self, order: &Order) -> Result<Order> {
+        let mut lifted = order.clone();
+        for key in &mut lifted.keys {
+            if let By::Expr(Sortable(term)) = &key.by {
+                key.by = match self.lift(term, None)? {
+                    Term::Column(name) => By::Column(name),
+                    term => By::Expr(Sortable(term)),
+                };
+            }
+        }
+        Ok(lifted)
+    }
+}
+
+impl Lifted {
+    /// Whether the aggregate may be empty: every one but a count over no row of a query
+    /// with no grouping, or over rows whose values are all empty.
+    fn nullable(&self, rows: &Def, grouped: bool) -> Result<bool> {
+        if matches!(self.aggregate, Aggregate::Count | Aggregate::CountDistinct) {
+            return Ok(false);
+        }
+        let of_nullable = match &self.of {
+            Some(of) => expr::check_output(rows, of)?.1,
+            None => false,
+        };
+        Ok(of_nullable || !grouped)
+    }
+}
+
+/// The kind of the column answering `aggregate` of `of`, a term over `rows`.
+fn aggregate_kind(rows: &Def, aggregate: Aggregate, of: Option<&Term>) -> Result<ColumnKind> {
+    let name = aggregate.name();
+    let Some(of) = of else {
+        return Ok(ColumnKind::Int);
+    };
+    let (lowered, _) = expr::check_output(rows, of)?;
+    let kind = lowered.kind();
+    let refuse = |why: &str| Err(refused(rows, format!("{name} {why}, not {kind:?}")));
+    match aggregate {
+        Aggregate::Count | Aggregate::CountDistinct => Ok(ColumnKind::Int),
+        Aggregate::Min | Aggregate::Max => match kind {
+            Kind::Bool => refuse("takes a value with an order"),
+            Kind::Instant => Ok(match lowered {
+                Lowered::Column(_, ColumnKind::Timestamp) => ColumnKind::Timestamp,
+                _ => ColumnKind::TimeSpec,
+            }),
+            _ => Ok(expr::output_kind(&lowered)),
+        },
+        Aggregate::Avg => match kind {
+            Kind::Int | Kind::Real => Ok(ColumnKind::Real),
+            Kind::Instant => refuse(
+                "takes numbers, and a number of nanoseconds since 1970 is not exact as a real",
+            ),
+            _ => refuse("takes numbers"),
+        },
+        Aggregate::Sum => match kind {
+            Kind::Int => Ok(ColumnKind::Int),
+            Kind::Real => Ok(ColumnKind::Real),
+            _ => refuse("takes numbers"),
+        },
+    }
+}

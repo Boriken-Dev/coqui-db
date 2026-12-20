@@ -15,6 +15,7 @@ mod clause;
 mod expr;
 mod filter;
 mod flat;
+mod group;
 mod instant;
 mod order;
 mod plan;

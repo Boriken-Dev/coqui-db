@@ -433,6 +433,8 @@ impl<'a> RecordTx<'a> {
                 if select.name == def.name
                     && select.columns.is_none()
                     && select.exprs.is_none()
+                    && select.group.is_none()
+                    && select.having.is_none()
                     && !select.distinct =>
             {
                 select

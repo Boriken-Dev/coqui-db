@@ -63,6 +63,81 @@ pub(crate) enum Term {
     Coalesce(Box<Term>, Box<Term>),
     /// An expression answered under a name of the caller's.
     Named(Box<Term>, String),
+    /// An aggregate of a group's rows, of a term over them (none for `count()`).
+    Aggregate(Aggregate, Option<Box<Term>>),
+}
+
+/// What an aggregate computes over a group's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Aggregate {
+    Count,
+    CountDistinct,
+    Min,
+    Max,
+    Avg,
+    Sum,
+}
+
+impl Aggregate {
+    /// Its name, as [`Expr`] makes it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::CountDistinct => "count_distinct",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Avg => "avg",
+            Self::Sum => "sum",
+        }
+    }
+}
+
+impl Term {
+    /// Calls `visit` on this term and each term inside it.
+    pub(crate) fn visit(&self, visit: &mut dyn FnMut(&Term)) {
+        visit(self);
+        match self {
+            Self::Add(left, right)
+            | Self::Sub(left, right)
+            | Self::Mul(left, right)
+            | Self::Div(left, right)
+            | Self::Least(left, right)
+            | Self::Coalesce(left, right) => {
+                left.visit(visit);
+                right.visit(visit);
+            }
+            Self::Floor(inner) | Self::ByteLength(inner) | Self::Named(inner, _) => {
+                inner.visit(visit);
+            }
+            Self::Aggregate(_, Some(inner)) => inner.visit(visit),
+            Self::Column(_)
+            | Self::Value(_)
+            | Self::Null
+            | Self::Duration(_)
+            | Self::Now
+            | Self::Aggregate(_, None) => {}
+        }
+    }
+
+    /// This term with each term directly inside it made by `make`.
+    pub(crate) fn map(&self, make: &mut dyn FnMut(&Term) -> Result<Term>) -> Result<Term> {
+        let mut boxed = |term: &Term| make(term).map(Box::new);
+        Ok(match self {
+            Self::Add(left, right) => Self::Add(boxed(left)?, boxed(right)?),
+            Self::Sub(left, right) => Self::Sub(boxed(left)?, boxed(right)?),
+            Self::Mul(left, right) => Self::Mul(boxed(left)?, boxed(right)?),
+            Self::Div(left, right) => Self::Div(boxed(left)?, boxed(right)?),
+            Self::Least(left, right) => Self::Least(boxed(left)?, boxed(right)?),
+            Self::Coalesce(left, right) => Self::Coalesce(boxed(left)?, boxed(right)?),
+            Self::Floor(inner) => Self::Floor(boxed(inner)?),
+            Self::ByteLength(inner) => Self::ByteLength(boxed(inner)?),
+            Self::Named(inner, name) => Self::Named(boxed(inner)?, name.clone()),
+            Self::Aggregate(aggregate, Some(inner)) => {
+                Self::Aggregate(*aggregate, Some(boxed(inner)?))
+            }
+            leaf => leaf.clone(),
+        })
+    }
 }
 
 impl Expr {
@@ -162,6 +237,53 @@ impl Expr {
     /// order and a grouping name it by. Elsewhere the name changes nothing.
     pub fn named(self, name: &str) -> Self {
         Self(Term::Named(Box::new(self.0), name.to_owned()))
+    }
+
+    fn aggregate(aggregate: Aggregate, of: Option<Expr>) -> Self {
+        Self(Term::Aggregate(aggregate, of.map(|of| Box::new(of.0))))
+    }
+
+    /// How many rows a group holds: an integer, never empty.
+    ///
+    /// This and the other aggregates stand only in [`Query::select`](super::Query::select) and
+    /// [`Query::having`](super::Query::having) (and in a grouped query's order); anywhere else
+    /// they are `Usage`. A query answering one makes its rows groups: those of
+    /// [`Query::group_by`](super::Query::group_by), or one group of every row the filter keeps.
+    pub fn count() -> Self {
+        Self::aggregate(Aggregate::Count, None)
+    }
+
+    /// How many different values `of` takes over a group's rows, empty values left out: an
+    /// integer, never empty.
+    pub fn count_distinct(of: Expr) -> Self {
+        Self::aggregate(Aggregate::CountDistinct, Some(of))
+    }
+
+    /// The least value of `of` over a group's rows, empty values left out, in the order
+    /// [`Order`](super::Order) sorts by (text and bytes by their bytes, an instant to the
+    /// nanosecond, a time spec's seconds and nanoseconds compared together): of `of`'s kind, a
+    /// boolean refused. Empty when every value is, and over no row of a query with no grouping.
+    pub fn min(of: Expr) -> Self {
+        Self::aggregate(Aggregate::Min, Some(of))
+    }
+
+    /// The greatest value of `of` over a group's rows: as [`min`](Self::min) otherwise.
+    pub fn max(of: Expr) -> Self {
+        Self::aggregate(Aggregate::Max, Some(of))
+    }
+
+    /// The mean of the numbers `of` takes over a group's rows, empty values left out: a number.
+    /// An instant is refused, since its nanoseconds since 1970 are not exact as a real number.
+    /// Empty as [`min`](Self::min) is.
+    pub fn avg(of: Expr) -> Self {
+        Self::aggregate(Aggregate::Avg, Some(of))
+    }
+
+    /// The sum of the numbers `of` takes over a group's rows, empty values left out: an integer
+    /// of integers, else a number. A sum of integers past 64 bits is an error on every store.
+    /// Empty as [`min`](Self::min) is.
+    pub fn sum(of: Expr) -> Self {
+        Self::aggregate(Aggregate::Sum, Some(of))
     }
 
     fn compare(self, op: Op, other: Expr) -> Filter {
@@ -334,6 +456,18 @@ fn lower(def: &Def, term: &Term) -> Result<Checked> {
             arith(def, add, lower(def, left)?, lower(def, right)?)?
         }
         Term::Named(inner, _) => lower(def, inner)?,
+        // A grouped query answers each aggregate as a column before its expressions are
+        // lowered, so one met here stands where no group is.
+        Term::Aggregate(aggregate, _) => {
+            return Err(refused(
+                def,
+                format!(
+                    "{} is an aggregate, which stands only in a query's select, having or a \
+                     grouped query's order, and never inside another aggregate",
+                    aggregate.name()
+                ),
+            ));
+        }
         Term::Mul(left, right) | Term::Div(left, right) => {
             let div = matches!(term, Term::Div(..));
             product(def, div, lower(def, left)?, lower(def, right)?)?
@@ -603,22 +737,12 @@ pub(crate) fn check_set(
 /// `term` as a key to sort by, and whether it may be empty: it reads a column, since a
 /// constant orders nothing.
 pub(crate) fn check_order(def: &Def, term: &Term) -> Result<(Lowered, bool)> {
-    fn reads_column(term: &Term) -> bool {
-        match term {
-            Term::Column(_) => true,
-            Term::Add(left, right)
-            | Term::Sub(left, right)
-            | Term::Mul(left, right)
-            | Term::Div(left, right)
-            | Term::Least(left, right)
-            | Term::Coalesce(left, right) => reads_column(left) || reads_column(right),
-            Term::Floor(inner) | Term::ByteLength(inner) | Term::Named(inner, _) => {
-                reads_column(inner)
-            }
-            Term::Value(_) | Term::Null | Term::Duration(_) | Term::Now => false,
-        }
-    }
-    if !reads_column(term) {
+    // An aggregate reads its group's rows; out of a group, lowering refuses it.
+    let mut reads_column = false;
+    term.visit(&mut |term| {
+        reads_column |= matches!(term, Term::Column(_) | Term::Aggregate(..));
+    });
+    if !reads_column {
         return Err(refused(
             def,
             "an order's expression reads a column: a constant orders nothing",

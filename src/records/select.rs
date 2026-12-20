@@ -5,8 +5,9 @@
 //! The text of a checked [`Query`], per store: a read of one table, or a set operation whose
 //! text depends on neither store's precedence. Pure: a query and a dialect in, a statement out.
 
-use super::expr::{self, Lowered, Render};
+use super::expr::{self, Aggregate, Kind, Lowered, Render};
 use super::filter::column_kind;
+use super::group::{self, Grouped, Lifted};
 use super::instant;
 use super::order::Order;
 use super::plan::{Param, Statement};
@@ -131,6 +132,9 @@ fn body(query: &Query, text: &mut Text<'_>, top: bool) -> String {
             let Ok(def) = select.def() else {
                 return "SELECT NULL WHERE 1 = 0".to_owned();
             };
+            if group::is_grouped(select) {
+                return grouped_body(query, select, def, text, top);
+            }
             let columns = select_list(def, select, text);
             let condition = render::condition(def, &select.filter.0, text.dialect, text.params);
             let distinct = if select.distinct { "DISTINCT " } else { "" };
@@ -181,6 +185,201 @@ fn side(query: &Query, parent: SetOp, left: bool, text: &mut Text<'_>) -> String
             format!("SELECT * FROM ({}) AS {alias}", body(query, text, false))
         }
     }
+}
+
+/// A checked grouped read of `def`, in three levels: the rows the filter keeps, each with the
+/// expressions the grouping computes; the groups, each key and aggregate a column named; and
+/// the answer, filtered by `having` and ordered by those names.
+fn grouped_body(
+    query: &Query,
+    select: &Select,
+    def: &Def,
+    text: &mut Text<'_>,
+    top: bool,
+) -> String {
+    let dialect = text.dialect;
+    let Ok(grouped) = group::grouped(select, def, query.order.as_ref(), Some(dialect)) else {
+        return "SELECT NULL WHERE 1 = 0".to_owned();
+    };
+    let mut row_items = vec!["*".to_owned()];
+    for (name, term) in &grouped.computed {
+        if let Ok((lowered, _)) = expr::check_output(def, term) {
+            let mut render = Render {
+                dialect,
+                params: text.params,
+            };
+            row_items.push(format!("{} AS {}", render.typed(&lowered), quote(name)));
+        }
+    }
+    let condition = render::condition(def, &select.filter.0, dialect, text.params);
+    let rows = format!(
+        "SELECT {} FROM {} WHERE {condition}",
+        row_items.join(", "),
+        quote(&def.name)
+    );
+    let keys: Vec<String> = grouped
+        .keys
+        .iter()
+        .flat_map(|key| column_parts(&grouped.rows, key))
+        .collect();
+    let mut group_items = keys.clone();
+    for lift in &grouped.lifted {
+        group_items.extend(lifted(lift, &grouped.rows, dialect, text.params));
+    }
+    let rows_alias = text.alias();
+    let mut groups = format!(
+        "SELECT {} FROM ({rows}) AS {rows_alias}",
+        group_items.join(", ")
+    );
+    if !keys.is_empty() {
+        groups.push_str(" GROUP BY ");
+        groups.push_str(&keys.join(", "));
+    }
+    let groups_alias = text.alias();
+    let outputs = answer_list(&grouped, text);
+    let having = match &grouped.having {
+        Some(having) => render::condition_in(
+            &grouped.answer,
+            &having.0,
+            dialect,
+            text.params,
+            &groups_alias,
+        ),
+        None => "1 = 1".to_owned(),
+    };
+    let mut sql = format!(
+        "SELECT {} FROM ({groups}) AS {groups_alias} WHERE {having}",
+        outputs.join(", ")
+    );
+    let order = grouped.order.clone().or_else(|| top.then(Order::default));
+    if let Some(order) = order {
+        let terms = render::sorted(&grouped.answer, &order, dialect, text.params);
+        if !terms.is_empty() {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&render::order_by(&terms));
+        }
+    }
+    sql.push_str(&paging(query, text));
+    sql
+}
+
+/// What a grouped read answers, each over the columns of its groups, as `text` reads them.
+fn answer_list(grouped: &Grouped, text: &mut Text<'_>) -> Vec<String> {
+    let mut columns = Vec::new();
+    for (_, term) in &grouped.items {
+        let Ok((lowered, _)) = expr::check_output(&grouped.answer, term) else {
+            continue;
+        };
+        match &lowered {
+            Lowered::Column(name, _) => {
+                columns.extend(answered(&grouped.answer, name, text.read, text.dialect));
+            }
+            _ => {
+                let mut render = Render {
+                    dialect: text.dialect,
+                    params: text.params,
+                };
+                columns.extend(render.output(&lowered));
+            }
+        }
+    }
+    columns
+}
+
+/// Where a time spec's seconds start, so every instant from year 0 on is a whole number of at
+/// most 12 digits and its text sorts as the number does.
+const YEAR_0: i64 = 62_167_219_200;
+
+/// An instant over a group's rows as one value whose order is the instant's, seconds and
+/// nanoseconds together: their sum in nanoseconds since year 0, past what 64 bits hold, so a
+/// `numeric` on PostgreSQL and fixed-width digits on SQLite.
+fn instant_value(seconds: &str, nanoseconds: &str, dialect: Dialect) -> String {
+    if dialect == Dialect::Postgres {
+        format!("(({seconds} + {YEAR_0})::numeric * 1000000000 + {nanoseconds})")
+    } else {
+        // printf writes an empty value as 0, so an empty instant stays empty.
+        format!(
+            "(CASE WHEN {seconds} IS NOT NULL THEN printf('%012d%09d', {seconds} + {YEAR_0}, \
+             {nanoseconds}) END)"
+        )
+    }
+}
+
+/// The seconds and nanoseconds of an instant [`instant_value`] made.
+fn instant_parts(value: &str, dialect: Dialect) -> (String, String) {
+    if dialect == Dialect::Postgres {
+        (
+            format!("(div({value}, 1000000000) - {YEAR_0})::int8"),
+            format!("mod({value}, 1000000000)::int8"),
+        )
+    } else {
+        (
+            format!("(CAST(substr({value}, 1, 12) AS INTEGER) - {YEAR_0})"),
+            format!("CAST(substr({value}, 13) AS INTEGER)"),
+        )
+    }
+}
+
+/// The SQL columns of the groups answering `lift`, each named, over the columns of `rows`.
+fn lifted(lift: &Lifted, rows: &Def, dialect: Dialect, params: &mut Vec<Param>) -> Vec<String> {
+    let postgres = dialect == Dialect::Postgres;
+    let name = quote(&lift.name);
+    let of = match &lift.of {
+        Some(of) => match expr::check_output(rows, of) {
+            Ok((lowered, _)) => Some(lowered),
+            Err(_) => return vec![format!("NULL AS {name}")],
+        },
+        None => None,
+    };
+    let mut render = Render { dialect, params };
+    let Some(of) = of else {
+        return vec![format!("count(*) AS {name}")];
+    };
+    let instant = of.kind() == Kind::Instant;
+    let native = matches!(of, Lowered::Column(_, ColumnKind::Timestamp));
+    // An instant other than a native column is one ordered value of its two parts.
+    let value = |render: &mut Render<'_>| {
+        if instant && !native {
+            let (seconds, nanoseconds) = render.pair(&of);
+            instant_value(&seconds, &nanoseconds, dialect)
+        } else {
+            render.typed(&of)
+        }
+    };
+    let real = lift.kind == ColumnKind::Real && !postgres;
+    let sql = match lift.aggregate {
+        Aggregate::Count => "count(*)".to_owned(),
+        Aggregate::CountDistinct => format!("count(DISTINCT {})", value(&mut render)),
+        Aggregate::Min | Aggregate::Max => {
+            let function = lift.aggregate.name();
+            let extreme = format!("{function}({})", value(&mut render));
+            if lift.kind == ColumnKind::TimeSpec {
+                let (seconds, nanoseconds) = instant_parts(&extreme, dialect);
+                return vec![
+                    format!("{seconds} AS {name}"),
+                    format!(
+                        "{nanoseconds} AS {}",
+                        quote(&super::table::nanoseconds_column(&lift.name))
+                    ),
+                ];
+            }
+            if real {
+                format!("CAST({extreme} AS REAL)")
+            } else {
+                extreme
+            }
+        }
+        Aggregate::Avg if postgres => format!("avg({})::float8", value(&mut render)),
+        Aggregate::Avg => format!("avg({})", value(&mut render)),
+        // PostgreSQL sums integers as a numeric: back to 64 bits, an error past them, as
+        // SQLite's integer sum is.
+        Aggregate::Sum if postgres && lift.kind == ColumnKind::Int => {
+            format!("sum({})::int8", value(&mut render))
+        }
+        Aggregate::Sum if real => format!("CAST(sum({}) AS REAL)", value(&mut render)),
+        Aggregate::Sum => format!("sum({})", value(&mut render)),
+    };
+    vec![format!("{sql} AS {name}")]
 }
 
 /// The SQL columns a checked read of one table answers, as `text` reads them.
@@ -799,5 +998,181 @@ mod tests {
         let twice =
             Query::table(&events()).select([Expr::column("id"), Expr::column("score").named("id")]);
         assert!(refused(twice).contains("column id twice"));
+    }
+
+    #[test]
+    fn a_grouped_query_is_rows_then_groups_then_the_answer() {
+        let col = Expr::column;
+        let summary = Query::table(&events())
+            .select([
+                col("kind"),
+                Expr::count(),
+                Expr::max(col("at")).named("last"),
+                Expr::sum(col("score")),
+            ])
+            .group_by(&["kind"])
+            .order(Order::desc("last"));
+        let outputs = summary
+            .check(Some(Dialect::Sqlite))
+            .expect("the query checks");
+        let shown: Vec<(&str, ColumnKind, bool)> = outputs
+            .iter()
+            .map(|output| (output.name.as_str(), output.kind, output.empty.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("kind", ColumnKind::Text, false),
+                ("expression 2", ColumnKind::Int, false),
+                ("last", ColumnKind::TimeSpec, false),
+                ("expression 4", ColumnKind::Int, true),
+            ]
+        );
+        // The greatest instant is of its seconds and nanoseconds together: one value per row,
+        // its order the instant's, split again after.
+        let sqlite_last = "max((CASE WHEN \"at\" IS NOT NULL THEN printf('%012d%09d', \"at\" + \
+                           62167219200, \"at_nsec\") END))";
+        assert_eq!(
+            select(&summary, Dialect::Sqlite).sql,
+            format!(
+                "SELECT \"kind\", \"coqui_db_a1\", \"last\", \"last_nsec\", \"coqui_db_a3\" FROM \
+                 (SELECT \"kind\", count(*) AS \"coqui_db_a1\", (CAST(substr({sqlite_last}, 1, \
+                 12) AS INTEGER) - 62167219200) AS \"last\", CAST(substr({sqlite_last}, 13) AS \
+                 INTEGER) AS \"last_nsec\", sum(\"score\") AS \"coqui_db_a3\" FROM (SELECT * FROM \
+                 \"events\" WHERE 1 = 1) AS s1 GROUP BY \"kind\") AS s2 WHERE 1 = 1 ORDER BY \
+                 \"last\" DESC, \"last_nsec\" DESC, \"kind\" ASC"
+            )
+        );
+        let postgres_last = "max(((\"at\" + 62167219200)::numeric * 1000000000 + \"at_nsec\"))";
+        assert_eq!(
+            select(&summary, Dialect::Postgres).sql,
+            format!(
+                "SELECT \"kind\", \"coqui_db_a1\", \"last\", \"last_nsec\", \"coqui_db_a3\" FROM \
+                 (SELECT \"kind\", count(*) AS \"coqui_db_a1\", (div({postgres_last}, \
+                 1000000000) - 62167219200)::int8 AS \"last\", mod({postgres_last}, \
+                 1000000000)::int8 AS \"last_nsec\", sum(\"score\")::int8 AS \"coqui_db_a3\" FROM \
+                 (SELECT * FROM \"events\" WHERE 1 = 1) AS s1 GROUP BY \"kind\") AS s2 WHERE 1 = \
+                 1 ORDER BY \"last\" DESC, \"last_nsec\" DESC, \"kind\" ASC"
+            )
+        );
+        // A group key holding a value is worked out per row and grouped by its name, never
+        // written again: PostgreSQL would take `$1` and `$2` for two expressions.
+        let bucketed = Query::table(&events())
+            .select([
+                col("id").div(Expr::value(10)).named("bucket"),
+                Expr::count(),
+            ])
+            .group_by(&["bucket"]);
+        bucketed
+            .check(Some(Dialect::Postgres))
+            .expect("the query checks");
+        let statement = select(&bucketed, Dialect::Postgres);
+        assert_eq!(
+            statement.sql,
+            "SELECT \"bucket\", \"coqui_db_a1\" FROM (SELECT \"bucket\", count(*) AS \
+             \"coqui_db_a1\" FROM (SELECT *, (\"id\" / NULLIF($1::int8, 0)) AS \"bucket\" FROM \
+             \"events\" WHERE 1 = 1) AS s1 GROUP BY \"bucket\") AS s2 WHERE 1 = 1 ORDER BY \
+             \"bucket\" ASC"
+        );
+        assert_eq!(statement.params.len(), 1);
+        // A grouped query compared with: the groups having more than one row.
+        let repeated = Query::table(&events())
+            .columns(&["kind"])
+            .group_by(&["kind"])
+            .having(Expr::count().gt(Expr::value(1)));
+        let dups = Query::table(&events())
+            .columns(&["kind", "id"])
+            .filter(Filter::in_query("kind", repeated));
+        assert_eq!(
+            select(&dups, Dialect::Sqlite).sql,
+            "SELECT \"kind\", \"id\" FROM \"events\" WHERE \"kind\" IN (SELECT \"kind\" FROM \
+             (SELECT \"kind\", count(*) AS \"coqui_db_a1\" FROM (SELECT * FROM \"events\" WHERE 1 \
+             = 1) AS s1 GROUP BY \"kind\") AS s2 WHERE \"coqui_db_a1\" > $1) ORDER BY \"id\" ASC"
+        );
+        // A native instant's extreme is the store's own; one group of every row has no order.
+        let native = Query::table(&stamped()).select([Expr::max(col("at")), Expr::avg(col("id"))]);
+        assert_eq!(
+            sql(&native, Dialect::Postgres),
+            "SELECT (extract(epoch FROM \"coqui_db_a1\") * 1000000)::int8, \"coqui_db_a2\" FROM \
+             (SELECT max(\"at\") AS \"coqui_db_a1\", avg(\"id\")::float8 AS \"coqui_db_a2\" FROM \
+             (SELECT * FROM \"stamped\" WHERE 1 = 1) AS s1) AS s2 WHERE 1 = 1"
+        );
+        assert_eq!(
+            sql(&native, Dialect::Sqlite),
+            "SELECT \"coqui_db_a1\", \"coqui_db_a2\" FROM (SELECT max(\"at\") AS \"coqui_db_a1\", \
+             avg(\"id\") AS \"coqui_db_a2\" FROM (SELECT * FROM \"stamped\" WHERE 1 = 1) AS s1) AS \
+             s2 WHERE 1 = 1"
+        );
+    }
+
+    #[test]
+    fn a_grouped_query_is_refused_where_an_aggregate_has_no_group() {
+        let col = Expr::column;
+        let refused = |query: Query| query.check(Some(Dialect::Sqlite)).unwrap_err().to_string();
+        let grouped = || Query::table(&events()).group_by(&["kind"]);
+        assert!(
+            refused(grouped().select([col("kind"), col("score")]))
+                .contains("column score is neither grouped nor inside an aggregate")
+        );
+        assert!(
+            refused(grouped().columns(&["kind"]).order(Order::asc("id")))
+                .contains("column id is neither grouped")
+        );
+        assert!(
+            refused(
+                Query::table(&events())
+                    .select([col("id")])
+                    .having(Filter::eq("id", 1))
+            )
+            .contains("having filters groups")
+        );
+        assert!(
+            refused(Query::table(&events()).filter(Expr::count().gt(Expr::value(1))))
+                .contains("count is an aggregate")
+        );
+        assert!(
+            refused(Query::table(&events()).select([Expr::max(Expr::count())]))
+                .contains("never inside an aggregate")
+        );
+        assert!(
+            refused(Query::table(&events()).select([Expr::avg(col("at"))]))
+                .contains("avg takes numbers")
+        );
+        assert!(
+            refused(Query::table(&events()).select([Expr::sum(col("kind"))]))
+                .contains("sum takes numbers")
+        );
+        assert!(refused(grouped().columns(&["kind"]).distinct()).contains("no distinct"));
+        assert!(
+            refused(
+                Query::table(&events())
+                    .group_by(&["nope"])
+                    .select([Expr::count()])
+            )
+            .contains("group_by names nope")
+        );
+        assert!(
+            refused(
+                Query::table(&events())
+                    .select([col("at").named("day"), Expr::count()])
+                    .group_by(&["day"])
+            )
+            .contains("an instant expression")
+        );
+        assert!(
+            refused(
+                Query::table(&events())
+                    .select([col("score").named("kind"), Expr::count()])
+                    .group_by(&["kind"])
+            )
+            .contains("named kind, a column of the table")
+        );
+        assert!(
+            refused(Query::table(&events()).order(Order::desc_by(Expr::count())))
+                .contains("count is an aggregate")
+        );
+        let unrevised = grouped().select([col(crate::records::REVISION), Expr::count()]);
+        assert!(refused(unrevised).contains("coqui_db_revision is neither grouped"));
+        assert!(refused(items("a").union(items("b")).group_by(&["item"])).contains("sides"));
     }
 }

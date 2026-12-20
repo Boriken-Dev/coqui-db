@@ -90,6 +90,7 @@ fn same(left: &Term, right: &Term) -> bool {
         | (Term::Coalesce(a, b), Term::Coalesce(c, d)) => same(a, c) && same(b, d),
         (Term::Floor(a), Term::Floor(b)) | (Term::ByteLength(a), Term::ByteLength(b)) => same(a, b),
         (Term::Named(a, x), Term::Named(b, y)) => x == y && same(a, b),
+        (Term::Aggregate(a, Some(x)), Term::Aggregate(b, Some(y))) => a == b && same(x, y),
         _ => left == right,
     }
 }

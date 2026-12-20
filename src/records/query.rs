@@ -15,6 +15,7 @@ use core::fmt;
 
 use super::expr::{self, Expr, Term};
 use super::filter::{Filter, Node, column_kind};
+use super::group;
 use super::order::{Order, nullable};
 use super::table::{ColumnKind, Def, Table};
 use crate::dialect::Dialect;
@@ -54,7 +55,7 @@ pub struct Query {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Body {
-    Select(Select),
+    Select(Box<Select>),
     Set(SetOp, Box<Query>, Box<Query>),
 }
 
@@ -88,6 +89,10 @@ pub(crate) struct Select {
     pub(crate) exprs: Option<Vec<Expr>>,
     pub(crate) filter: Filter,
     pub(crate) distinct: bool,
+    /// The columns or named expressions its groups are made by.
+    pub(crate) group: Option<Vec<String>>,
+    /// Which groups it answers.
+    pub(crate) having: Option<Filter>,
 }
 
 impl fmt::Debug for Select {
@@ -99,6 +104,8 @@ impl fmt::Debug for Select {
             .field("exprs", &self.exprs)
             .field("filter", &self.filter)
             .field("distinct", &self.distinct)
+            .field("group", &self.group)
+            .field("having", &self.having)
             .finish()
     }
 }
@@ -158,6 +165,9 @@ impl Select {
     /// The columns it answers, each a column of the table that is not nested or an expression
     /// over its columns, named once.
     pub(crate) fn outputs(&self, def: &Def) -> Result<Vec<Output>> {
+        if group::is_grouped(self) {
+            return group::grouped(self, def, None, None).map(|grouped| grouped.outputs);
+        }
         if self.exprs.is_some() {
             return self.expression_outputs(def);
         }
@@ -226,14 +236,16 @@ impl Query {
             .checked()
             .map(|def| Arc::new(def.clone()))
             .map_err(|error| error.to_string());
-        Self::of(Body::Select(Select {
+        Self::of(Body::Select(Box::new(Select {
             name: table.name().to_owned(),
             def,
             columns: None,
             exprs: None,
             filter: Filter::all(),
             distinct: false,
-        }))
+            group: None,
+            having: None,
+        })))
     }
 
     fn of(body: Body) -> Self {
@@ -249,7 +261,7 @@ impl Query {
     /// The read of one table this is, or `None` for a compound query, which is noted refused.
     fn select_mut(&mut self, what: &str) -> Option<&mut Select> {
         match &mut self.body {
-            Body::Select(select) => Some(select),
+            Body::Select(select) => Some(&mut **select),
             Body::Set(..) => {
                 self.refused.get_or_insert_with(|| {
                     format!("a compound query {what} through its sides, never as a whole")
@@ -307,6 +319,63 @@ impl Query {
         self
     }
 
+    /// Groups of the rows the filter keeps, one per value of the columns or named expressions
+    /// `names`, in place of a grouping given before: the query then answers one row per group.
+    ///
+    /// A name is a column of the table ([`REVISION`](super::REVISION) among them, never a
+    /// nested one) or an expression of [`select`](Self::select) [`named`](Expr::named) so,
+    /// which is worked out per row first and may hold values (`floor(lon / w)`); an instant
+    /// expression is refused, as a group of instants is made by an instant column. Empty
+    /// values make one group. What the query answers is a name of the grouping, an aggregate
+    /// ([`Expr::count`] and the others) or an expression of them; a column neither grouped
+    /// nor inside an aggregate is `Usage`. With no names, or with an aggregate and no
+    /// grouping, every row the filter keeps is one group, answered once even when there is no
+    /// row.
+    ///
+    /// Its order names what it answers, its aggregates (`Order::desc_by(Expr::max(..))`) or
+    /// its grouping, and then sorts by the names of the grouping it does not name, so the
+    /// order is the same on every store; with no order it is by the grouping.
+    /// [`having`](Self::having) keeps some of the groups. A grouped query takes no
+    /// [`distinct`](Self::distinct); it is a side of a set operation and is compared with by
+    /// [`Filter::in_query`] like any other query, and a [`Filter::past`] in its `having`
+    /// pages it by its order.
+    ///
+    /// ```no_run
+    /// # use coqui_db::records::{Expr, Filter, Order, Query, RecordTx, Table};
+    /// # fn run(tx: &mut RecordTx<'_>, values: &Table<()>) -> coqui_db::Result<()> {
+    /// let counts: Vec<(String, String, i64)> = tx.select(
+    ///     &Query::table(values)
+    ///         .select([
+    ///             Expr::column("facet"),
+    ///             Expr::column("text"),
+    ///             Expr::count_distinct(Expr::column("item")),
+    ///         ])
+    ///         .group_by(&["facet", "text"])
+    ///         .order(Order::asc("facet").then_asc("text")),
+    /// )?;
+    /// # Ok(()) }
+    /// ```
+    pub fn group_by(mut self, names: &[&str]) -> Self {
+        if let Some(select) = self.select_mut("is grouped") {
+            select.group = Some(names.iter().map(|&name| name.to_owned()).collect());
+        }
+        self
+    }
+
+    /// Only the groups `filter` answers, and-ed with a filter given before: a filter over what a
+    /// grouped query's groups hold, its grouping and its aggregates (`Expr::count().gt(..)`),
+    /// as [`filter`](Self::filter) is over a table's rows. A query with no grouping and no
+    /// aggregate is filtered with `filter`, and `having` is `Usage`.
+    pub fn having(mut self, filter: Filter) -> Self {
+        if let Some(select) = self.select_mut("is filtered") {
+            select.having = Some(match select.having.take() {
+                Some(earlier) => earlier.and(filter),
+                None => filter,
+            });
+        }
+        self
+    }
+
     /// Each answer once.
     pub fn distinct(mut self) -> Self {
         if let Some(select) = self.select_mut("is made distinct") {
@@ -359,6 +428,11 @@ impl Query {
         match &self.body {
             Body::Select(select) => {
                 let def = select.def()?;
+                if group::is_grouped(select) {
+                    select.filter.check(def, dialect)?;
+                    let grouped = group::grouped(select, def, self.order.as_ref(), dialect)?;
+                    return Ok(grouped.outputs);
+                }
                 let outputs = select.outputs(def)?;
                 select.filter.check(def, dialect)?;
                 if let Some(order) = &self.order {
@@ -421,6 +495,9 @@ impl Query {
                 for query in select.filter.queries() {
                     query.gather(found);
                 }
+                for query in select.having.iter().flat_map(Filter::queries) {
+                    query.gather(found);
+                }
             }
             Body::Set(_, left, right) => {
                 left.gather(found);
@@ -432,7 +509,10 @@ impl Query {
     /// Whether this is a plain read of one table's columns: no set operation, expression,
     /// distinct, limit or offset.
     pub(crate) fn is_plain(&self) -> bool {
-        matches!(&self.body, Body::Select(select) if !select.distinct && select.exprs.is_none())
+        matches!(&self.body, Body::Select(select) if !select.distinct
+            && select.exprs.is_none()
+            && select.group.is_none()
+            && select.having.is_none())
             && self.limit.is_none()
             && self.offset.is_none()
             && self.refused.is_none()
