@@ -495,8 +495,16 @@ SQLite's clock counts milliseconds and PostgreSQL's microseconds, and the digits
 A filter's `Int` is read as nanoseconds, never seconds: a caller that passed whole seconds before
 now compares with an instant in 1970 and is not told.
 Plain SQL compares the column with nanoseconds (`WHERE "at" < $1` with a `Value::Int`), which an
-index on it serves; a reader that wants the database's own time type converts each row, to the
-microsecond: `to_timestamp("at" / 1e9)` on PostgreSQL, `datetime("at" / 1e9, 'unixepoch')` on SQLite.
+index on it serves, and writes it the same way: a `Value::Int` of nanoseconds (`SET "at" = $1`), or
+the database's clock scaled to nanoseconds as the store reads it,
+`(extract(epoch FROM transaction_timestamp()) * 1000000)::int8 * 1000` on PostgreSQL (the
+transaction's instant) and `CAST(round(unixepoch('subsec') * 1000) AS INTEGER) * 1000000` on SQLite
+(the statement's instant, which may be later than `now()`); a deadline adds a `Value::Int` of
+nanoseconds to either (`… + $1`). A reader that wants the database's own time type converts
+each row: `to_timestamp("at" / 1e9)` on PostgreSQL, to the microsecond, and
+`strftime('%Y-%m-%d %H:%M:%f', "at" / 1e9, 'unixepoch')` on SQLite, to the millisecond, rounded
+(`…:50.9999996` reads `…:51.000`); SQLite's date functions go no finer, and its `datetime` drops the
+fraction.
 A table that keeps instants as Unix seconds in a double converts with one copy step (Limits, below).
 
 A table's revision moves on once per writing transaction, at its first write, and every row the
