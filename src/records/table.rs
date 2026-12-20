@@ -467,7 +467,7 @@ impl<T> Table<T> {
         };
         if let Some(node) = &only {
             let refused = Filter(node.clone())
-                .check(&self.def)
+                .check(&self.def, None)
                 .err()
                 .map(|error| error.to_string())
                 .or_else(|| fixed(node).err());

@@ -11,6 +11,7 @@
 //! [`RecordSchema`] lists the tables and the [`Step`]s that bring an older store up to date, and
 //! a [`Store`] runs [`RecordTx`] transactions over it.
 
+mod clause;
 mod filter;
 mod flat;
 mod instants;

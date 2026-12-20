@@ -521,16 +521,21 @@ empty columns. Ascending puts empty first, descending last; rows tie-break on th
 
 `in_select(column, select, params)` is SQL `column IN (select)`: a set of any size, read by the
 database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes
-the stores' parameter limits). `select` is one column of the store's SQL, run as given in the
-filter's transaction (it may read any table, record tables included); its parameters are `$1`…`$n`
-for `params`, each named and none beyond, a `$` inside a string, a quoted name or a comment, or one
-ending a name (`a$1`), being text (`Usage` otherwise, under either store's reading of the text), and
-the store numbers them after the rest of the filter's, so it combines with `and`, `or` and other
-`in_select`s. The text must stand inside its parentheses under either store's reading (PostgreSQL
-nests `/* */`, escapes with `\` in `E''` strings and has no `` ` `` quotes; SQLite quotes with `[ ]` and
-`` ` ``): a `)` it never opened, a `(` it never closes, a `;`, or a string, quoted name or comment
-still open at its end is `Usage`, and the store writes `IN (select` and a line break before the `)`.
-A nested column is `Usage`; a mistake in the query itself is the database's error.
+the stores' parameter limits). `select` is one column of the SQL of the store the filter runs on,
+run as given in the filter's transaction (it may read any table, record tables included); its
+parameters are `$1`…`$n` for `params`, each named and none beyond, and the store numbers them after
+the rest of the filter's, so it combines with `and`, `or` and other `in_select`s. The text sits
+inside the store's own `IN (`…`\n)`, so it must read one way only there: it is held to a plain
+subset, checked against the store each time the filter runs (`find`, `count`, `delete_where`), and
+anything else is `Usage`. Both stores: ASCII, no control character but tab and line break; `'…'`
+strings and `"…"` names with a doubled quote as the only escape; no comments, backslash, `` ` `` or
+`;`; `$` only as a `$n` parameter between other words (`a$1` is refused); balanced parentheses. So
+`E'\''`, `U&'…'`, dollar quotes and `--` notes are refused by design: each store's lexer has corners
+(PostgreSQL ends `--` at a carriage return, SQLite reads `:a(…)` as one token) that would let such
+text end the clause. SQLite: no `?`, `:`, `@`, `#` or `[ ]`. PostgreSQL: `::` casts, `[ ]`, and `@`
+only in `@@`, `@>` and `<@` (`to_tsvector('simple', words) @@ plainto_tsquery('simple', $1)`); no
+other `:`, no `?` or `#`. A nested column is `Usage`; a mistake in the query itself is the
+database's error.
 
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
 (serialized by an advisory lock on PostgreSQL). One database holds several schemas side by side, each

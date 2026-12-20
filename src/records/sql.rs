@@ -8,6 +8,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::Write as _;
 
+use super::clause;
 use super::copy;
 use super::filter::{Filter, Node, Op, Order, column_kind};
 use super::row;
@@ -16,7 +17,7 @@ use super::table::{ColumnKind, Def, Index, REVISION};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
-use crate::lex::{Brackets, Skipped, shift_parameters, skip};
+use crate::lex::{Brackets, Skipped, skip};
 use crate::schema::parse::Made;
 use crate::transaction::Transaction;
 use crate::value::{Row, Value};
@@ -608,18 +609,17 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>) -> St
             }
         }
         Node::InSelect(column, select, given) => {
-            let brackets = match dialect {
-                Dialect::Postgres => Brackets::Plain,
-                _ => Brackets::Quote,
-            };
-            // Refused in an index, the one place values are written.
-            let Place::Sent(params) = place else {
+            // Refused in an index, the one place values are written, and by the filter's check
+            // when outside what a clause of this store takes.
+            let (Place::Sent(params), Ok(found)) = (place, clause::parameters(select, dialect))
+            else {
                 return "1 = 0".to_owned();
             };
             let by = u64::try_from(params.len()).unwrap_or(u64::MAX);
-            let (select, _) = shift_parameters(select, brackets, by);
+            let select = clause::shifted(select, &found, by);
             params.extend(given.iter().cloned());
-            // The line break ends a trailing `--` comment before the closing parenthesis.
+            // The closing parenthesis on a line of its own: a second guard, after the check that
+            // refuses comments, against a `--` that would hide it.
             format!("{} IN ({select}\n)", quote(column))
         }
         Node::And(left, right) => format!(

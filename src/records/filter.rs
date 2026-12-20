@@ -9,9 +9,10 @@
     allow(dead_code, reason = "only a store reads a filter")
 )]
 
+use super::clause;
 use super::table::{ColumnKind, Def, REVISION};
+use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::lex::{Brackets, shift_parameters, unenclosable};
 use crate::value::Value;
 
 /// A comparison of a column with a value.
@@ -124,15 +125,21 @@ impl Filter {
     /// Rows whose `column` is one of the values the query `select` answers: SQL `column IN
     /// (select)`, so a set of any size is never sent as parameters.
     ///
-    /// `select` is a query of one column, written as the store's SQL reads it, with `$1`, `$2`
-    /// and on for `params`, each named at least once and none beyond (a `$` inside a string, a
-    /// quoted name or a comment is text, as is one ending a name, `a$1`). The store numbers them
-    /// after the filter's own, so the filter combines with any other. The text must stand inside
-    /// the parentheses it is put in, as either store reads it: a `)` it never opened, a `(` it
-    /// never closes, a `;`, or a string, quoted name or comment still open at its end is
-    /// `Usage`. It runs as given, in the transaction the filter runs in: it may read any table,
-    /// a record table included, and a mistake in it is the database's error. A nested column is
-    /// `Usage`.
+    /// `select` is a query of one column, in the SQL of the store the filter runs on, with
+    /// `$1`, `$2` and on for `params`, each named at least once and none beyond. The store
+    /// numbers them after the filter's own, so the filter combines with any other. It runs as
+    /// given, in the transaction the filter runs in: it may read any table, a record table
+    /// included, and a mistake in it is the database's error. A nested column is `Usage`.
+    ///
+    /// The text sits inside the store's own `IN ( )`, so it is held to a plain subset of SQL
+    /// that the store reads one way only, checked against the store each time the filter runs;
+    /// anything outside it is `Usage`. On both stores: ASCII, with no control character but a
+    /// tab and a line break; strings `'…'` and quoted names `"…"`, a doubled quote their only
+    /// escape; no comments, no backslash, no `` ` ``, no `;`; a `$` only as a `$n` parameter
+    /// between other words (not `a$1`); parentheses that balance. So `E'\''`, `U&'…'`, `$$…$$`
+    /// and `-- note` are refused by design. On SQLite, no `?`, `:`, `@`, `#` or `[ ]`, each of
+    /// which starts a parameter or a quoted name there. On PostgreSQL, `::` casts, `[ ]` and the
+    /// operators `@@`, `@>` and `<@`, and no other `:` or `@`, no `?` and no `#`.
     pub fn in_select<V: Into<Value>>(
         column: &str,
         select: &str,
@@ -155,9 +162,10 @@ impl Filter {
         Self(Node::Or(Box::new(self.0), Box::new(other.0)))
     }
 
-    /// Refuses a filter `def` cannot answer, before anything is sent.
-    pub(crate) fn check(&self, def: &Def) -> Result<()> {
-        check(&self.0, def)
+    /// Refuses a filter `def` cannot answer, before anything is sent to a store of `dialect`
+    /// (`None` for a filter no store runs, such as a partial index's).
+    pub(crate) fn check(&self, def: &Def, dialect: Option<Dialect>) -> Result<()> {
+        check(&self.0, def, dialect)
     }
 
     /// Whether the filter has no criteria: [`all`](Self::all), alone or joined only with
@@ -185,7 +193,7 @@ pub(crate) fn column_kind(def: &Def, name: &str) -> Result<ColumnKind> {
         .ok_or_else(|| Error::usage(format!("table {} has no column {name}", def.name)))
 }
 
-fn check(node: &Node, def: &Def) -> Result<()> {
+fn check(node: &Node, def: &Def, dialect: Option<Dialect>) -> Result<()> {
     match node {
         Node::All => Ok(()),
         Node::Compare(column, _, value) => check_value(def, column, value),
@@ -210,28 +218,28 @@ fn check(node: &Node, def: &Def) -> Result<()> {
                     def.name
                 )));
             }
-            // Each store reads the text its own way: it must stay in its parentheses and name its
-            // parameters under both.
-            for brackets in [Brackets::Plain, Brackets::Quote] {
-                if let Some(why) = unenclosable(select, brackets) {
-                    return Err(Error::usage(format!(
-                        "table {}: an in_select query must stand inside IN ( ), and {why}",
+            // The text sits inside the store's own SQL: it is read as that store reads it. With
+            // no store (a partial index), it is refused elsewhere.
+            if let Some(dialect) = dialect {
+                let found = clause::parameters(select, dialect).map_err(|why| {
+                    Error::usage(format!(
+                        "table {}: an in_select query is refused on {dialect}: {why}",
                         def.name
-                    )));
-                }
-                check_parameters(def, select, params.len(), brackets)?;
+                    ))
+                })?;
+                check_parameters(def, &found, params.len())?;
             }
             Ok(())
         }
         Node::And(left, right) | Node::Or(left, right) => {
-            check(left, def)?;
-            check(right, def)
+            check(left, def, dialect)?;
+            check(right, def, dialect)
         }
     }
 }
 
-fn check_parameters(def: &Def, select: &str, given: usize, brackets: Brackets) -> Result<()> {
-    let (_, named) = shift_parameters(select, brackets, 0);
+fn check_parameters(def: &Def, found: &[clause::Parameter], given: usize) -> Result<()> {
+    let named: Vec<u64> = found.iter().map(|parameter| parameter.number).collect();
     let given = u64::try_from(given).unwrap_or(u64::MAX);
     if let Some(number) = named
         .iter()

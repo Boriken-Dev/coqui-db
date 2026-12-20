@@ -554,7 +554,7 @@ impl<'a> RecordTx<'a> {
                 def.name
             )));
         }
-        filter.check(def)?;
+        filter.check(def, Some(self.sql.dialect()))?;
         self.removing(def, filter)
     }
 
@@ -602,7 +602,7 @@ impl<'a> RecordTx<'a> {
         limit: usize,
     ) -> Result<Vec<Stored<T>>> {
         let def = self.def(table)?;
-        filter.check(def)?;
+        filter.check(def, Some(self.sql.dialect()))?;
         order.check(def)?;
         sql::find(&mut self.sql, def, filter, order, limit)?
             .into_iter()
@@ -623,7 +623,7 @@ impl<'a> RecordTx<'a> {
     /// As [`find`](Self::find).
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64> {
         let def = self.def(table)?;
-        filter.check(def)?;
+        filter.check(def, Some(self.sql.dialect()))?;
         sql::count(&mut self.sql, def, filter)
     }
 
