@@ -442,6 +442,44 @@ pub fn not_answers_what_its_filter_does_not_empty_columns_included(maker: &dyn M
     assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
 }
 
+/// Many rows with ties: few instants, few kinds, so a page often ends inside a tie.
+fn tied(tables: &Tables, native: bool) -> &Table<Event> {
+    let table = if native { &tables.native } else { &tables.spec };
+    tables
+        .store
+        .write(|tx| {
+            for id in 1..=40_i64 {
+                let nanos = u32::try_from(id % 4).unwrap() * 250_000_000;
+                let score = (id % 5 != 0).then_some(id % 3);
+                let kind = ["a", "b", "c"][usize::try_from(id % 3).unwrap()];
+                tx.put(
+                    table,
+                    &event(id, at(1_700_000_000 + id % 3, nanos), kind, score),
+                )?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    table
+}
+
+/// The cursor of `row` in `order`: its order columns', then the id.
+fn cursor_of(row: &Event, columns: &[&str]) -> Vec<Value> {
+    let mut values: Vec<Value> = columns
+        .iter()
+        .map(|column| match *column {
+            "at" => Value::from(row.at),
+            "kind" => Value::from(row.kind.as_str()),
+            "id" => Value::Int(row.id),
+            other => panic!("no cursor column {other}"),
+        })
+        .collect();
+    if !columns.contains(&"id") {
+        values.push(Value::Int(row.id));
+    }
+    values
+}
+
 fn page(
     tables: &Tables,
     table: &Table<Event>,
@@ -460,6 +498,105 @@ fn page(
         .into_iter()
         .map(|row| row.row)
         .collect()
+}
+
+pub fn keyset_pages_visit_every_row_once(maker: &dyn Maker) {
+    let tables = tables(maker);
+    for native in [false, true] {
+        let table = tied(&tables, native);
+        let orders: [(Order, &[&str]); 5] = [
+            (Order::asc("at"), &["at"]),
+            (Order::desc("at"), &["at"]),
+            (Order::desc("kind").then_asc("at"), &["kind", "at"]),
+            (
+                Order::asc("kind").then_desc("at").then_desc("id"),
+                &["kind", "at", "id"],
+            ),
+            (Order::desc("at").then_asc("id"), &["at", "id"]),
+        ];
+        for (order, columns) in orders {
+            let said = format!("native {native}, {order:?}");
+            let whole: Vec<i64> = page(&tables, table, &order, None, 1_000)
+                .iter()
+                .map(|row| row.id)
+                .collect();
+            assert_eq!(whole.len(), 40, "{said}");
+            // Forward, strictly past the last row of each page.
+            let mut seen = Vec::new();
+            let mut after = None;
+            loop {
+                let rows = page(&tables, table, &order, after.take(), 7);
+                let Some(last) = rows.last() else { break };
+                after = Some(Filter::past(&order, &cursor_of(last, columns)));
+                seen.extend(rows.iter().map(|row| row.id));
+                assert!(seen.len() <= 40, "{said}: a row came twice");
+            }
+            assert_eq!(seen, whole, "{said}: every row once, in order");
+            // Backward from the end, in the reversed order.
+            let back = order.reversed();
+            let mut behind = Vec::new();
+            let mut before = None;
+            loop {
+                let rows = page(&tables, table, &back, before.take(), 6);
+                let Some(last) = rows.last() else { break };
+                before = Some(Filter::past(&back, &cursor_of(last, columns)));
+                behind.extend(rows.iter().map(|row| row.id));
+                assert!(behind.len() <= 40, "{said}: a row came twice backward");
+            }
+            behind.reverse();
+            assert_eq!(behind, whole, "{said}: backward");
+            // At or past repeats the cursor's own row first.
+            let first = page(&tables, table, &order, None, 5);
+            let again = page(
+                &tables,
+                table,
+                &order,
+                Some(Filter::at_or_past(&order, &cursor_of(&first[4], columns))),
+                3,
+            );
+            assert_eq!(again[0].id, first[4].id, "{said}");
+            assert_eq!(again[1].id, whole[5], "{said}");
+        }
+    }
+}
+
+pub fn a_cursor_finer_than_a_timestamp_keeps_its_meaning(maker: &dyn Maker) {
+    let tables = tables(maker);
+    let base = at(1_700_000_000, 123_456_000);
+    let later = at(1_700_000_000, 123_457_000);
+    tables
+        .store
+        .write(|tx| {
+            for (id, when) in [(1, base), (2, base), (3, later)] {
+                tx.put(&tables.native, &event(id, when, "k", None))?;
+                tx.put(&tables.spec, &event(id, when, "k", None))?;
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let fine = Value::from(at(1_700_000_000, 123_456_500));
+    let ids = |table: &Table<Event>, order: Order| -> Vec<i64> {
+        page(
+            &tables,
+            table,
+            &order,
+            Some(Filter::past(&order, &[fine.clone(), Value::Int(1)])),
+            10,
+        )
+        .iter()
+        .map(|row| row.id)
+        .collect()
+    };
+    // Between the stored instants: past it ascending is the later row, descending the earlier.
+    for table in [&tables.native, &tables.spec] {
+        assert_eq!(ids(table, Order::asc("at")), [3]);
+        assert_eq!(
+            ids(table, Order::desc("at")),
+            [1, 2],
+            "ties on the key, ascending"
+        );
+        assert_eq!(ids(table, Order::desc("at").then_desc("id")), [2, 1]);
+    }
 }
 
 pub fn an_order_sorts_by_expressions_and_places_empty_values(maker: &dyn Maker) {
@@ -643,6 +780,15 @@ pub fn a_query_is_usage_before_anything_is_sent(maker: &dyn Maker) {
             }),
         ),
         (
+            "may be",
+            Box::new(|tx| {
+                let order = Order::asc("score");
+                let cursor = Filter::past(&order, &[Value::Int(1), Value::Int(1)]);
+                tx.count_of(&Query::table(&tables.spec).filter(cursor))
+                    .map(drop)
+            }),
+        ),
+        (
             "may not be empty",
             Box::new(|tx| {
                 let negated =
@@ -777,4 +923,73 @@ pub fn a_claim_reads_the_busy_pairs_once(maker: &dyn Maker) {
             (3, "queued".to_owned())
         ]
     );
+}
+
+/// The statement a keyset page of `table` sends, as the store renders it, with literals for its
+/// parameters.
+fn keyset_page(database: &coqui_db::Database, table: &str, native: bool) -> String {
+    let at = match (native, database.dialect()) {
+        (true, coqui_db::Dialect::Postgres) => "'2023-11-14 22:13:20+00'::timestamptz".to_owned(),
+        (true, _) => "1700000000000000".to_owned(),
+        (false, _) => "1700000000, 0".to_owned(),
+    };
+    let columns = if native {
+        "\"at\""
+    } else {
+        "\"at\", \"at_nsec\""
+    };
+    format!(
+        "SELECT \"id\" FROM \"{table}\" WHERE ({columns}, \"id\") > ({at}, 5) ORDER BY {}, \"id\" \
+         ASC LIMIT 10",
+        columns
+            .split(", ")
+            .map(|column| format!("{column} ASC"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+pub fn a_keyset_cursor_over_an_indexed_order_uses_the_index(maker: &dyn Maker) {
+    let tables = tables(maker);
+    tied(&tables, false);
+    tied(&tables, true);
+    let database = maker.database().unwrap();
+    for (table, native) in [("events", false), ("stamped", true)] {
+        let query = keyset_page(&database, table, native);
+        let shown = plan(&database, &query);
+        match database.dialect() {
+            coqui_db::Dialect::Postgres => assert!(
+                shown.contains(&format!(
+                    "Index Cond: (ROW({}",
+                    if native { "at" } else { "at, at_nsec" }
+                )),
+                "{query}\n{shown}"
+            ),
+            _ => assert!(
+                shown.contains("SEARCH") && shown.contains("INDEX"),
+                "{query}\n{shown}"
+            ),
+        }
+        println!("{query}\n{shown}");
+        // A descending order of columns that may not be empty is read from the same index.
+        let back = format!(
+            "SELECT \"id\" FROM \"{table}\" WHERE 1 = 1 ORDER BY {} \"id\" DESC LIMIT 10",
+            if native {
+                "\"at\" DESC,"
+            } else {
+                "\"at\" DESC, \"at_nsec\" DESC,"
+            }
+        );
+        let shown = plan(&database, &back);
+        match database.dialect() {
+            coqui_db::Dialect::Postgres => {
+                assert!(shown.contains("Scan Backward using"), "{back}\n{shown}");
+            }
+            _ => assert!(
+                shown.contains("INDEX") && !shown.contains("TEMP B-TREE"),
+                "{back}\n{shown}"
+            ),
+        }
+        println!("{back}\n{shown}");
+    }
 }

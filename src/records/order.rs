@@ -23,7 +23,7 @@ use crate::value::Value;
 /// An empty value comes first ascending and last descending, unless
 /// [`empty_first`](Self::empty_first) or [`empty_last`](Self::empty_last) says otherwise for a
 /// key. [`reversed`](Self::reversed) is the exact reverse, the key columns added at the end
-/// included.
+/// included, which is how a page is read backwards with [`Filter::past`](super::Filter::past).
 /// Text and bytes sort by their bytes on every store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use]
@@ -77,6 +77,14 @@ fn same(left: &Term, right: &Term) -> bool {
         | (Term::Coalesce(a, b), Term::Coalesce(c, d)) => same(a, c) && same(b, d),
         _ => left == right,
     }
+}
+
+/// A column of a cursor: a key of the order, or a key column the order does not name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CursorKey {
+    pub(crate) column: String,
+    pub(crate) kind: ColumnKind,
+    pub(crate) descending: bool,
 }
 
 impl Order {
@@ -225,6 +233,49 @@ impl Order {
             }
         }
         Ok(())
+    }
+
+    /// The columns a cursor over this order holds, in order: its keys, then the key columns of
+    /// `def` it does not name. Each is a column that may not be empty.
+    pub(crate) fn cursor_keys(&self, def: &Def) -> Result<Vec<CursorKey>> {
+        let mut keys = Vec::with_capacity(self.keys.len() + def.key.len());
+        let mut add = |column: &str, descending: bool| -> Result<()> {
+            let kind = column_kind(def, column)?;
+            if kind == ColumnKind::Nested {
+                return Err(Error::usage(format!(
+                    "table {}: nested column {column} has no order",
+                    def.name
+                )));
+            }
+            if nullable(def, column) {
+                return Err(Error::usage(format!(
+                    "table {}: a cursor's columns may not be empty, and {column} may be",
+                    def.name
+                )));
+            }
+            keys.push(CursorKey {
+                column: column.to_owned(),
+                kind,
+                descending,
+            });
+            Ok(())
+        };
+        for key in &self.keys {
+            match &key.by {
+                By::Column(column) => add(column, key.descending)?,
+                By::Expr(_) => {
+                    return Err(Error::usage(format!(
+                        "table {}: a cursor follows an order of columns, and this one sorts by \
+                         an expression",
+                        def.name
+                    )));
+                }
+            }
+        }
+        for index in self.tie(def) {
+            add(def.columns[index].name(), self.tie_descending)?;
+        }
+        Ok(keys)
     }
 }
 

@@ -11,7 +11,7 @@
 
 use super::clause;
 use super::expr::{self, Term};
-use super::order::nullable;
+use super::order::{Order, nullable};
 use super::query::Query;
 use super::row;
 use super::table::{ColumnKind, Def, REVISION};
@@ -43,9 +43,21 @@ pub(crate) enum Node {
     InQuery(Vec<String>, Box<Query>),
     /// Two expressions compared, as [`Expr::eq`](super::Expr::eq) and the others make them.
     Expr(Op, Term, Term),
+    /// The rows after a cursor in an order.
+    Past(Box<Cursor>),
     Not(Box<Node>),
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
+}
+
+/// A position in an order: the values of a row's order columns, then its key columns the order
+/// does not name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Cursor {
+    pub(crate) order: Order,
+    pub(crate) values: Vec<Value>,
+    /// Whether the row at the cursor is answered too.
+    pub(crate) inclusive: bool,
 }
 
 /// The rows a query answers: conditions on columns, joined with [`and`](Self::and) and
@@ -72,8 +84,9 @@ pub(crate) enum Node {
 /// [`Timestamp`]: super::ColumnKind::Timestamp
 ///
 /// [`in_query`](Self::in_query) compares a column with what a [`Query`] answers, read by the
-/// database, so a set of any size is never sent. [`Expr`](super::Expr)'s comparisons compare
-/// expressions over a row, such as a column with [`Expr::now`](super::Expr::now).
+/// database, so a set of any size is never sent. [`past`](Self::past) and
+/// [`at_or_past`](Self::at_or_past) are keyset cursors. [`Expr`](super::Expr)'s comparisons
+/// compare expressions over a row, such as a column with [`Expr::now`](super::Expr::now).
 ///
 /// What a filter names is checked against the table before anything is sent: an unknown
 /// column, a value of another kind and `NULL` as a value are `Usage`.
@@ -206,6 +219,37 @@ impl Filter {
         ))
     }
 
+    /// The rows after `cursor` in `order`, a keyset page's next rows: strictly after, so the row
+    /// at the cursor is not answered again.
+    ///
+    /// `cursor` holds a row's values of `order`'s columns, in order, then of the table's key
+    /// columns `order` does not name (the tie-break the order adds), so a row is taken from the
+    /// last page as it was answered. Each of these columns may not be empty, and an order by an
+    /// expression has no cursor: `Usage` otherwise, as for a cursor of another length. When
+    /// every column runs one way the filter is one row comparison, `(a, b) > ($1, $2)`, which
+    /// an index on those columns in that order serves on both stores; with mixed directions it
+    /// is the comparison expanded, `a > $1 OR (a = $1 AND b < $2)`. A `TimeSpec` column is its
+    /// two columns, and a `Timestamp` value finer than a microsecond keeps its meaning against
+    /// the floored values stored, as [`gt`](Self::gt) and [`lt`](Self::lt) do. The page before
+    /// is `past` in [`Order::reversed`], read in that order and turned around.
+    pub fn past(order: &Order, cursor: &[Value]) -> Self {
+        Self::cursor(order, cursor, false)
+    }
+
+    /// The row at `cursor` and the rows after it in `order`: [`past`](Self::past) with the
+    /// cursor's own row included.
+    pub fn at_or_past(order: &Order, cursor: &[Value]) -> Self {
+        Self::cursor(order, cursor, true)
+    }
+
+    fn cursor(order: &Order, cursor: &[Value], inclusive: bool) -> Self {
+        Self(Node::Past(Box::new(Cursor {
+            order: order.clone(),
+            values: cursor.to_vec(),
+            inclusive,
+        })))
+    }
+
     /// Rows this filter and `other` both answer.
     pub fn and(self, other: Filter) -> Self {
         Self(Node::And(Box::new(self.0), Box::new(other.0)))
@@ -329,6 +373,7 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>, negated: bool) -> Res
         }
         Node::InQuery(columns, query) => check_in_query(def, columns, query, dialect, negated),
         Node::Expr(_, left, right) => expr::check_compare(def, left, right).map(|_| ()),
+        Node::Past(cursor) => cursor.check(def),
         Node::Not(inner) => {
             if is_all(inner) {
                 return Err(Error::usage(format!(
@@ -392,6 +437,25 @@ fn check_in_query(
         }
     }
     Ok(())
+}
+
+impl Cursor {
+    /// Refuses a cursor `def`'s rows cannot be placed against.
+    fn check(&self, def: &Def) -> Result<()> {
+        let keys = self.order.cursor_keys(def)?;
+        if keys.len() != self.values.len() {
+            return Err(Error::usage(format!(
+                "table {}: a cursor over this order holds {} values, the order's columns then \
+                 the key columns it does not name, and {} are given",
+                def.name,
+                keys.len(),
+                self.values.len()
+            )));
+        }
+        keys.iter()
+            .zip(&self.values)
+            .try_for_each(|(key, value)| check_value(def, &key.column, value))
+    }
 }
 
 fn check_parameters(def: &Def, found: &[clause::Parameter], given: usize) -> Result<()> {

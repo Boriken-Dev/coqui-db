@@ -407,6 +407,12 @@ mod tests {
             .distinct()
             .order(Order::asc_by(Expr::column("item").add(Expr::value(1))));
         assert!(refused(by_expr).contains("never an expression"));
+        let cursor = Filter::past(&Order::asc("score"), &[Value::Int(1), Value::Int(1)]);
+        let nullable = Query::table(&events()).filter(cursor);
+        assert!(refused(nullable).contains("score may be"));
+        let short =
+            Query::table(&events()).filter(Filter::past(&Order::asc("kind"), &["k".into()]));
+        assert!(refused(short).contains("2 values"));
         let negated = Query::table(&events())
             .filter(Filter::in_query("score", Query::table(&events()).columns(&["score"])).not());
         assert!(refused(negated).contains("may not be empty"));
@@ -485,6 +491,109 @@ mod tests {
             sql(&limited, Dialect::Sqlite),
             "SELECT \"id\" FROM \"events\" WHERE (\"id\" IN (SELECT \"item\" FROM \"tags\" WHERE \
              1 = 1 LIMIT $1)) IS NOT TRUE ORDER BY \"id\" ASC"
+        );
+    }
+
+    #[test]
+    fn a_cursor_is_one_row_comparison_when_its_columns_run_one_way() {
+        let at = "2026-01-02T03:04:05.123456789Z";
+        let up = Order::asc("at");
+        let query = |filter: Filter| Query::table(&events()).filter(filter);
+        let (text, values) = sent(
+            &query(Filter::past(&up, &[at.into(), Value::Int(7)])),
+            Dialect::Sqlite,
+        );
+        assert_eq!(
+            text,
+            "SELECT \"id\" FROM \"events\" WHERE (\"at\", \"at_nsec\", \"id\") > ($1, $2, $3) \
+             ORDER BY \"id\" ASC"
+        );
+        assert_eq!(
+            values,
+            [
+                Value::Int(1_767_323_045),
+                Value::Int(123_456_789),
+                Value::Int(7)
+            ]
+        );
+        let down = Order::desc("at").then_desc("id");
+        assert_eq!(
+            sql(
+                &query(Filter::at_or_past(&down, &[at.into(), Value::Int(7)])),
+                Dialect::Postgres
+            ),
+            "SELECT \"id\" FROM \"events\" WHERE (\"at\", \"at_nsec\", \"id\") <= ($1, $2, $3) \
+             ORDER BY \"id\" ASC"
+        );
+        let mixed = Order::desc("kind").then_asc("at");
+        assert_eq!(
+            sql(
+                &query(Filter::past(
+                    &mixed,
+                    &["k".into(), at.into(), Value::Int(7)]
+                )),
+                Dialect::Sqlite
+            ),
+            "SELECT \"id\" FROM \"events\" WHERE (\"kind\" < $1 OR (\"kind\" = $1 AND (\"at\" > \
+             $2 OR (\"at\" = $2 AND (\"at_nsec\" > $3 OR (\"at_nsec\" = $3 AND \"id\" > $4)))))) \
+             ORDER BY \"id\" ASC"
+        );
+        // The page a keyset cursor reads, as the index evidence of the record suite sends it.
+        let paged = Query::table(&events())
+            .filter(Filter::past(&up, &[at.into(), Value::Int(5)]))
+            .order(up.clone())
+            .limit(10);
+        assert_eq!(
+            sql(&paged, Dialect::Sqlite),
+            "SELECT \"id\" FROM \"events\" WHERE (\"at\", \"at_nsec\", \"id\") > ($1, $2, $3) \
+             ORDER BY \"at\" ASC, \"at_nsec\" ASC, \"id\" ASC LIMIT $4"
+        );
+        let back = up.reversed();
+        assert_eq!(
+            sql(
+                &query(Filter::past(&back, &[at.into(), Value::Int(7)])),
+                Dialect::Sqlite
+            ),
+            "SELECT \"id\" FROM \"events\" WHERE (\"at\", \"at_nsec\", \"id\") < ($1, $2, $3) \
+             ORDER BY \"id\" ASC"
+        );
+    }
+
+    #[test]
+    fn a_cursor_on_a_native_instant_keeps_a_finer_value_exact() {
+        let fine = "2026-01-02T03:04:05.123456789Z";
+        let whole = "2026-01-02T03:04:05.123456Z";
+        let query = |order: &Order, at: &str| {
+            Query::table(&stamped()).filter(Filter::past(order, &[at.into(), Value::Int(7)]))
+        };
+        let up = Order::asc("at");
+        let (text, values) = sent(&query(&up, whole), Dialect::Postgres);
+        assert_eq!(
+            text,
+            "SELECT \"id\" FROM \"stamped\" WHERE (\"at\", \"id\") > ($1::text::timestamptz, $2) \
+             ORDER BY \"id\" ASC"
+        );
+        assert_eq!(
+            values,
+            [Value::from("2026-01-02 03:04:05.123456+00"), Value::Int(7)]
+        );
+        let paged = query(&up, whole).order(up.clone()).limit(10);
+        assert_eq!(
+            sql(&paged, Dialect::Postgres),
+            "SELECT \"id\" FROM \"stamped\" WHERE (\"at\", \"id\") > ($1::text::timestamptz, \
+             $2) ORDER BY \"at\" ASC, \"id\" ASC LIMIT $3"
+        );
+        // No stored value equals a finer one: past it ascending is past its floor, whatever
+        // the key; descending, at or before its floor.
+        let (text, values) = sent(&query(&up, fine), Dialect::Sqlite);
+        assert_eq!(
+            text,
+            "SELECT \"id\" FROM \"stamped\" WHERE \"at\" > $1 ORDER BY \"id\" ASC"
+        );
+        assert_eq!(values, [Value::Int(1_767_323_045_123_456)]);
+        assert_eq!(
+            sql(&query(&up.reversed(), fine), Dialect::Sqlite),
+            "SELECT \"id\" FROM \"stamped\" WHERE \"at\" <= $1 ORDER BY \"id\" ASC"
         );
     }
 

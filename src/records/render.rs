@@ -14,7 +14,7 @@ use alloc::collections::BTreeSet;
 
 use super::clause;
 use super::expr::{self, Kind, Lowered, Render};
-use super::filter::{Filter, Node, Op, column_kind};
+use super::filter::{Cursor, Filter, Node, Op, column_kind};
 use super::instant;
 use super::order::{By, Order, Sortable, nullable};
 use super::plan::{Param, Statement};
@@ -1009,6 +1009,83 @@ fn not_exists(
     )
 }
 
+/// The rows past a checked cursor in its order: one row comparison when every column runs one
+/// way, which an index on them serves, else the comparison expanded. A `Timestamp` value finer
+/// than the microseconds stored is never equal to one, so the comparison ends at it: past its
+/// floor ascending, at or before its floor descending.
+fn past(def: &Def, cursor: &Cursor, dialect: Dialect, place: &mut Place<'_>) -> String {
+    let Ok(keys) = cursor.order.cursor_keys(def) else {
+        return "1 = 0".to_owned();
+    };
+    // Each SQL column, whether it runs descending, and what stands for the cursor's value.
+    let mut parts: Vec<(String, bool, String)> = Vec::new();
+    let mut ended = false;
+    for (key, value) in keys.iter().zip(&cursor.values) {
+        let column = quote(&key.column);
+        match key.kind {
+            ColumnKind::TimeSpec => {
+                let Some(at) = instant_value(value) else {
+                    return "1 = 0".to_owned();
+                };
+                let seconds = place.put(&Value::Int(at.seconds()), ColumnKind::Int, dialect);
+                let nanos = Value::Int(i64::from(at.nanoseconds()));
+                let nanos = place.put(&nanos, ColumnKind::Int, dialect);
+                parts.push((column, key.descending, seconds));
+                parts.push((
+                    quote(&nanoseconds_column(&key.column)),
+                    key.descending,
+                    nanos,
+                ));
+            }
+            ColumnKind::Timestamp => {
+                let Some(at) = instant_value(value) else {
+                    return "1 = 0".to_owned();
+                };
+                let floor = instant::floor_microseconds(at);
+                parts.push((column, key.descending, place.timestamp(floor, dialect)));
+                if floor != at {
+                    ended = true;
+                    break;
+                }
+            }
+            kind => parts.push((column, key.descending, place.put(value, kind, dialect))),
+        }
+    }
+    let Some((_, last_descending, _)) = parts.last().cloned() else {
+        return "1 = 0".to_owned();
+    };
+    let inclusive = if ended {
+        last_descending
+    } else {
+        cursor.inclusive
+    };
+    let symbol = |descending: bool, inclusive: bool| match (descending, inclusive) {
+        (false, false) => ">",
+        (false, true) => ">=",
+        (true, false) => "<",
+        (true, true) => "<=",
+    };
+    if parts
+        .iter()
+        .all(|(_, descending, _)| *descending == last_descending)
+    {
+        let op = symbol(last_descending, inclusive);
+        let columns = row_of(parts.iter().map(|(column, ..)| column.clone()));
+        let values = row_of(parts.iter().map(|(.., value)| value.clone()));
+        return format!("{columns} {op} {values}");
+    }
+    let mut parts = parts.into_iter().rev();
+    let Some((column, descending, value)) = parts.next() else {
+        return "1 = 0".to_owned();
+    };
+    let mut text = format!("{column} {} {value}", symbol(descending, inclusive));
+    for (column, descending, value) in parts {
+        let op = symbol(descending, false);
+        text = format!("({column} {op} {value} OR ({column} = {value} AND {text}))");
+    }
+    text
+}
+
 fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope: &str) -> String {
     let kind = |column: &str| column_kind(def, column).unwrap_or(ColumnKind::Nested);
     match node {
@@ -1093,6 +1170,7 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope
             let outer = row_of(columns.iter().flat_map(|column| column_parts(def, column)));
             format!("{outer} IN ({})", select::subquery(query, dialect, params))
         }
+        Node::Past(cursor) => past(def, cursor, dialect, place),
         Node::Not(inner) => match (&**inner, place) {
             (Node::InQuery(columns, query), Place::Sent(params)) if query.is_plain() => {
                 not_exists(def, columns, query, dialect, params, scope)

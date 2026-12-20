@@ -623,8 +623,8 @@ impl<T> Table<T> {
     ///
     /// `only` is a filter of this table as [`Filter`] describes it, written into the index as
     /// SQL with its values in place (a number that is not finite is refused);
-    /// a filter comparing with a query ([`Filter::in_query`], [`Filter::in_select`]) is
-    /// refused. Each store reads it its own way, so a query uses the
+    /// a filter comparing with a query ([`Filter::in_query`], [`Filter::in_select`]) and a
+    /// cursor ([`Filter::past`]) are refused. Each store reads it its own way, so a query uses the
     /// index when its own conditions name the same columns and values (SQLite asks that they
     /// appear in the query as they do in `only`). The index's name holds a hash of `only`:
     /// changing it makes another index, for a step to add.
@@ -829,6 +829,7 @@ fn fixed(node: &Node) -> core::result::Result<(), String> {
     match node {
         Node::InSelect(..) => Err("an in_select filter is refused".to_owned()),
         Node::InQuery(..) => Err("an in_query filter is refused".to_owned()),
+        Node::Past(_) => Err("a cursor is refused".to_owned()),
         Node::Not(inner) => fixed(inner),
         Node::Compare(_, _, value) => writable(value),
         Node::In(_, values) => values.iter().try_for_each(writable),
