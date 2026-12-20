@@ -128,6 +128,10 @@ impl Step {
     /// `into` cannot hold, refuses the whole upgrade with `InvalidData` naming the table and the
     /// field, and the store is left as it was, every row kept.
     ///
+    /// `convert` may run more than once over every row: a migration the database fails as
+    /// `Contended` (a deadlock with a writer) runs again from the start, up to 4 runs. It must
+    /// have no side effects; only the record it returns counts.
+    ///
     /// The old table is dropped with everything it holds beyond its columns. An index of it is
     /// carried over when `into` declares a like one (the same columns, and the same filter for
     /// a partial one), or when the schema's [`objects`](RecordSchemaBuilder::objects) declare

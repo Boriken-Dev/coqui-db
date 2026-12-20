@@ -799,7 +799,9 @@ new table's sequence moves past every key the old one assigned, whatever its key
 `convert` refuses or `into` cannot hold refuses the whole upgrade with `InvalidData` naming the
 table, the row's key (an integer key as it is; a text or bytes key, which may be a secret, only by
 its length; `Error::row_key` gives it whole) and the field (and, for an instant, the value), and
-every row stays. No step drops rows.
+every row stays. No step drops rows. `convert` may run more than once over every row (a migration
+failed as `Contended` runs again from the start, up to 4 runs), so it must have no side effects:
+only the record it returns counts.
 The table a copy makes ends as one made fresh: its revision column defaults to 0 and, on PostgreSQL,
 its primary key is named `<table>_pkey`. `from` is dropped with all it holds: an index of it is
 carried over when `into` declares an index on the same columns, and any other index, unique index,
