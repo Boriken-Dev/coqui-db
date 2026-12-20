@@ -425,6 +425,12 @@ impl Expr {
     pub fn duration(span: core::time::Duration) -> Expr;   // a span of nanoseconds, to add to an instant
     pub fn now() -> Expr;                                  // the transaction's clock: RecordTx::now
     pub fn add(self, other: Expr) -> Expr;  pub fn sub(self, other: Expr) -> Expr;  pub fn coalesce(self, other: Expr) -> Expr;
+    pub fn mul(self, other: Expr) -> Expr;  pub fn div(self, other: Expr) -> Expr;   // numbers; / 0 is empty
+    pub fn floor(self) -> Expr;  pub fn least(self, other: Expr) -> Expr;  pub fn byte_length(self) -> Expr;
+    pub fn named(self, name: &str) -> Expr;   // its name in Query::select, an order and group_by
+    pub fn count() -> Expr;  pub fn count_distinct(of: Expr) -> Expr;   // aggregates: select, having, a grouped order
+    pub fn min(of: Expr) -> Expr;  pub fn max(of: Expr) -> Expr;  pub fn avg(of: Expr) -> Expr;  pub fn sum(of: Expr) -> Expr;
+    pub fn running_sum(column: &str, order: &Order) -> Expr;   // select and having of a query not grouped
     pub fn eq(self, other: Expr) -> Filter;   // also ne, lt, le, gt, ge: a Filter comparing two expressions
 }
 pub struct Order;   // Debug, Clone, PartialEq, Eq, Default (by key); #[must_use]
@@ -438,7 +444,10 @@ pub struct Query;   // Debug, Clone, PartialEq; #[must_use]; a read of one table
 impl Query {
     pub fn table<T>(table: &Table<T>) -> Query;   // its key columns, every row
     pub fn columns(self, names: &[&str]) -> Query;   // in place of the key columns; REVISION allowed
+    pub fn select(self, exprs: impl IntoIterator<Item = Expr>) -> Query;   // expressions in place of columns
     pub fn filter(self, filter: Filter) -> Query;    // and-ed with an earlier one
+    pub fn group_by(self, names: &[&str]) -> Query;   // columns or named select items
+    pub fn having(self, filter: Filter) -> Query;    // over the groups, or the rows with their running sums
     pub fn distinct(self) -> Query;
     pub fn order(self, order: Order) -> Query;  pub fn limit(self, rows: u64) -> Query;  pub fn offset(self, rows: u64) -> Query;
     pub fn union(self, other: Query) -> Query;  pub fn intersect(self, other: Query) -> Query;  pub fn except(self, other: Query) -> Query;
@@ -752,8 +761,41 @@ each row into a tuple of `Cell`s, one per column: a width or a cell kind that do
 `Usage` before sending, an empty value read into a cell that is not an `Option` `InvalidData`; an
 instant of either kind reads as a `Timestamp` (a `Value` cell gets its RFC 3339 text). A read of one
 table with no order answers in key order. `rows` reads whole rows of a plain query of `table` (no
-columns chosen, set operation or `distinct`). `count_of` is `SELECT count(*) FROM (query)`, `exists`
-`SELECT EXISTS (query)`.
+columns or expressions chosen, grouping, set operation or `distinct`). `count_of` is
+`SELECT count(*) FROM (query)`, `exists` `SELECT EXISTS (query)`.
+
+`select(exprs)` answers expressions in place of columns, each named by `named`, its column, or
+`expression {n}`: an instant expression reads as a `Timestamp`, a number as `f64` (made one on SQLite),
+`floor` as `i64`. `mul` and `div` take numbers (`/ 0` is empty on both stores, integers divide toward
+zero), `floor` is an integer (toward minus infinity), `least` takes two numbers that may not be empty,
+`byte_length` counts the bytes of text or bytes.
+
+`group_by(names)` makes the rows the filter keeps into groups, one per value of table columns or of
+`select` items `named` so (worked out per row, values in them sent once; an instant expression is
+`Usage`); empty values make one group. A grouped query answers grouping names, aggregates and
+expressions of them; a column neither grouped nor inside an aggregate is `Usage`, as is an aggregate
+in `filter`, inside another, or in a query's order that is not grouped. With aggregates and no
+`group_by`, every row is one group, answered once even over no row. `having` filters the groups. Its
+order names what it answers, grouping names or aggregates, and adds the grouping names it leaves out
+(ascending), so ties sort alike on both stores; with no order it is by the grouping. Aggregates:
+`count()` and `count_distinct(e)` are integers, never empty; `min`/`max` take any kind but a boolean,
+text and bytes by their bytes, an instant to the nanosecond (a `TimeSpec`'s seconds and nanoseconds
+compared together; a native `Timestamp`'s microseconds); `avg` is a number of numbers (an instant is
+`Usage`); `sum` is an integer of integers, an error on both stores past 64 bits, else a number. They
+leave empty values out and are empty when every value is, or over no row. A grouped query takes no
+`distinct`; it is a side of a set operation, the query of an `in_query`, counted by `count_of`, and
+paged by `past` in its `having`. Sent as `SELECT … FROM (SELECT <keys>, <aggregates> FROM (SELECT
+*, <key expressions> FROM t WHERE …) AS s1 GROUP BY <keys>) AS s2 WHERE <having> ORDER BY …`.
+
+`Expr::running_sum(column, order)` is the sum of a number column over a row and every row before it
+in `order`, among the rows the filter keeps: `sum(c) OVER (ORDER BY … ROWS BETWEEN UNBOUNDED
+PRECEDING AND CURRENT ROW)`. `order` is a cursor's (columns that may not be empty, never an
+expression) and gets the key columns it does not name as tie-break, so tied rows are summed in one
+order everywhere. It stands in `select` and `having`, which then filters the rows after the sums
+(the store wraps the query in one of its own); never with grouping or `distinct`. The newest lines
+of a conversation within a budget: `having(Expr::running_sum("bytes",
+&Order::desc("at")).sub(Expr::column("bytes")).lt(Expr::value(budget)))`; pruning the rest is
+`delete_where(&t, &Filter::in_query("id", <the same query with ge>))`.
 
 `in_query(column, query)` is `column IN (query)` and `tuple_in_query(columns, query)` `(a, b) IN
 (query)`, read by the database in the same statement: no set is sent, whatever its size, and the

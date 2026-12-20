@@ -147,6 +147,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its precedence on both stores; `RecordTx::select` reads each row into a tuple of `Cell`s (`i64`,
   `f64`, `bool`, `String`, `Vec<u8>`, `Timestamp`, `Value`, `Option` of one), `rows` reads whole
   rows, and `count_of` and `exists` answer how many and whether. Checked before anything is sent.
+- Records: `Query::select` answers typed expressions in place of columns, each under its
+  `Expr::named` name; `Expr::mul`, `div` (`/ 0` is empty on both stores), `floor`, `least` and
+  `byte_length` answer alike on SQLite and PostgreSQL.
+- Records: `Query::group_by` and `having`, with the aggregates `Expr::count`, `count_distinct`,
+  `min`, `max`, `avg` and `sum`, read in one statement on both stores; a group key may be an
+  expression holding values. The minimum or maximum of an instant compares it to the nanosecond, an
+  integer sum past 64 bits is an error on both stores, and a grouped order is tie-broken by the
+  grouping. A grouped query is a side of a set operation, the query of `in_query` and paged by a
+  cursor in `having`.
+- Records: `Expr::running_sum`, the sum of a column over the rows before each one in an order
+  tie-broken by the key, answered by `select` and filtered by `having`, so the newest rows within a
+  budget are read, or the rest deleted through `in_query`, in one statement.
 - Records: `Filter::in_query` and `tuple_in_query` compare columns with what a `Query` answers, in
   the same statement; negated, a plain query of one table is sent as `NOT EXISTS`. `Filter::not`
   answers every row its filter does not, rows with empty columns included; `Filter::not_null`.

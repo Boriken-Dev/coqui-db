@@ -419,7 +419,7 @@ impl<'a> RecordTx<'a> {
 
     /// The whole rows a query of `table` answers, as [`find`](Self::find) reads them, in its
     /// order then by key, its limit and offset applied: `query` reads `table` alone, with no
-    /// set operation, chosen columns or `distinct`.
+    /// set operation, chosen columns or expressions, grouping or `distinct`.
     ///
     /// # Errors
     ///

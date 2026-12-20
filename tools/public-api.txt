@@ -48,18 +48,31 @@ pub fn coqui_db::records::Column::name(&self) -> &str
 pub struct coqui_db::records::Expr(_)
 impl coqui_db::records::Expr
 pub fn coqui_db::records::Expr::add(self, coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::avg(coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::byte_length(self) -> Self
 pub fn coqui_db::records::Expr::coalesce(self, coqui_db::records::Expr) -> Self
 pub fn coqui_db::records::Expr::column(&str) -> Self
+pub fn coqui_db::records::Expr::count() -> Self
+pub fn coqui_db::records::Expr::count_distinct(coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::div(self, coqui_db::records::Expr) -> Self
 pub fn coqui_db::records::Expr::duration(core::time::Duration) -> Self
 pub fn coqui_db::records::Expr::eq(self, coqui_db::records::Expr) -> coqui_db::records::Filter
+pub fn coqui_db::records::Expr::floor(self) -> Self
 pub fn coqui_db::records::Expr::ge(self, coqui_db::records::Expr) -> coqui_db::records::Filter
 pub fn coqui_db::records::Expr::gt(self, coqui_db::records::Expr) -> coqui_db::records::Filter
 pub fn coqui_db::records::Expr::le(self, coqui_db::records::Expr) -> coqui_db::records::Filter
+pub fn coqui_db::records::Expr::least(self, coqui_db::records::Expr) -> Self
 pub fn coqui_db::records::Expr::lt(self, coqui_db::records::Expr) -> coqui_db::records::Filter
+pub fn coqui_db::records::Expr::max(coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::min(coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::mul(self, coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::named(self, &str) -> Self
 pub fn coqui_db::records::Expr::ne(self, coqui_db::records::Expr) -> coqui_db::records::Filter
 pub fn coqui_db::records::Expr::now() -> Self
 pub fn coqui_db::records::Expr::null() -> Self
+pub fn coqui_db::records::Expr::running_sum(&str, &coqui_db::records::Order) -> Self
 pub fn coqui_db::records::Expr::sub(self, coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::sum(coqui_db::records::Expr) -> Self
 pub fn coqui_db::records::Expr::value(impl core::convert::Into<coqui_db::Value>) -> Self
 pub struct coqui_db::records::Filter(_)
 impl coqui_db::records::Filter
@@ -104,10 +117,13 @@ pub fn coqui_db::records::Query::columns(self, &[&str]) -> Self
 pub fn coqui_db::records::Query::distinct(self) -> Self
 pub fn coqui_db::records::Query::except(self, coqui_db::records::Query) -> Self
 pub fn coqui_db::records::Query::filter(self, coqui_db::records::Filter) -> Self
+pub fn coqui_db::records::Query::group_by(self, &[&str]) -> Self
+pub fn coqui_db::records::Query::having(self, coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Query::intersect(self, coqui_db::records::Query) -> Self
 pub fn coqui_db::records::Query::limit(self, u64) -> Self
 pub fn coqui_db::records::Query::offset(self, u64) -> Self
 pub fn coqui_db::records::Query::order(self, coqui_db::records::Order) -> Self
+pub fn coqui_db::records::Query::select(self, impl core::iter::traits::collect::IntoIterator<Item = coqui_db::records::Expr>) -> Self
 pub fn coqui_db::records::Query::table<T>(&coqui_db::records::Table<T>) -> Self
 pub fn coqui_db::records::Query::union(self, coqui_db::records::Query) -> Self
 pub struct coqui_db::records::RecordSchema

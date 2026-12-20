@@ -53,7 +53,8 @@ cargo add coqui-db --features sqlite,postgres
   (`assigned_key`) or as its own field (`assigned_key_field`). A `Store` checks filters against
   the table before sending them, reads through typed queries (`Query`: set operations whose
   method chain is the precedence, `in_query` against a query the database reads, keyset cursors
-  an index serves, `select` into tuples of Rust values),
+  an index serves, `select` into tuples of Rust values, typed expressions, `group_by` with
+  aggregates, and running sums over an order),
   stamps each write with a revision for `update_if`, sets columns from expressions over the row
   (`update_where`, `Expr::now()` the transaction's clock), counts (`increment`) and takes rows,
   holds every table a transaction writes in one statement first (`hold`, which a schema may
