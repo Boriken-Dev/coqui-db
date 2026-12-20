@@ -239,12 +239,23 @@ pub(crate) fn encode<T: Walk + ?Sized>(
 }
 
 /// The record `cells`, one per column of `def`, read as a `T`. An empty column is a field the
-/// record leaves out.
+/// record leaves out. A timestamp column holds nanoseconds, and a real number there is refused.
 pub(crate) fn decode<T: FromWalk>(def: &Def, cells: &[Value]) -> Result<T> {
+    read_row(def, cells, false)
+}
+
+/// As [`decode`], for a copy's read of the old table: a real number in a timestamp column is
+/// the Unix seconds a table of an earlier layout holds.
+pub(crate) fn decode_copied<T: FromWalk>(def: &Def, cells: &[Value]) -> Result<T> {
+    read_row(def, cells, true)
+}
+
+fn read_row<T: FromWalk>(def: &Def, cells: &[Value], seconds: bool) -> Result<T> {
     let mut failure = None;
     let read = T::from_walk(RowWalker {
         def,
         cells,
+        seconds,
         failure: &mut failure,
     });
     if let Some(failure) = failure {
@@ -775,12 +786,20 @@ impl MapVisitor for Skipped<Scalar> {
 struct RowWalker<'a> {
     def: &'a Def,
     cells: &'a [Value],
+    /// Whether a real number in a timestamp column is read as Unix seconds.
+    seconds: bool,
     failure: &'a mut Option<Error>,
 }
 
 impl Walker for RowWalker<'_> {
     fn build<B: Build>(self, build: B) -> core::result::Result<B::Out, MapError> {
-        build.map(StoredFields::new(self.def, self.cells, None, self.failure))
+        build.map(StoredFields::new(
+            self.def,
+            self.cells,
+            None,
+            self.seconds,
+            self.failure,
+        ))
     }
 }
 
@@ -789,6 +808,7 @@ struct GroupWalker<'a> {
     def: &'a Def,
     cells: &'a [Value],
     group: usize,
+    seconds: bool,
     failure: &'a mut Option<Error>,
 }
 
@@ -798,6 +818,7 @@ impl Walker for GroupWalker<'_> {
             self.def,
             self.cells,
             Some(self.group),
+            self.seconds,
             self.failure,
         ))
     }
@@ -811,6 +832,7 @@ struct StoredFields<'a> {
     slots: Vec<Slot>,
     next: usize,
     pending: Option<Slot>,
+    seconds: bool,
     failure: &'a mut Option<Error>,
 }
 
@@ -819,6 +841,7 @@ impl<'a> StoredFields<'a> {
         def: &'a Def,
         cells: &'a [Value],
         container: Option<usize>,
+        seconds: bool,
         failure: &'a mut Option<Error>,
     ) -> Self {
         Self {
@@ -827,6 +850,7 @@ impl<'a> StoredFields<'a> {
             slots: def.slots(container),
             next: 0,
             pending: None,
+            seconds,
             failure,
         }
     }
@@ -884,6 +908,7 @@ impl MapWalker for StoredFields<'_> {
                     def: self.def,
                     cells: self.cells,
                     group,
+                    seconds: self.seconds,
                     failure: &mut *self.failure,
                 });
             }
@@ -919,13 +944,21 @@ impl MapWalker for StoredFields<'_> {
                      keeps, {INSTANTS}"
                 ))),
             },
-            (ColumnKind::Timestamp, Value::Real(seconds)) => match instant_of_seconds(*seconds) {
-                Some(at) => seed.read(Cell::Text(&at.to_string())),
-                None => Err(self.fail(format!(
-                    "column {name} holds {seconds:?} Unix seconds, outside the instants a record \
-                     keeps, {INSTANTS}"
-                ))),
-            },
+            (ColumnKind::Timestamp, Value::Real(seconds)) if self.seconds => {
+                match instant_of_seconds(*seconds) {
+                    Some(at) => seed.read(Cell::Text(&at.to_string())),
+                    None => Err(self.fail(format!(
+                        "column {name} holds {seconds:?} Unix seconds, outside the instants a \
+                         record keeps, {INSTANTS}"
+                    ))),
+                }
+            }
+            // A table that is not STRICT takes a real from SQL into an INTEGER column, and keeps
+            // a whole one as an integer: reading either as seconds would mix two units.
+            (ColumnKind::Timestamp, Value::Real(number)) => Err(self.fail(format!(
+                "column {name} holds the real number {number:?}, where a whole number of \
+                 nanoseconds since 1970-01-01T00:00:00Z is kept"
+            ))),
             _ => Err(self.fail(format!(
                 "column {name} holds a value of another kind than {}",
                 kind_name(column.kind())

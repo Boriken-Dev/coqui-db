@@ -603,6 +603,122 @@ pub fn a_copy_converts_a_timestamp_column_of_unix_seconds_to_its_microsecond(mak
     );
 }
 
+/// A table that is not STRICT takes a real number from SQL into its INTEGER timestamp column.
+/// Outside a copy the store reads it as nothing: not as seconds, which would mix two units in
+/// one column.
+pub fn a_real_in_a_timestamp_column_is_refused_outside_a_copy(maker: &dyn Maker) {
+    let table = Table::new::<Seen>("seen_mixed").key(&["key"]);
+    let store = maker.store(&named("mixed", 1, &[&table])).unwrap();
+    maker
+        .database()
+        .unwrap()
+        .write(|tx| {
+            tx.batch("DROP TABLE seen_mixed")?;
+            tx.batch(
+                "CREATE TABLE seen_mixed (\"key\" INTEGER NOT NULL, \"at\" INTEGER NOT NULL, \
+                 \"maybe\" INTEGER, coqui_db_revision INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (\"key\"))",
+            )?;
+            tx.execute(
+                "INSERT INTO seen_mixed (\"key\", \"at\") VALUES (7, 1766000000123456000)",
+                &[],
+            )?;
+            tx.execute(
+                "UPDATE seen_mixed SET \"maybe\" = 2.25 WHERE \"key\" = 7",
+                &[],
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let got = store
+        .read(|tx| tx.get(&table, &[Value::Int(7)]))
+        .unwrap_err();
+    let found = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::by_key(), 10))
+        .unwrap_err();
+    for refused in [got, found] {
+        assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+        let said = refused.to_string();
+        for part in ["table seen_mixed", "row keyed 7", "column maybe", "2.25"] {
+            assert!(said.contains(part), "{part} in {said}");
+        }
+    }
+}
+
+/// On SQLite a table holding a timestamp column must be STRICT: an adopted one that is not is
+/// SchemaLacking, naming it, until a copy into its own name remakes it, after which SQL can no
+/// longer write a real number there.
+pub fn a_table_not_strict_holding_a_timestamp_is_schema_lacking_until_a_copy(maker: &dyn Maker) {
+    let table = Table::new::<Seen>("seen_loose").key(&["key"]);
+    let database = maker.database().unwrap();
+    database
+        .write(|tx| {
+            tx.batch(
+                "CREATE TABLE seen_loose (\"key\" INTEGER NOT NULL, \"at\" INTEGER NOT NULL, \
+                 \"maybe\" INTEGER, PRIMARY KEY (\"key\"))",
+            )?;
+            tx.execute(
+                "INSERT INTO seen_loose (\"key\", \"at\") VALUES (1, 1766000000123456000)",
+                &[],
+            )?;
+            // What plain SQL can still do to such a table: a real number in an INTEGER column.
+            tx.execute(
+                "INSERT INTO seen_loose (\"key\", \"at\") VALUES (2, 2.25)",
+                &[],
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let adopted = RecordSchema::builder("loose", 1)
+        .table(&table)
+        .existing(1, &["seen_loose"])
+        .build()
+        .unwrap();
+    let refused = maker.store(&adopted).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    let said = refused.to_string();
+    assert!(said.contains("table seen_loose is not STRICT"), "{said}");
+    assert!(said.contains("(at, maybe)"), "{said}");
+
+    let copied = RecordSchema::builder("loose", 2)
+        .table(&table)
+        .existing(1, &["seen_loose"])
+        .step(2, Step::copy(&table, "seen_loose", Ok))
+        .build()
+        .unwrap();
+    let store = maker.store(&copied).unwrap();
+    let rows = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::by_key(), 10))
+        .unwrap();
+    let read: Vec<Seen> = rows.into_iter().map(|stored| stored.row).collect();
+    assert_eq!(
+        read,
+        vec![
+            Seen {
+                key: 1,
+                at: at(1_766_000_000, 123_456_000),
+                maybe: None,
+            },
+            // The copy reads a real number as the Unix seconds an older layout kept.
+            Seen {
+                key: 2,
+                at: at(2, 250_000_000),
+                maybe: None,
+            },
+        ]
+    );
+    let probe = store
+        .database()
+        .unwrap()
+        .write(|tx| tx.execute("UPDATE seen_loose SET \"at\" = 2.25 WHERE \"key\" = 1", &[]));
+    assert!(
+        probe.is_err(),
+        "a STRICT table takes no real number: {probe:?}"
+    );
+    drop(store);
+    drop(maker.store(&copied).unwrap());
+}
+
 /// A timestamp a copy cannot convert is refused naming the table, the row's key, the column
 /// and the value, whether the old column holds no instant at all or one past 2262.
 pub fn a_copy_refusing_an_instant_names_its_row_and_value(maker: &dyn Maker) {

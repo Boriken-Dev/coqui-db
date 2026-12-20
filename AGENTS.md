@@ -629,8 +629,11 @@ does not check a view. It is never a step.
   is `SchemaNewer`.
 - Then every declared table, column and index must be there, and each column of the type, the
   nullability (a key column may be nullable) and, on PostgreSQL, for text the collation `"C"` the
-  schema needs: otherwise `SchemaLacking`, naming each. A table made outside the store under a
-  declared name is checked and never altered: a `copy` from it into its own name remakes it.
+  schema needs: otherwise `SchemaLacking`, naming each. On SQLite a table holding a `Timestamp`
+  column must also be `STRICT`, as the store makes every table: one that is not would take a real
+  number from SQL there, and keep a whole one as an integer, read as nanoseconds. A table made
+  outside the store under a declared name is checked and never altered: a `copy` from it into its
+  own name remakes it (`STRICT` included).
 
 `add_column` fills the rows already there with the default. `copy` reads every row of `from` (only
 the columns `from` declares, so a table made without this crate copies too) as a map, runs
@@ -693,11 +696,12 @@ Limits:
 - `retire` cannot see a store open in another process: retire a schema nothing uses.
 - A table an earlier build made (commit 9037993 and before) keeps a `Timestamp` column as
   `REAL`/`DOUBLE PRECISION` Unix seconds: opening it is `SchemaLacking`, naming the column, until a
-  `copy` converts it. A double in a timestamp column reads as Unix seconds to the nearest
-  microsecond, so a copy from the table as declared now converts every row:
+  `copy` converts it. A copy reads a double in the old table's timestamp column as Unix seconds,
+  to the nearest microsecond, so a copy from the table as declared now converts every row:
   `.step(2, Step::copy(&table, "seen", Ok))`. The same copy converts a table that kept instants as
   `DOUBLE PRECISION` Unix seconds in a `number` field: declare the field a `Timestamp` and copy the
-  table into itself.
+  table into itself. Outside a copy a real number in a timestamp column is `InvalidData`, naming
+  the table, the row's key, the column and the number.
 - A table an earlier build made (commit 0f0649b and before) keeps what it got then: a revision
   column with no default and, when a copy made it in place on PostgreSQL, a primary key named
   `coqui_db_copy_<hash>_pkey`. Nothing alters or renames it; a later copy of the table makes it new.

@@ -102,6 +102,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: a real number in a timestamp column is read as Unix seconds only by a copy converting a
+  table of an older layout; on any other read it is `InvalidData`, naming the table, the row's key,
+  the column and the number. It read as seconds everywhere, so a SQLite table that is not STRICT,
+  where SQL can write a real into an INTEGER column and keeps a whole one as an integer, mixed
+  seconds with nanoseconds. On SQLite a table holding a timestamp column must be STRICT: an
+  adopted one that is not is `SchemaLacking` until a copy into its own name remakes it.
+
 - Records: a copy that refuses a row names the row's key, and a timestamp it cannot convert names
   the value; a stored row that does not read names its key.
 

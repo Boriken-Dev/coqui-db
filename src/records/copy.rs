@@ -99,7 +99,7 @@ pub(super) fn copy(
         .collect();
     for stored in tx.query(&read, &[])? {
         let cells = stored.into_values();
-        let old: guatiao::Value = row::decode(from, &cells)?;
+        let old: guatiao::Value = row::decode_copied(from, &cells)?;
         let keyed = row::shown_key(&row::key_of(from, &cells));
         let new = convert(old).map_err(|error| {
             Error::invalid_data(format!(

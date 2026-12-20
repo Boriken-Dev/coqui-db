@@ -90,6 +90,25 @@ on_each_store!(
     a_copy_into_an_assigned_key_field_refuses_a_row_keyed_0,
 );
 
+/// Runs each named test of the suite on SQLite only: PostgreSQL's columns are typed, so a
+/// `BIGINT` never holds a real number.
+macro_rules! on_sqlite {
+    ($($name:ident),* $(,)?) => {$(
+        #[cfg(feature = "sqlite")]
+        mod $name {
+            #[test]
+            fn on_sqlite() {
+                crate::support::records::$name(&crate::support::sqlite());
+            }
+        }
+    )*};
+}
+
+on_sqlite!(
+    a_real_in_a_timestamp_column_is_refused_outside_a_copy,
+    a_table_not_strict_holding_a_timestamp_is_schema_lacking_until_a_copy,
+);
+
 /// On SQLite one writer holds the database from its first statement, so writers never cross.
 #[cfg(feature = "testing")]
 mod a_retried_write_leaves_its_sql_done_once {

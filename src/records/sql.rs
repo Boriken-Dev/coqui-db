@@ -1337,8 +1337,18 @@ fn assigns(tx: &mut Transaction<'_>, table: &str, column: &str) -> Result<bool> 
     Ok(text.is_some_and(|text| text.to_ascii_uppercase().contains("AUTOINCREMENT")))
 }
 
+/// Whether the SQLite table `table` is `STRICT`, so a column takes only values of its type.
+fn strict(tx: &mut Transaction<'_>, table: &str) -> Result<bool> {
+    let row = tx.query_opt(
+        "SELECT strict FROM pragma_table_list($1)",
+        &[Value::from(table)],
+    )?;
+    Ok(row.map(|row| row.int(0)).transpose()?.unwrap_or(0) != 0)
+}
+
 /// Refuses a database that lacks a table, column or index the schema declares, or keeps a
-/// column otherwise than declared: of another type, collation or nullability.
+/// column otherwise than declared: of another type, collation or nullability; on SQLite, a
+/// table holding a timestamp column must be `STRICT`.
 fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     let dialect = tx.dialect();
     let tables = names(tx, &Catalog::Tables)?;
@@ -1363,6 +1373,20 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
                     stored,
                 )),
             }
+        }
+        let instants: Vec<&str> = def
+            .columns
+            .iter()
+            .filter(|column| column.kind() == ColumnKind::Timestamp)
+            .map(super::table::Column::name)
+            .collect();
+        if dialect == Dialect::Sqlite && !instants.is_empty() && !strict(tx, &def.name)? {
+            lacking.push(format!(
+                "table {} is not STRICT, which its timestamp columns ({}) need: SQL could write a \
+                 real number there, and a whole one would read as nanoseconds",
+                def.name,
+                instants.join(", ")
+            ));
         }
         if let Some(index) = def.assigned() {
             let name = def.columns[index].name();
