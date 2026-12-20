@@ -365,6 +365,7 @@ impl<T> Table<T> {
     pub fn native_timestamp(self, column: &str) -> Self;           // an instant column in the store's own type, to the microsecond
     pub fn index(self, columns: &[&str]) -> Self;
     pub fn index_where(self, columns: &[&str], only: &Filter) -> Self;   // a partial index of the rows `only` answers
+    pub fn unique(self, name: &str, columns: &[&str]) -> Self;     // a UNIQUE constraint outside the key, named
     pub fn name(&self) -> &str;
     pub fn columns(&self) -> &[Column];
     pub fn key_columns(&self) -> impl Iterator<Item = &Column>;
@@ -389,6 +390,7 @@ impl RecordSchemaBuilder {   // #[must_use]
     pub fn step(self, version: i64, step: Step) -> Self;   // 1..=version; run by version, then as given
     pub fn existing(self, version: i64, tables: &[&str]) -> Self;   // where a database made without this crate starts
     pub fn objects(self, text: Text) -> Self;              // indexes and views in SQL, made where missing, remade with a new version
+    pub fn require_hold(self) -> Self;                     // a write to its tables needs RecordTx::hold first
     pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
 }
 pub struct Step;   // Debug, Clone
@@ -396,6 +398,7 @@ impl Step {
     pub fn add_table(table: &str) -> Step;
     pub fn add_column(table: &str, column: &str) -> Step;   // nullable, or with a default
     pub fn add_index(table: &str, columns: &[&str]) -> Step;
+    pub fn add_unique(table: &str, name: &str) -> Step;    // makes the unique the table declares under `name`
     pub fn copy<T>(from: &Table<T>, into: &str,
                    convert: impl Fn(guatiao::Value) -> Result<guatiao::Value, guatiao::MapError> + Send + Sync + 'static) -> Step;
     pub fn dropping(self, names: &[&str]) -> Step;   // a copy's leave to drop these indexes, constraints, generated columns
@@ -410,6 +413,14 @@ impl Filter {
     pub fn prefix(column: &str, prefix: &str) -> Filter;           // text, case kept
     pub fn in_select<V: Into<Value>>(column: &str, select: &str, params: impl IntoIterator<Item = V>) -> Filter;
     pub fn and(self, other: Filter) -> Filter;  pub fn or(self, other: Filter) -> Filter;
+}
+pub struct Expr;   // Debug, Clone, PartialEq; #[must_use]; a value worked out by the database, per row
+impl Expr {
+    pub fn column(name: &str) -> Expr;  pub fn value(value: impl Into<Value>) -> Expr;  pub fn null() -> Expr;
+    pub fn duration(span: core::time::Duration) -> Expr;   // a span of nanoseconds, to add to an instant
+    pub fn now() -> Expr;                                  // the transaction's clock: RecordTx::now
+    pub fn add(self, other: Expr) -> Expr;  pub fn sub(self, other: Expr) -> Expr;  pub fn coalesce(self, other: Expr) -> Expr;
+    pub fn eq(self, other: Expr) -> Filter;   // also ne, lt, le, gt, ge: a Filter comparing two expressions
 }
 pub struct Order;   // Debug, Clone, PartialEq, Eq, Default (by key)
 impl Order { pub fn by_key() -> Order; pub fn asc(column: &str) -> Order; pub fn desc(column: &str) -> Order;
@@ -429,8 +440,10 @@ impl Store {
 }
 pub enum Retire { IfEmpty, EvenWithRows }   // Debug, Clone, Copy, PartialEq, Eq
 #[non_exhaustive] pub struct Retired { pub table: String, pub rows: u64 }   // Debug, Clone, PartialEq, Eq
+pub trait AnyTable: Send + Sync {}   // sealed; every Table<T>: `&[&briefs, &leases]` names tables of several types
 impl<'a> RecordTx<'a> {   // Debug
     pub fn within(tx: &'a mut Transaction<'_>, store: &'a Store) -> Result<RecordTx<'a>>;   // over the caller's transaction
+    pub fn hold(&mut self, tables: &[&dyn AnyTable]) -> Result<()>;   // every counter the transaction writes, first, one statement
     pub fn insert<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64>;   // the revision written
     pub fn insert_at<T: Walk>(&mut self, table: &Table<T>, key: &[Value], row: &T) -> Result<i64>;
     pub fn insert_assigned<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<Assigned>;   // the key the database gave
@@ -444,6 +457,12 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn find<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
         -> Result<Vec<Stored<T>>>;
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
+    pub fn update_where<T>(&mut self, table: &Table<T>, filter: &Filter, set: &[(&str, Expr)]) -> Result<u64>;   // rows written
+    pub fn increment<T: Walk>(&mut self, table: &Table<T>, start: &T, column: &str, by: i64) -> Result<i64>;   // the value after
+    pub fn take<T: FromWalk>(&mut self, table: &Table<T>, filter: &Filter, order: &Order, limit: usize)
+        -> Result<Vec<Stored<T>>>;   // removed and answered, in no set order
+    pub fn counter<T>(&mut self, table: &Table<T>) -> Result<i64>;
+    pub fn counter_of(&mut self, tables: &[&dyn AnyTable]) -> Result<i64>;   // the sum, one statement
     pub fn now(&mut self) -> Result<Timestamp>;   // the database's clock: Transaction::now's one instant per transaction
     pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T>;   // SQL in this transaction
 }
@@ -550,6 +569,19 @@ Plain SQL, for each kind (`$n` parameters as the store binds them):
 
 A table that keeps instants as an earlier build did converts with one copy step (Limits, below).
 
+**Expressions.** An `Expr` is worked out by the database for each row: `update_where` sets columns
+from them, and `Expr::eq` and the other comparisons make a `Filter` of two (`and`, `or`, any read or
+removal). `Expr::now()` is `RecordTx::now()`, the transaction's one instant: the store fills it in as
+parameters, so every row an `update_where` stamps holds the instant `now()` answers, and
+`Expr::column("expires").lt(Expr::now())` is the column against a value, which its index serves.
+Kinds: an instant (a column, `now()`, a `Timestamp` value or RFC 3339 text), a span of nanoseconds
+(`duration`, an integer, an instant minus an instant), an integer, a number, text, a boolean.
+Instant plus or minus a span is an instant; a number added to an instant is `Usage` (it says no
+unit). `coalesce` takes the first that is not empty, of one kind. A `TimeSpec` stays exact to the
+nanosecond through the arithmetic; a `Timestamp` adds a span floored to the microsecond, and
+compares with a finer value as filters do (above). Nested columns and `in_select` are not
+expressions. Checked before anything is sent (`Usage`, naming the column).
+
 A table's revision moves on once per writing transaction, at its first write, and every row the
 transaction writes carries it; a write that ends in `Conflict` may still have moved it.
 `delete_where` removes every row a filter answers (checked as for `find`, `Usage` before anything is
@@ -588,6 +620,60 @@ across by position, as below. A declared assigned key that the database does not
 assign (no identity or sequence of its own; no AUTOINCREMENT) is `SchemaLacking`: a `copy` remakes
 the table, keeping every key and moving the new sequence past every key the old one assigned. A key
 the database assigned is never reused, but a rolled-back insert leaves a gap.
+
+`update_where(table, filter, set)` sets each named column from its expression over the row as it
+was, on every row the filter answers (`Filter::all()` too), and answers the rows written, the same
+count on both stores; it stamps them and moves the counter only when it wrote one. A key column,
+`REVISION`, a nested column, a column named twice, no column, or an expression of another kind or
+that may be empty for a column that may not is `Usage`, nothing sent. `increment(table, start,
+column, by)` adds `by` to an integer field of the row of `start`'s key, inserting `start` when there
+is none, and answers the value after; it moves the counter every time, so two transactions
+incrementing one row answer consecutive numbers, and a rollback gives the number back. `take`
+removes up to `limit` rows the filter answers, the first in `order`, and answers them; two takers
+never take one row twice. `counter(table)` is the table's counter as this transaction sees it, and
+`counter_of(tables)` the sum of several in one statement: it moves whenever any of them is written,
+so one number stands for a family of tables. A `retire` of one, or a `copy` into a new name (its
+counter starts again), lowers it; nothing else does.
+
+**`hold` and `require_hold`.** `hold(tables)` takes, in one statement, the counter of every table
+the transaction will write, before it reads what it decides on: locked in name order (without
+letter case), joined with each owning schema's stored version, without moving them. It is the
+transaction's first record write: a second `hold`, or one after a write, is `Usage`; after it, a
+record write to a table it did not hold is `Usage` naming the table and the tables held. A schema
+built with `require_hold()` refuses a record write to its tables without a prior `hold` (`Usage`,
+`table t is written, and this transaction holds []`, nothing sent): the twelve writes (`insert`,
+`insert_at`, `insert_assigned`, `put`, `put_at`, `update_if`, `delete`, `delete_where`,
+`delete_all`, `update_where`, `increment`, `take`). `RecordTx::sql` is never refused and never
+counts as a record write, before or after a `hold`. A transaction writing tables of a
+`require_hold` schema and of an attached one without it holds them all, before its first read.
+Read `now()` after `hold`: an instant read before the wait judges expiry by a stale clock. Holding
+everything first is what makes check-then-write safe across connections (a count against a cap, an
+election, a recovery that reads a lease before replacing it), and writers that hold what they
+write never deadlock. On SQLite, whose write transaction holds the whole database, `hold` checks
+the versions only.
+
+**Rolling deploys.** Each counter read (a `hold`, a transaction's first write to a table) brings
+the owning schema's stored version in the same statement. When a newer build migrated the database
+since this store opened it, the write is `SchemaNewer` and nothing is written; a version below the
+store's is `SchemaLacking`. No extra round trip.
+
+**Unique constraints.** `unique(name, columns)` declares a UNIQUE constraint outside the key, named
+(the name is what `Error::constraint` gives back): PostgreSQL `ALTER TABLE … ADD CONSTRAINT "name"
+UNIQUE (…)`, SQLite `CREATE UNIQUE INDEX "name"`, made with the table. Three shapes: one column
+that may be empty (empty values never collide), one column, and several columns none of which may
+be empty. A nested column, a nullable column among several, columns that include the whole key, a
+name starting `coqui_db_`, a name twice in the schema or equal to a table's is `Usage` at `build`.
+A write that would break one is `Conflict` naming it (`constraint()`), nothing written, and the
+transaction goes on: on PostgreSQL a write to a table that declares a unique runs under a
+savepoint, which only those writes pay (reads, removals and other tables' writes never do); an
+`insert` there is one statement unless it wrote nothing. A `Conflict` on the key names no
+constraint. A table in the database with a unique of those columns under the name is adopted as
+it is; one of the same columns under another name is renamed (PostgreSQL) or made beside the
+SQLite UNIQUE the table's statement holds. A declared unique the database lacks is `SchemaLacking`
+until `Step::add_unique(table, name)` makes it; rows that already collide refuse the step with
+`InvalidData` naming the table and the constraint, never a value. A `copy` makes `into`'s uniques
+and carries a unique of `from` (a UNIQUE in the table's statement included) on the columns of one
+`into` declares, with no `dropping` needed; rows that collide refuse it the same way.
 
 A transaction takes a table's counter at its first write to the table, before any of its rows (a
 removal included), and holds it to commit, so writers of one table queue on the counter and never
@@ -741,7 +827,6 @@ on PostgreSQL a view over a retired table refuses the retire.
 
 Limits:
 
-- No unique constraint outside the key: a value that must be unique is the key of a table of its own.
 - `copy` reads the whole source table into memory and inserts its rows one statement at a time; two
   rows converting to one key are `Conflict`, not `InvalidData`. A copy moves one table into one table:
   no split or merge in a step. A copy checks the old table's indexes, UNIQUE constraints and
@@ -826,6 +911,7 @@ pub struct Error;   // Display, Debug, std::error::Error; kind(), source()
 impl Error {
     pub fn kind(&self) -> ErrorKind;
     pub fn row_key(&self) -> Option<&[Value]>;   // the whole key of the stored row a refusal names
+    pub fn constraint(&self) -> Option<&str>;    // the declared unique a Conflict broke
 }
 #[non_exhaustive] pub enum ErrorKind {
     Conflict, TimedOut, PermissionDenied, Unreachable, ConnectionLost, InvalidLocation,

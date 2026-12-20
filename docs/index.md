@@ -52,7 +52,12 @@ cargo add coqui-db --features sqlite,postgres
   fields columns of their own. A key may be an integer the database assigns in order, beside the record
   (`assigned_key`) or as its own field (`assigned_key_field`). A `Store` checks filters against
   the table before sending them (`in_select` hands a set of any size to an SQL query instead),
-  stamps each write with a revision for `update_if`, keeps partial indexes and the indexes and
+  stamps each write with a revision for `update_if`, sets columns from expressions over the row
+  (`update_where`, `Expr::now()` the transaction's clock), counts (`increment`) and takes rows,
+  holds every table a transaction writes in one statement first (`hold`, which a schema may
+  require) so check-then-write is safe across connections, refuses a write once a newer build has
+  migrated the database, enforces named unique constraints outside the key (a broken one is
+  `Conflict` naming it, the transaction going on), keeps partial indexes and the indexes and
   views a schema declares in SQL beside its tables, and runs a `RecordSchema`'s steps; a `copy`
   step that cannot convert a row refuses the upgrade, naming the table and the field, and keeps
   every row. Several named schemas share one database, each with its own version, and

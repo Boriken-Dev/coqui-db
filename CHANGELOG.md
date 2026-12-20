@@ -115,6 +115,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `Error::row_key` gives the whole key of the stored row a refusal names (a row that does not
   read, a row a copy refuses), whose message shows a text or bytes key only by its length;
   neither `Display` nor `Debug` shows it.
+- Records: `RecordTx::hold` takes, in one statement, the counter of every table a transaction will
+  write, in name order, before it reads what it decides on, so check-then-write is safe across
+  connections and writers that hold what they write never deadlock. `RecordSchemaBuilder::require_hold`
+  makes a record write to the schema's tables without a prior `hold` `Usage`, as is a write to a
+  table not held, a second `hold` and a `hold` after a write; `RecordTx::sql` is never refused.
+  `AnyTable` names tables of several record types in one slice.
+- Records: every counter read brings the owning schema's stored version in the same statement, so a
+  store a newer build has migrated under is `SchemaNewer` at its next write, nothing written.
+- Records: `RecordTx::update_where` sets columns from expressions on every row a filter answers;
+  `increment` adds to an integer field, inserting the row when it is missing, and answers the value
+  after; `take` removes rows and answers them; `counter` and `counter_of` answer a table's counter
+  and the sum of several in one statement.
+- Records: `Expr`, a value the database works out per row (a column, a value, a span, `Expr::now()`
+  for the transaction's clock, `add`, `sub`, `coalesce`), sets columns in `update_where` and compares
+  in a `Filter` (`Expr::eq` and the others). `Expr::now()` is the instant `RecordTx::now` answers,
+  sent as parameters, so a column compared with it uses its index; a `TimeSpec` stays exact to the
+  nanosecond.
+- Records: `Table::unique` declares a UNIQUE constraint outside the key, and `Step::add_unique` makes
+  it on an existing table, refusing rows that already collide (`InvalidData`, no value quoted). A
+  write that breaks one is `Conflict` naming it (`Error::constraint`) and the transaction goes on (a
+  savepoint on PostgreSQL, only for writes to a table that declares a unique). A unique of the same
+  columns in the database is adopted, renamed when its name differs; a copy carries one.
 
 ### Fixed
 
