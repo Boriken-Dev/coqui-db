@@ -4918,3 +4918,32 @@ pub fn a_copy_keeps_an_assigned_key_field_and_its_position(maker: &dyn Maker) {
         .unwrap();
     assert!(after.key > next.key);
 }
+
+/// A copy into a table whose assigned key is a field of the record refuses a row keyed 0, which
+/// marks a record the database has not given its key, as a write does; every row stays.
+pub fn a_copy_into_an_assigned_key_field_refuses_a_row_keyed_0(maker: &dyn Maker) {
+    let plain = Table::new::<Ticket>("zero_ledger").key(&["id"]);
+    let store = maker.store(&named("zero", 1, &[&plain])).unwrap();
+    store
+        .write(|tx| {
+            tx.insert(&plain, &ticket(5, "five"))?;
+            tx.insert(&plain, &ticket(0, "zero"))
+        })
+        .unwrap();
+    drop(store);
+    let assigned = tickets("zero_ledger");
+    let schema = RecordSchema::builder("zero", 2)
+        .table(&assigned)
+        .step(2, Step::copy(&plain, "zero_ledger", Ok))
+        .build()
+        .unwrap();
+    let refused = maker.store(&schema).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    assert!(refused.to_string().contains("keyed 0"), "{refused}");
+    let kept = maker
+        .database()
+        .unwrap()
+        .read_one("SELECT count(*) FROM zero_ledger", &[])
+        .unwrap();
+    assert_eq!(kept[0].get(0), Some(&Value::Int(2)));
+}

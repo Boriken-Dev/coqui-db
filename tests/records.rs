@@ -85,6 +85,7 @@ on_each_store!(
     a_key_given_in_the_field_is_kept_and_assigned_past,
     an_assigned_key_field_is_a_whole_integer_field_of_the_record,
     a_copy_keeps_an_assigned_key_field_and_its_position,
+    a_copy_into_an_assigned_key_field_refuses_a_row_keyed_0,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

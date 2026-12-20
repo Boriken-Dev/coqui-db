@@ -504,7 +504,9 @@ usable. A key part that is a field of the record must equal the record's. A key'
 revision; keys come in the order rows are added, and none is assigned twice, a deleted row's
 included. `insert_at` and `put_at` give a key and keep it, and every key assigned after it is
 greater (on PostgreSQL the store moves the identity past it, under the table's counter, so writers
-through the store never race it). `insert` and `put`, which take the key from the record, are
+through the store never race it; the move is `setval`, which no rollback undoes, so a write that gave
+a key and rolled back still leaves the keys assigned after it greater: a gap, as the keys allow).
+`insert` and `put`, which take the key from the record, are
 `Usage` on such a table, as is `insert_assigned` on any other. A key given by SQL outside the store
 does not move the identity on PostgreSQL.
 `assigned_key_field(field)` makes the record's own field the assigned key, assigned as above: the
@@ -625,8 +627,9 @@ record; then `from` is dropped. When either table's key is assigned and both are
 (an assigned key beside or in the record, a `key_column` of `Int`, a key field of `integer`), the
 key goes across by position instead: into the column beside the new record, or into its field when
 the converted record leaves the field out or 0, another value being `InvalidData` (a copy keeps the
-key); a key moving out of the record leaves its field for `convert` to remove. The new table's
-sequence moves past every key the old one assigned, whatever its key column is named. A row
+key), and a row keyed 0 is `InvalidData` going into a field, where 0 marks a record the database
+has not given its key; a key moving out of the record leaves its field for `convert` to remove. The
+new table's sequence moves past every key the old one assigned, whatever its key column is named. A row
 `convert` refuses or `into` cannot hold refuses the whole upgrade with `InvalidData` naming the
 table and the field, and every row stays. No step drops rows.
 The table a copy makes ends as one made fresh: its revision column defaults to 0 and, on PostgreSQL,

@@ -101,6 +101,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Records: a copy into a table whose assigned key is a field of the record refuses a row keyed 0
+  (`InvalidData`, every row kept), which marks a record the database has not given its key; it
+  wrote the row with its field 0, which `put` and `insert_at` then refused.
+
 - Records: `retire` refuses while a table outside the schema has a foreign key to one of its
   tables, on SQLite as on PostgreSQL; SQLite with foreign keys on deleted the rows that referred to
   it.

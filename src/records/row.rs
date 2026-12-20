@@ -172,6 +172,14 @@ pub(crate) fn encode<T: Walk + ?Sized>(
                 )));
             };
             let column = &def.columns[index];
+            if column.is_field() && column.is_assigned() && *part == Value::Int(0) {
+                return Err(Error::invalid_data(format!(
+                    "table {}: a copied row is keyed 0, which in field {} marks a record the \
+                     database has not given its key",
+                    def.name,
+                    column.name()
+                )));
+            }
             // A column beside the record is never filled by the walk; a field is empty or 0 when
             // the old table kept the key beside its record, so the converter never saw it.
             match &cells[index] {
