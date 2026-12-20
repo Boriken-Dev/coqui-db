@@ -530,13 +530,18 @@ Plain SQL, for each kind (`$n` parameters as the store binds them):
   `CAST(round((unixepoch('subsec') - unixepoch()) * 1000) AS INTEGER) * 1000000` on SQLite (the
   statement's instant, which may be later than `now()`).
 - `Timestamp` on PostgreSQL: a `timestamptz` as any, read and written with the native functions;
-  bind an instant as text, `$1::text::timestamptz` with `Value::from(at)` (see Values), write the
-  clock as `transaction_timestamp()`, and format it with `to_char("at" AT TIME ZONE 'UTC',
-  'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.
+  bind an instant as text, `$1::text::timestamptz` with
+  `Value::from(records::floor_microseconds(at))` (see Values): PostgreSQL rounds a finer instant to
+  the nearest microsecond where the store floors, so a bound `Value::from(at)` can be a microsecond
+  later than the row the store wrote; to compare with a finer instant as filters do (above), write
+  `<` as `<=` the floored value. Write the clock as `transaction_timestamp()`, and format it with
+  `to_char("at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.
 - `Timestamp` on SQLite: a `Value::Int` of microseconds, or the clock as
-  `CAST(unixepoch('subsec') * 1000000 AS INTEGER)`; read it as a time with `datetime("at" / 1e6,
-  'unixepoch')` (whole seconds) or `strftime('%Y-%m-%dT%H:%M:%fZ', "at" / 1e6, 'unixepoch')`
-  (milliseconds, rounded), SQLite's date functions going no finer.
+  `CAST(unixepoch('subsec') * 1000000 AS INTEGER)`; read it as a time with
+  `strftime('%Y-%m-%dT%H:%M:%fZ', "at" / 1e6, 'unixepoch')` (milliseconds, rounded), SQLite's date
+  functions going no finer. `datetime("at" / 1e6, 'unixepoch')` shows whole seconds of that
+  rounded instant, so 1734567890999999 µs shows `…:51`; `datetime("at" / 1000000, 'unixepoch')`
+  (integer division, toward zero) shows the second it falls in, from 1970 on.
 
 A table that keeps instants as an earlier build did converts with one copy step (Limits, below).
 
