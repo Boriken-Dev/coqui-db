@@ -145,7 +145,7 @@ impl<'a> Exec<'a> {
                     let rows = self.query(&render::hold(tables, dialect))?;
                     let found = rows
                         .iter()
-                        .map(|row| Ok((row.text(0)?, row.int(1)?, row.int(2)?)))
+                        .map(|row| Ok((row.text(0)?, row.int(1)?, row.opt_int(2)?)))
                         .collect::<Result<Vec<_>>>()?;
                     self.state.held(tables, &found)?;
                 }

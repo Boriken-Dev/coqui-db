@@ -359,12 +359,22 @@ impl<'a> TxState<'a> {
 
     /// Notes the counters a `hold` took: `rows` are each table's name, counter and owning
     /// schema's stored version, as the database answered them.
-    pub(crate) fn held(&mut self, tables: &[String], rows: &[(String, i64, i64)]) -> Result<()> {
+    pub(crate) fn held(
+        &mut self,
+        tables: &[String],
+        rows: &[(String, i64, Option<i64>)],
+    ) -> Result<()> {
         for table in tables {
             let Some((_, revision, version)) = rows.iter().find(|(name, ..)| name == table) else {
                 return Err(no_counter(table));
             };
-            self.check_version(table, *version)?;
+            let version = version.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::SchemaLacking,
+                    format!("the record schema owning table {table} has no version kept"),
+                )
+            })?;
+            self.check_version(table, version)?;
             self.counters
                 .insert(table.clone(), Counter::Locked(*revision));
         }
@@ -507,7 +517,7 @@ mod tests {
         state
             .held(
                 &["b".to_owned(), "c".to_owned()],
-                &[("c".to_owned(), 4, 1), ("b".to_owned(), 2, 1)],
+                &[("c".to_owned(), 4, Some(1)), ("b".to_owned(), 2, Some(1))],
             )
             .unwrap();
         assert_eq!(state.stamp("b"), Some(3));

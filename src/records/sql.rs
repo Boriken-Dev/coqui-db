@@ -297,8 +297,18 @@ pub(super) fn last_assigned(tx: &mut Transaction<'_>, table: &str, column: &str)
 /// names; an older one runs the steps above its version; and either is refused when it does not
 /// hold what the schema declares. One write transaction: a refused step leaves the database as
 /// it was.
+///
+/// A writer that read a table, and has not yet taken its counter, can wait on this migration
+/// while it waits on the writer: the database fails one of the two as `Contended`, and the
+/// migration runs again, at most 4 runs in all.
 pub(crate) fn migrate(database: &Database, schema: &RecordSchema) -> Result<()> {
-    database.write(|tx| Migration { tx, schema }.run())
+    let mut attempt = 1;
+    loop {
+        match database.write(|tx| Migration { tx, schema }.run()) {
+            Err(error) if error.kind() == ErrorKind::Contended && attempt < 4 => attempt += 1,
+            done => return done,
+        }
+    }
 }
 
 struct Migration<'a, 't> {
@@ -345,6 +355,11 @@ impl Migration<'_, '_> {
                 ),
             ));
         }
+        if stored < schema.version {
+            // Before any step: a writer of the version before that waits on these counters
+            // reads the new version from the row it waited on, and is refused.
+            stamp_counters(tx, schema, true)?;
+        }
         let mut recorded = stored;
         let steps: Vec<&(i64, Step)> = schema
             .steps
@@ -369,9 +384,40 @@ impl Migration<'_, '_> {
         }
         refuse_case_twins(tx, schema)?;
         add_counters(tx, schema)?;
+        stamp_counters(tx, schema, false)?;
         check_present(tx, schema)?;
         make_objects(tx, schema, adopted || stored < schema.version)
     }
+}
+
+/// Sets the version of the schema's counters to the one this open brings it to: every one
+/// (`all`), or those that carry another or none. The rows are locked first in the order
+/// [`hold`](super::RecordTx::hold) takes them, so an open and a holder never wait on each other
+/// in a circle.
+fn stamp_counters(tx: &mut Transaction<'_>, schema: &RecordSchema, all: bool) -> Result<()> {
+    let differing = if all {
+        ""
+    } else {
+        " AND (version IS NULL OR version <> $2)"
+    };
+    let params = [
+        Value::from(schema.name.as_str()),
+        Value::Int(schema.version),
+    ];
+    if tx.dialect() == Dialect::Postgres {
+        tx.query(
+            &format!(
+                "SELECT tbl FROM {REVISIONS} WHERE owner = $1{differing} \
+                 ORDER BY lower(tbl COLLATE \"C\"), tbl COLLATE \"C\" FOR UPDATE"
+            ),
+            if all { &params[..1] } else { &params },
+        )?;
+    }
+    tx.execute(
+        &format!("UPDATE {REVISIONS} SET version = $2 WHERE owner = $1{differing}"),
+        &params,
+    )
+    .map(|_| ())
 }
 
 /// Refuses a declared table whose name differs only by letter case from a table in the
@@ -531,6 +577,8 @@ fn digest(statement: &str) -> String {
 }
 
 /// Makes the tables that keep each schema's version and each table's revision, where missing.
+/// A counter carries the version of its schema, which the writers of the table check; a
+/// database an earlier build kept gains the column, filled from each schema's kept version.
 fn add_bookkeeping(tx: &mut Transaction<'_>) -> Result<()> {
     let int = int_type(tx.dialect());
     let tables = names(tx, &Catalog::Tables)?;
@@ -542,8 +590,17 @@ fn add_bookkeeping(tx: &mut Transaction<'_>) -> Result<()> {
     if !tables.contains(REVISIONS) {
         tx.batch(&format!(
             "CREATE TABLE {REVISIONS} (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, \
-             revision {int} NOT NULL)"
+             revision {int} NOT NULL, version {int})"
         ))?;
+    } else if !columns(tx, REVISIONS)?.contains_key("version") {
+        tx.batch(&format!("ALTER TABLE {REVISIONS} ADD COLUMN version {int}"))?;
+        tx.execute(
+            &format!(
+                "UPDATE {REVISIONS} SET version = (SELECT s.version FROM {VERSION_TABLE} s \
+                 WHERE s.name = {REVISIONS}.owner)"
+            ),
+            &[],
+        )?;
     }
     Ok(())
 }
@@ -599,6 +656,7 @@ fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     }
     record(tx, &schema.name, schema.version)?;
     add_counters(tx, schema)?;
+    stamp_counters(tx, schema, false)?;
     check_present(tx, schema)?;
     make_objects(tx, schema, true)
 }

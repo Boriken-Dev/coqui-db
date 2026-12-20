@@ -499,7 +499,8 @@ On SQL: `Int` is `INTEGER`/`BIGINT`, the instant kinds are as below, `Real`
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
 revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version,
-by its name), `coqui_db_revisions` (a counter per table, and the schema that owns the table) and, once a
+by its name), `coqui_db_revisions` (a counter per table, the schema that owns the table, and the version of
+that schema the counter carries) and, once a
 schema declares `objects`, `coqui_db_objects` (a digest of each declared index and view): a
 table, field or key column whose name starts with `coqui_db_` is refused, and a field may be called
 `revision`. Names are quoted as given and compared without case; at most 63 bytes.
@@ -637,7 +638,7 @@ counter starts again), lowers it; nothing else does.
 
 **`hold` and `require_hold`.** `hold(tables)` takes, in one statement, the counter of every table
 the transaction will write, before it reads what it decides on: locked in name order (without
-letter case), joined with each owning schema's stored version, without moving them. It is the
+letter case), with the schema version each carries, without moving them. It is the
 transaction's first record write: a second `hold`, or one after a write, is `Usage`; after it, a
 record write to a table it did not hold is `Usage` naming the table and the tables held. A schema
 built with `require_hold()` refuses a record write to its tables without a prior `hold` (`Usage`,
@@ -652,10 +653,19 @@ election, a recovery that reads a lease before replacing it), and writers that h
 write never deadlock. On SQLite, whose write transaction holds the whole database, `hold` checks
 the versions only.
 
-**Rolling deploys.** Each counter read (a `hold`, a transaction's first write to a table) brings
-the owning schema's stored version in the same statement. When a newer build migrated the database
-since this store opened it, the write is `SchemaNewer` and nothing is written; a version below the
-store's is `SchemaLacking`. No extra round trip.
+**Rolling deploys.** Each counter carries the version of its schema, and each counter read (a
+`hold`, a transaction's first write to a table) reads it from the row it locks, in the same
+statement. When a newer build migrated the database since this store opened it, the write is
+`SchemaNewer` and nothing is written; a version below the store's is `SchemaLacking`. No extra
+round trip. A migration takes its schema's counters, in `hold`'s order, and sets their version
+before its first step: a writer that comes after waits on them and is refused once the migration
+commits (PostgreSQL reads a row again after waiting on its lock, never a table joined to it), and
+one that comes first makes the migration wait for it to commit. A writer that read a table and
+has not yet taken its counter can meet a migration in a deadlock; the database fails one, the
+migration runs again (at most 4 runs) and `Store::write` runs the writer again. A database kept
+by an earlier build gains `coqui_db_revisions.version` at its next open, filled from each
+schema's kept version in `coqui_db_schema`; a counter an earlier build still adds carries none,
+and is checked against the schema's kept version instead, as before.
 
 **Unique constraints.** `unique(name, columns)` declares a UNIQUE constraint outside the key, named
 (the name is what `Error::constraint` gives back): PostgreSQL `ALTER TABLE … ADD CONSTRAINT "name"
