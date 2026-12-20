@@ -37,6 +37,9 @@ pub(crate) enum KeyGiven<'a> {
     /// The parts of the key outside the record, in key order: what a copy keeps of a row whose
     /// record it converted.
     Outside(&'a [Value]),
+    /// The whole key, one whole number a copy takes across by position, into the column beside
+    /// the record or into the record's field.
+    Kept(&'a Value),
 }
 
 /// Refuses a key that does not fit `def`'s: a part too many or too few, or of another kind.
@@ -121,6 +124,18 @@ pub(crate) fn encode<T: Walk + ?Sized>(
                     def.name
                 )));
             };
+            let column = &def.columns[index];
+            if column.is_field()
+                && let Some(Value::Int(given)) = cells[index]
+                && given != 0
+            {
+                return Err(Error::usage(format!(
+                    "table {}: insert_assigned assigns field {}, which holds a key already: \
+                     insert, put, insert_at and put_at keep a key given",
+                    def.name,
+                    column.name()
+                )));
+            }
             cells[index] = Some(Value::Null);
             None
         }
@@ -142,6 +157,31 @@ pub(crate) fn encode<T: Walk + ?Sized>(
             }
             for (part, index) in parts.iter().zip(&outside) {
                 cells[*index] = Some(part.clone());
+            }
+            None
+        }
+        KeyGiven::Kept(part) => {
+            let [index] = def.key[..] else {
+                return Err(Error::invalid_data(format!(
+                    "table {}: a copy takes one key across, and the table's has {} parts",
+                    def.name,
+                    def.key.len()
+                )));
+            };
+            let column = &def.columns[index];
+            // A column beside the record is never filled by the walk; a field is empty or 0 when
+            // the old table kept the key beside its record, so the converter never saw it.
+            match &cells[index] {
+                None | Some(Value::Int(0)) => cells[index] = Some(part.clone()),
+                Some(held) if held == part => {}
+                Some(_) => {
+                    return Err(Error::invalid_data(format!(
+                        "table {}: the converted record's field {} is not the key its row had, \
+                         which a copy keeps",
+                        def.name,
+                        column.name()
+                    )));
+                }
             }
             None
         }

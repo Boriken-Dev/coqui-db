@@ -380,6 +380,17 @@ impl<'a> RecordTx<'a> {
         self.sql
             .require_write("a record is written in a write transaction")?;
         let cells = row::encode(def, row, key)?;
+        if let Some(index) = def.assigned()
+            && def.columns[index].is_field()
+            && cells[index] == Value::Int(0)
+        {
+            return Err(Error::usage(format!(
+                "table {}: field {} is 0, which marks a record the database has not given its \
+                 key: insert_assigned adds it",
+                def.name,
+                def.columns[index].name()
+            )));
+        }
         let revision = self.revision(def)?;
         let written = sql::insert(&mut self.sql, def, &def.name, &cells, revision, replace)?;
         if written == 0 {
@@ -398,14 +409,17 @@ impl<'a> RecordTx<'a> {
         Ok(revision)
     }
 
-    /// Adds `row` to a table whose key the database assigns ([`Table::assigned_key`]), and
-    /// answers the key it was given and its revision. Keys are assigned in the order rows are
-    /// added, each greater than any the table has assigned or been given.
+    /// Adds `row` to a table whose key the database assigns ([`Table::assigned_key`] or
+    /// [`Table::assigned_key_field`]), and answers the key it was given and its revision. Keys
+    /// are assigned in the order rows are added, each greater than any the table has assigned or
+    /// been given. When the key is a field of the record, the row's field holds the key, as
+    /// [`get`](Self::get) reads it back; `row`'s own field is 0 or left out.
     ///
     /// # Errors
     ///
-    /// `Usage` in a read transaction, or for a table whose key is not assigned; `InvalidData`
-    /// naming the field for a record the table cannot hold.
+    /// `Usage` in a read transaction, for a table whose key is not assigned, and for a record
+    /// whose key field holds anything but 0; `InvalidData` naming the field for a record the
+    /// table cannot hold.
     pub fn insert_assigned<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<Assigned> {
         let def = self.def(table)?;
         self.sql
@@ -424,8 +438,9 @@ impl<'a> RecordTx<'a> {
     /// # Errors
     ///
     /// `Conflict` when a row of its key is there, the transaction left usable; `Usage` in a read
-    /// transaction, or for a table keyed on a column outside the record; `InvalidData` naming
-    /// the field for a record the table cannot hold.
+    /// transaction, for a table keyed on a column outside the record, and for a record whose
+    /// assigned key field ([`Table::assigned_key_field`]) is 0; `InvalidData` naming the field
+    /// for a record the table cannot hold.
     pub fn insert<T: Walk>(&mut self, table: &Table<T>, row: &T) -> Result<i64> {
         let def = self.def(table)?;
         self.write(def, KeyGiven::No, row, false)

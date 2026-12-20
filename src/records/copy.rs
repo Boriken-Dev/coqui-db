@@ -90,6 +90,7 @@ pub(super) fn copy(
     // Only the columns `from` declares: a table made without this crate has no revision.
     let fields: Vec<String> = from.columns.iter().map(|c| quote(c.name())).collect();
     let read = format!("SELECT {} FROM {}", fields.join(", "), quote(&from.name));
+    let kept = into.kept_key_from(from);
     let outside: Vec<usize> = from
         .key
         .iter()
@@ -105,8 +106,14 @@ pub(super) fn copy(
                 from.name, into.name
             ))
         })?;
-        let parts: Vec<Value> = outside.iter().map(|index| cells[*index].clone()).collect();
-        let cells = row::encode(into, &new, KeyGiven::Outside(&parts)).map_err(|error| {
+        let encoded = match kept {
+            Some(index) => row::encode(into, &new, KeyGiven::Kept(&cells[index])),
+            None => {
+                let parts: Vec<Value> = outside.iter().map(|index| cells[*index].clone()).collect();
+                row::encode(into, &new, KeyGiven::Outside(&parts))
+            }
+        };
+        let cells = encoded.map_err(|error| {
             Error::invalid_data(format!("copying table {} into {error}", from.name))
         })?;
         if insert(&mut *tx, into, &target, &cells, revision, false)? == 0 {
@@ -119,10 +126,13 @@ pub(super) fn copy(
             ));
         }
     }
-    // What the old table's sequence assigned stays taken, though its rows may be gone.
+    // What the old table's sequence assigned stays taken, though its rows may be gone. That
+    // sequence is on the old table's own assigned key, which may have another name.
     let assigned = into.assigned().map(|index| into.columns[index].name());
-    let taken = match assigned {
-        Some(column) => last_assigned(tx, &from.name, column)?,
+    let old_assigned =
+        assigned.and_then(|column| from.assigned().or_else(|| from.position(column)));
+    let taken = match old_assigned {
+        Some(index) => last_assigned(tx, &from.name, from.columns[index].name())?,
         None => 0,
     };
     tx.batch(&format!("DROP TABLE {}", quote(&from.name)))?;

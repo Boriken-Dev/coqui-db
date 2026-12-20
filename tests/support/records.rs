@@ -4091,3 +4091,487 @@ pub fn in_select_text_is_held_to_what_its_store_reads_one_way(maker: &dyn Maker)
     }
     assert_eq!(all(), 3);
 }
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Ticket {
+    pub id: i64,
+    pub what: String,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct TicketV2 {
+    pub id: i64,
+    pub what: String,
+    #[map(default = 0)]
+    pub tries: i64,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Serials {
+    pub serial: i64,
+    pub note: String,
+}
+
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Boxed {
+    pub id: i64,
+    pub inner: Serials,
+}
+
+fn ticket(id: i64, what: &str) -> Ticket {
+    Ticket {
+        id,
+        what: what.to_owned(),
+    }
+}
+
+fn tickets(name: &str) -> Table<Ticket> {
+    Table::new::<Ticket>(name).assigned_key_field("id")
+}
+
+fn ticket_rows<T: Clone>(rows: &[Stored<T>]) -> Vec<(Vec<Value>, T)> {
+    rows.iter()
+        .map(|row| (row.key.clone(), row.row.clone()))
+        .collect()
+}
+
+pub fn an_assigned_key_field_round_trips_the_record_whole(maker: &dyn Maker) {
+    let table = tickets("tickets");
+    let columns: Vec<(&str, bool, bool)> = table
+        .columns()
+        .iter()
+        .map(|column| (column.name(), column.is_field(), column.is_assigned()))
+        .collect();
+    assert_eq!(
+        columns,
+        [("id", true, true), ("what", true, false)],
+        "the field is the key column, and no column is added"
+    );
+    let key: Vec<&str> = table.key_columns().map(|column| column.name()).collect();
+    assert_eq!(key, ["id"]);
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let added = store
+        .write(|tx| tx.insert_assigned(&table, &ticket(0, "a")))
+        .unwrap();
+    let got = store
+        .read(|tx| tx.get(&table, &[Value::Int(added.key)]))
+        .unwrap()
+        .expect("the row added");
+    assert_eq!(
+        got.row,
+        ticket(added.key, "a"),
+        "the field reads the key the database gave"
+    );
+    assert_eq!(got.key, vec![Value::Int(added.key)]);
+    assert_eq!(got.revision, added.revision);
+    let found = store
+        .read(|tx| tx.find(&table, &Filter::eq("id", added.key), &Order::by_key(), 9))
+        .unwrap();
+    assert_eq!(
+        ticket_rows(&found),
+        [(vec![Value::Int(added.key)], ticket(added.key, "a"))]
+    );
+    let stored = store
+        .database()
+        .unwrap()
+        .read_one("SELECT * FROM tickets", &[])
+        .unwrap();
+    assert_eq!(
+        stored[0].len(),
+        3,
+        "id, what and the revision: the key is kept once"
+    );
+
+    let given = store
+        .write(|tx| tx.insert_assigned(&table, &ticket(7, "b")))
+        .unwrap_err();
+    assert_eq!(given.kind(), ErrorKind::Usage, "{given}");
+    assert!(given.to_string().contains("field id"), "{given}");
+    assert_eq!(
+        store.read(|tx| tx.count(&table, &Filter::all())).unwrap(),
+        1
+    );
+}
+
+pub fn an_assigned_key_field_follows_insertion_and_is_never_reused(maker: &dyn Maker) {
+    let table = tickets("tickets");
+    let schema = schema_of(1, &[&table]);
+    let store = maker.store(&schema).unwrap();
+    let first: Vec<Assigned> = store
+        .write(|tx| {
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|what| tx.insert_assigned(&table, &ticket(0, what)))
+                .collect::<coqui_db::Result<Vec<_>>>()
+        })
+        .unwrap();
+    assert!(
+        first.windows(2).all(|pair| pair[0].key < pair[1].key),
+        "{first:?}"
+    );
+    let all = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let all: Vec<Ticket> = all.into_iter().map(|row| row.row).collect();
+    assert_eq!(
+        all,
+        [
+            ticket(first[0].key, "a"),
+            ticket(first[1].key, "b"),
+            ticket(first[2].key, "c")
+        ]
+    );
+
+    assert!(
+        store
+            .write(|tx| tx.delete(&table, &[Value::Int(first[2].key)]))
+            .unwrap()
+    );
+    let d = store
+        .write(|tx| tx.insert_assigned(&table, &ticket(0, "d")))
+        .unwrap();
+    assert!(
+        d.key > first[2].key,
+        "the largest key, deleted, is not assigned again: {} after {}",
+        d.key,
+        first[2].key
+    );
+    drop(store);
+
+    let store = maker.store(&schema).unwrap();
+    assert!(
+        store
+            .write(|tx| tx.delete(&table, &[Value::Int(d.key)]))
+            .unwrap()
+    );
+    let e = store
+        .write(|tx| tx.insert_assigned(&table, &ticket(0, "e")))
+        .unwrap();
+    assert!(e.key > d.key, "{} after {}", e.key, d.key);
+    let newest = store
+        .read(|tx| tx.find(&table, &Filter::all(), &Order::desc("id"), 1))
+        .unwrap();
+    assert_eq!(newest[0].row, ticket(e.key, "e"));
+}
+
+pub fn a_key_given_in_the_field_is_kept_and_assigned_past(maker: &dyn Maker) {
+    let table = tickets("tickets");
+    let store = maker.store(&schema_of(1, &[&table])).unwrap();
+    let a = store
+        .write(|tx| tx.insert_assigned(&table, &ticket(0, "a")))
+        .unwrap();
+    let given = a.key + 100;
+    store
+        .write(|tx| {
+            tx.put(&table, &ticket(given, "put"))?;
+            tx.insert(&table, &ticket(given + 1, "inserted"))?;
+            tx.insert_at(
+                &table,
+                &[Value::Int(given + 2)],
+                &ticket(given + 2, "inserted at"),
+            )?;
+            tx.put_at(
+                &table,
+                &[Value::Int(given + 3)],
+                &ticket(given + 3, "put at"),
+            )
+        })
+        .unwrap();
+    let next = store
+        .write(|tx| tx.insert_assigned(&table, &ticket(0, "next")))
+        .unwrap();
+    assert!(next.key > given + 3, "{} follows the keys given", next.key);
+    let rows = store
+        .read(|tx| tx.find(&table, &Filter::ge("id", given), &Order::by_key(), 9))
+        .unwrap();
+    let rows: Vec<Ticket> = rows.into_iter().map(|row| row.row).collect();
+    assert_eq!(
+        rows,
+        [
+            ticket(given, "put"),
+            ticket(given + 1, "inserted"),
+            ticket(given + 2, "inserted at"),
+            ticket(given + 3, "put at"),
+            ticket(next.key, "next"),
+        ]
+    );
+
+    store
+        .write(|tx| tx.put(&table, &ticket(given, "replaced")))
+        .unwrap();
+    let got = store
+        .read(|tx| tx.get(&table, &[Value::Int(given)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got.row,
+        ticket(given, "replaced"),
+        "a put by record replaces"
+    );
+    let taken = store
+        .write(|tx| tx.insert(&table, &ticket(given, "again")))
+        .unwrap_err();
+    assert_eq!(taken.kind(), ErrorKind::Conflict, "{taken}");
+    for zero in [
+        store.write(|tx| tx.put(&table, &ticket(0, "zero"))),
+        store.write(|tx| tx.insert(&table, &ticket(0, "zero"))),
+        store.write(|tx| tx.put_at(&table, &[Value::Int(0)], &ticket(0, "zero"))),
+    ] {
+        let zero = zero.unwrap_err();
+        assert_eq!(zero.kind(), ErrorKind::Usage, "{zero}");
+        assert!(zero.to_string().contains("insert_assigned"), "{zero}");
+    }
+    let other = store
+        .write(|tx| tx.insert_at(&table, &[Value::Int(given + 10)], &ticket(given + 11, "x")))
+        .unwrap_err();
+    assert_eq!(other.kind(), ErrorKind::Usage, "{other}");
+    assert_eq!(
+        store.read(|tx| tx.count(&table, &Filter::all())).unwrap(),
+        6
+    );
+}
+
+fn refused_at_build<T>(table: &Table<T>) -> String {
+    let refused = RecordSchema::builder("test", 1)
+        .table(table)
+        .build()
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    refused.to_string()
+}
+
+pub fn an_assigned_key_field_is_a_whole_integer_field_of_the_record(maker: &dyn Maker) {
+    let cases: Vec<(String, &str)> = vec![
+        (
+            refused_at_build(&Table::new::<Every>("every").assigned_key_field("text")),
+            "not an integer",
+        ),
+        (
+            refused_at_build(&Table::new::<Every>("every").assigned_key_field("maybe_int")),
+            "may be empty",
+        ),
+        (
+            refused_at_build(&Table::new::<Every>("every").assigned_key_field("nope")),
+            "no field nope",
+        ),
+        (
+            refused_at_build(&Table::new::<Boxed>("boxed").assigned_key_field("inner")),
+            "not an integer",
+        ),
+        (
+            refused_at_build(
+                &Table::new::<Boxed>("boxed")
+                    .flatten("inner")
+                    .assigned_key_field("inner_serial"),
+            ),
+            "inside a flattened field",
+        ),
+        (
+            refused_at_build(
+                &Table::new::<Boxed>("boxed")
+                    .flatten("inner")
+                    .assigned_key_field("inner"),
+            ),
+            "flattened",
+        ),
+        (
+            refused_at_build(&tickets("tickets").key(&["what"])),
+            "whole key",
+        ),
+        (
+            refused_at_build(&tickets("tickets").key_column("part", ColumnKind::Int)),
+            "whole key",
+        ),
+        (
+            refused_at_build(&tickets("tickets").assigned_key("serial")),
+            "whole key",
+        ),
+        (
+            refused_at_build(&Table::new::<Ticket>("tickets").assigned_key("id")),
+            "assigned_key_field",
+        ),
+    ];
+    for (said, wanted) in &cases {
+        assert!(said.contains(wanted), "{said:?} names {wanted:?}");
+    }
+    let boxed = Table::new::<Boxed>("boxed")
+        .flatten("inner")
+        .assigned_key_field("id");
+    let store = maker
+        .store(&schema_of(1, &[&boxed]))
+        .expect("a flattened table takes a field key beside it");
+    let row = Boxed {
+        id: 0,
+        inner: Serials {
+            serial: 4,
+            note: "n".to_owned(),
+        },
+    };
+    let added = store.write(|tx| tx.insert_assigned(&boxed, &row)).unwrap();
+    let got = store
+        .read(|tx| tx.get(&boxed, &[Value::Int(added.key)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got.row,
+        Boxed {
+            id: added.key,
+            ..row
+        }
+    );
+}
+
+fn renumbered(old: guatiao::Value) -> Result<guatiao::Value, MapError> {
+    let old = Ticket::from_value(&old)?;
+    TicketV2 {
+        id: old.id + 1000,
+        what: old.what,
+        tries: 0,
+    }
+    .to_value()
+    .map_err(|_| MapError::bad_value("a record"))
+}
+
+fn without_id(old: guatiao::Value) -> Result<guatiao::Value, MapError> {
+    let old = TicketV2::from_value(&old)?;
+    Queued { what: old.what }
+        .to_value()
+        .map_err(|_| MapError::bad_value("a record"))
+}
+
+pub fn a_copy_keeps_an_assigned_key_field_and_its_position(maker: &dyn Maker) {
+    let tickets_v1 = tickets("tickets");
+    let queue_v1 = queue("queue");
+    let ledger_v1 = Table::new::<Ticket>("ledger").key(&["id"]);
+    let schema = RecordSchema::builder("test", 1)
+        .table(&tickets_v1)
+        .table(&queue_v1)
+        .table(&ledger_v1)
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).unwrap();
+    let (added, queued_keys) = store
+        .write(|tx| {
+            let added = ["a", "b", "c"]
+                .into_iter()
+                .map(|what| tx.insert_assigned(&tickets_v1, &ticket(0, what)))
+                .collect::<coqui_db::Result<Vec<_>>>()?;
+            let queued_keys = ["x", "y"]
+                .into_iter()
+                .map(|what| tx.insert_assigned(&queue_v1, &queued(what)))
+                .collect::<coqui_db::Result<Vec<_>>>()?;
+            for (id, what) in [(1, "one"), (2, "two"), (40, "forty")] {
+                tx.insert(&ledger_v1, &ticket(id, what))?;
+            }
+            Ok::<_, Error>((added, queued_keys))
+        })
+        .unwrap();
+    store
+        .write(|tx| {
+            tx.delete(&tickets_v1, &[Value::Int(added[2].key)])?;
+            tx.delete(&queue_v1, &[Value::Int(queued_keys[1].key)])
+        })
+        .unwrap();
+    drop(store);
+
+    let tickets_v2 = Table::new::<TicketV2>("tickets").assigned_key_field("id");
+    let queue_v2 = tickets("queue");
+    let ledger_v2 = tickets("ledger");
+    let v2 = |convert: fn(guatiao::Value) -> Result<guatiao::Value, MapError>| {
+        RecordSchema::builder("test", 2)
+            .table(&tickets_v2)
+            .table(&queue_v2)
+            .table(&ledger_v2)
+            .step(2, Step::copy(&tickets_v1, "tickets", convert))
+            .step(2, Step::copy(&queue_v1, "queue", Ok))
+            .step(2, Step::copy(&ledger_v1, "ledger", Ok))
+            .build()
+            .expect("an assigned key moves between the record and beside it by a copy")
+    };
+    let refused = maker.store(&v2(renumbered)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    assert!(refused.to_string().contains("field id"), "{refused}");
+
+    let store = maker.store(&v2(Ok)).expect("the copies run");
+    let kept = store
+        .read(|tx| tx.find(&tickets_v2, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let kept: Vec<TicketV2> = kept.into_iter().map(|row| row.row).collect();
+    let v2_row = |id: i64, what: &str| TicketV2 {
+        id,
+        what: what.to_owned(),
+        tries: 0,
+    };
+    assert_eq!(kept, [v2_row(added[0].key, "a"), v2_row(added[1].key, "b")]);
+    let queue_rows = store
+        .read(|tx| tx.find(&queue_v2, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    assert_eq!(
+        ticket_rows(&queue_rows),
+        [(
+            vec![Value::Int(queued_keys[0].key)],
+            ticket(queued_keys[0].key, "x")
+        )],
+        "the key beside the record fills its field"
+    );
+    let ledger_rows = store
+        .read(|tx| tx.find(&ledger_v2, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    let ledger_rows: Vec<Ticket> = ledger_rows.into_iter().map(|row| row.row).collect();
+    assert_eq!(
+        ledger_rows,
+        [ticket(1, "one"), ticket(2, "two"), ticket(40, "forty")]
+    );
+    let (next, next_queued, next_ledger) = store
+        .write(|tx| {
+            Ok::<_, Error>((
+                tx.insert_assigned(&tickets_v2, &v2_row(0, "d"))?,
+                tx.insert_assigned(&queue_v2, &ticket(0, "z"))?,
+                tx.insert_assigned(&ledger_v2, &ticket(0, "next"))?,
+            ))
+        })
+        .unwrap();
+    assert!(
+        next.key > added[2].key,
+        "the copy keeps what the old table assigned taken"
+    );
+    assert!(next_queued.key > queued_keys[1].key);
+    assert!(next_ledger.key > 40, "{}", next_ledger.key);
+    let database = store.database().unwrap();
+    if database.dialect() == coqui_db::Dialect::Postgres {
+        let sequence = database
+            .read_one("SELECT pg_get_serial_sequence('tickets', 'id')", &[])
+            .unwrap()[0]
+            .text(0)
+            .unwrap();
+        assert!(sequence.ends_with(".tickets_id_seq"), "{sequence}");
+    }
+    drop(store);
+
+    let tickets_v3 = queue("tickets");
+    let v3 = RecordSchema::builder("test", 3)
+        .table(&tickets_v3)
+        .table(&queue_v2)
+        .table(&ledger_v2)
+        .step(3, Step::copy(&tickets_v2, "tickets", without_id))
+        .build()
+        .unwrap();
+    let store = maker
+        .store(&v3)
+        .expect("the key moves back beside the record");
+    let back = store
+        .read(|tx| tx.find(&tickets_v3, &Filter::all(), &Order::by_key(), 9))
+        .unwrap();
+    assert_eq!(
+        ticket_rows(&back),
+        [
+            (vec![Value::Int(added[0].key)], queued("a")),
+            (vec![Value::Int(added[1].key)], queued("b")),
+            (vec![Value::Int(next.key)], queued("d")),
+        ]
+    );
+    let after = store
+        .write(|tx| tx.insert_assigned(&tickets_v3, &queued("e")))
+        .unwrap();
+    assert!(after.key > next.key);
+}

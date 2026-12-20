@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `RecordTx::insert_assigned` adds a row and answers its key (`Assigned`). Keys follow the order
   rows are added and are never reused, after a deleted row or a key given with `insert_at` or
   `put_at`, and a copy keeps them; `Column::is_assigned` says which column it is.
+  `Table::assigned_key_field` makes an integer field of the record the assigned key, the field
+  being the key column: `insert_assigned` takes the record with the field 0, `get` and `find` read
+  the key back into it, and `insert`, `put`, `insert_at` and `put_at` keep a key the field gives. A
+  copy step takes an assigned key across by position, between the record and beside it.
 - `Table::flatten` keeps a nested struct field as a column per field (`<column>_<field>`), so
   filters, orders and indexes reach inside it; flattening one a store holds is a copy step.
 - `Filter::in_select` answers the rows whose column is among the values an SQL query selects, its

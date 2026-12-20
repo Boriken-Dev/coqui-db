@@ -348,6 +348,7 @@ impl<T> Table<T> {
     pub fn key(self, fields: &[&str]) -> Self;                     // fields of the record, in order
     pub fn key_column(self, name: &str, kind: ColumnKind) -> Self; // a key part outside the record: Int, Text or Bytes
     pub fn assigned_key(self, name: &str) -> Self;                 // the whole key: an Int outside the record the database assigns
+    pub fn assigned_key_field(self, field: &str) -> Self;          // the whole key: an Int field of the record the database assigns
     pub fn flatten(self, column: &str) -> Self;                    // a nested map of fixed fields as <column>_<field> columns
     pub fn index(self, columns: &[&str]) -> Self;
     pub fn index_where(self, columns: &[&str], only: &Filter) -> Self;   // a partial index of the rows `only` answers
@@ -495,7 +496,19 @@ included. `insert_at` and `put_at` give a key and keep it, and every key assigne
 greater (on PostgreSQL the store moves the identity past it, under the table's counter, so writers
 through the store never race it). `insert` and `put`, which take the key from the record, are
 `Usage` on such a table, as is `insert_assigned` on any other. A key given by SQL outside the store
-does not move the identity on PostgreSQL. A declared assigned key that the database does not
+does not move the identity on PostgreSQL.
+`assigned_key_field(field)` makes the record's own field the assigned key, assigned as above: the
+field is the key column, so nothing is stored twice, `get` and `find` read the key back into the
+field, and `Column::is_field` and `is_assigned` are both true. 0 marks a record the database has not
+given its key: `insert_assigned` takes a record whose field is 0 or left out (any other value is
+`Usage`) and answers the key the row's field now holds; `insert`, `put`, `insert_at` and `put_at`
+take the key from the field, keep it, and move the identity past it as for a key given beside the
+record, and refuse 0 (`Usage`); `insert_at` and `put_at` take a key equal to the field, as for any
+key field. The field must be an integer of the record itself, neither nullable nor inside a
+flattened field, nor a flattened one (`Usage` at `build`); `assigned_key` naming a field of the
+record is refused too. An outside assigned key and a field one of the same name keep the same
+column in the database, so a store holds either without a copy; a `copy` between them takes the key
+across by position, as below. A declared assigned key that the database does not
 assign (no identity or sequence of its own; no AUTOINCREMENT) is `SchemaLacking`: a `copy` remakes
 the table, keeping every key and moving the new sequence past every key the old one assigned. A key
 the database assigned is never reused, but a rolled-back insert leaves a gap.
@@ -596,8 +609,14 @@ does not check a view. It is never a step.
 `add_column` fills the rows already there with the default. `copy` reads every row of `from` (only
 the columns `from` declares, so a table made without this crate copies too) as a map, runs
 `convert`, and writes it into `into` (`from`'s name or another), keeping the key columns outside the
-record; then `from` is dropped. A row `convert` refuses or `into` cannot hold refuses the whole
-upgrade with `InvalidData` naming the table and the field, and every row stays. No step drops rows.
+record; then `from` is dropped. When either table's key is assigned and both are one whole number
+(an assigned key beside or in the record, a `key_column` of `Int`, a key field of `integer`), the
+key goes across by position instead: into the column beside the new record, or into its field when
+the converted record leaves the field out or 0, another value being `InvalidData` (a copy keeps the
+key); a key moving out of the record leaves its field for `convert` to remove. The new table's
+sequence moves past every key the old one assigned, whatever its key column is named. A row
+`convert` refuses or `into` cannot hold refuses the whole upgrade with `InvalidData` naming the
+table and the field, and every row stays. No step drops rows.
 The table a copy makes ends as one made fresh: its revision column defaults to 0 and, on PostgreSQL,
 its primary key is named `<table>_pkey`. `from` is dropped with all it holds: an index of it is
 carried over when `into` declares an index on the same columns, and any other index, unique index,

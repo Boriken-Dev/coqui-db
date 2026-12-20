@@ -76,6 +76,11 @@ on_each_store!(
     a_nested_timestamp_is_truncated_as_a_column_is,
     a_timestamp_the_store_cannot_read_back_is_refused,
     in_select_text_is_held_to_what_its_store_reads_one_way,
+    an_assigned_key_field_round_trips_the_record_whole,
+    an_assigned_key_field_follows_insertion_and_is_never_reused,
+    a_key_given_in_the_field_is_kept_and_assigned_past,
+    an_assigned_key_field_is_a_whole_integer_field_of_the_record,
+    a_copy_keeps_an_assigned_key_field_and_its_position,
 );
 
 /// On SQLite one writer holds the database from its first statement, so writers never cross.

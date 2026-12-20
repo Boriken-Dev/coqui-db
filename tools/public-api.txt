@@ -132,6 +132,7 @@ pub fn coqui_db::records::Table::from_schema(&str, guatiao::schema::read::Schema
 pub fn coqui_db::records::Table::new<T: guatiao::schema::describe::Schema>(&str) -> coqui_db::records::Table<T>
 impl<T> coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::assigned_key(self, &str) -> Self
+pub fn coqui_db::records::Table<T>::assigned_key_field(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::columns(&self) -> &[coqui_db::records::Column]
 pub fn coqui_db::records::Table<T>::flatten(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::index(self, &[&str]) -> Self

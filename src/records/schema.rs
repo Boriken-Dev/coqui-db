@@ -105,9 +105,13 @@ impl Step {
     ///
     /// `convert` takes each old record as a map of its fields and returns the new one; the key
     /// columns outside the record go across as they were, and `into`'s key must name the same
-    /// columns as `from`'s. A record `convert` refuses, or one `into` cannot hold, refuses the
-    /// whole upgrade with `InvalidData` naming the table and the field, and the store is left as
-    /// it was, every row kept.
+    /// columns as `from`'s. When either table's key is assigned and both are one whole number,
+    /// the key goes across by position instead, in the record or beside it on either side: into
+    /// the column beside the new record, or into its field when the converted record leaves the
+    /// field out or 0 (another value is `InvalidData`: a copy keeps the key); a key moving out
+    /// of the record leaves the field for `convert` to remove. A record `convert` refuses, or one
+    /// `into` cannot hold, refuses the whole upgrade with `InvalidData` naming the table and the
+    /// field, and the store is left as it was, every row kept.
     ///
     /// The old table is dropped with everything it holds beyond its columns. An index of it is
     /// carried over when `into` declares a like one (the same columns, and the same filter for
@@ -485,6 +489,9 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
         StepKind::Copy { from, refused, .. } => {
             if let Some(refused) = refused {
                 return Err(Error::usage(refused.clone()));
+            }
+            if def.kept_key_from(from).is_some() {
+                return Ok(());
             }
             let keys = |def: &Def| -> Vec<(String, ColumnKind, bool)> {
                 def.key
