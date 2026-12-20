@@ -437,7 +437,8 @@ fn lifted(lift: &Lifted, rows: &Def, dialect: Dialect, params: &mut Vec<Param>) 
         Aggregate::Avg if postgres => format!("avg({})::float8", value(&mut render)),
         Aggregate::Avg => format!("avg({})", value(&mut render)),
         // PostgreSQL sums integers as a numeric: back to 64 bits, an error past them, as
-        // SQLite's integer sum is.
+        // SQLite's integer sum is. SQLite also fails on a partial sum past them in the
+        // order it reads the rows, though the total would fit.
         Aggregate::Sum if postgres && lift.kind == ColumnKind::Int => {
             format!("sum({})::int8", value(&mut render))
         }

@@ -785,7 +785,9 @@ order names what it answers, grouping names or aggregates, and adds the grouping
 `count()` and `count_distinct(e)` are integers, never empty; `min`/`max` take any kind but a boolean,
 text and bytes by their bytes, an instant to the nanosecond (a `TimeSpec`'s seconds and nanoseconds
 compared together; a native `Timestamp`'s microseconds); `avg` is a number of numbers (an instant is
-`Usage`); `sum` is an integer of integers, an error on both stores past 64 bits, else a number. They
+`Usage`; of numbers that are not integers the stores may differ in the last bit); `sum` is an
+integer of integers, an error on both stores past 64 bits (on SQLite also when a partial sum in the
+order it reads the rows passes them, though the total would not), else a number. They
 leave empty values out and are empty when every value is, or over no row. A grouped query takes no
 `distinct`; it is a side of a set operation, the query of an `in_query`, counted by `count_of`, and
 paged by `past` in its `having`. Sent as `SELECT … FROM (SELECT <keys>, <aggregates> FROM (SELECT

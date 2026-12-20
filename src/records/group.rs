@@ -491,7 +491,7 @@ pub(crate) fn grouped(
             return Err(refused(
                 def,
                 format!(
-                    "an aggregate is named {}, a column the groups are made by",
+                    "the name {} is an aggregate's and a grouping's both",
                     lift.name
                 ),
             ));

@@ -155,7 +155,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Records: `Query::group_by` and `having`, with the aggregates `Expr::count`, `count_distinct`,
   `min`, `max`, `avg` and `sum`, read in one statement on both stores; a group key may be an
   expression holding values. The minimum or maximum of an instant compares it to the nanosecond, an
-  integer sum past 64 bits is an error on both stores, and a grouped order is tie-broken by the
+  integer sum past 64 bits is an error on both stores (on SQLite also a partial sum past them), and a grouped order is tie-broken by the
   grouping. A grouped query is a side of a set operation, the query of `in_query` and paged by a
   cursor in `having`.
 - Records: `Expr::running_sum`, the sum of a column over the rows before each one in an order

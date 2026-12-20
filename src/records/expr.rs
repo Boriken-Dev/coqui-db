@@ -290,13 +290,16 @@ impl Expr {
 
     /// The mean of the numbers `of` takes over a group's rows, empty values left out: a number.
     /// An instant is refused, since its nanoseconds since 1970 are not exact as a real number.
-    /// Empty as [`min`](Self::min) is.
+    /// The mean of numbers that are not integers may differ in the last bit between stores,
+    /// which add them up differently. Empty as [`min`](Self::min) is.
     pub fn avg(of: Expr) -> Self {
         Self::aggregate(Aggregate::Avg, Some(of))
     }
 
     /// The sum of the numbers `of` takes over a group's rows, empty values left out: an integer
-    /// of integers, else a number. A sum of integers past 64 bits is an error on every store.
+    /// of integers, else a number. A sum of integers past 64 bits is an error on every store;
+    /// SQLite adds in the order it reads the rows and fails when a partial sum passes them,
+    /// even if the total would not (`MAX, 1, -1`), where PostgreSQL answers the total.
     /// Empty as [`min`](Self::min) is.
     pub fn sum(of: Expr) -> Self {
         Self::aggregate(Aggregate::Sum, Some(of))
