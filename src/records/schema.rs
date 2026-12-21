@@ -28,8 +28,12 @@ pub(crate) type Convert =
 pub(crate) enum StepKind {
     AddTable(String),
     AddColumn(String, String),
-    AddIndex(String, Vec<String>),
-    AddUnique(String, String),
+    /// The table, the columns, and what of the database the index takes the place of.
+    AddIndex(String, Vec<String>, Vec<String>),
+    /// The table, the constraint's name, and what of the database it takes the place of.
+    AddUnique(String, String, Vec<String>),
+    /// The table and the columns of an index an earlier version declared.
+    DropIndex(String, Vec<String>),
     /// A text, bounds or hash index the table declares, and what of the database it replaces.
     AddDeclared {
         table: String,
@@ -84,15 +88,22 @@ impl fmt::Debug for Step {
                 .field(table)
                 .field(column)
                 .finish(),
-            StepKind::AddIndex(table, columns) => formatter
+            StepKind::AddIndex(table, columns, replacing) => formatter
                 .debug_tuple("AddIndex")
                 .field(table)
                 .field(columns)
+                .field(replacing)
                 .finish(),
-            StepKind::AddUnique(table, name) => formatter
+            StepKind::AddUnique(table, name, replacing) => formatter
                 .debug_tuple("AddUnique")
                 .field(table)
                 .field(name)
+                .field(replacing)
+                .finish(),
+            StepKind::DropIndex(table, columns) => formatter
+                .debug_tuple("DropIndex")
+                .field(table)
+                .field(columns)
                 .finish(),
             StepKind::AddDeclared {
                 table,
@@ -138,6 +149,18 @@ impl Step {
         Self(StepKind::AddIndex(
             table.to_owned(),
             columns.iter().map(|&column| column.to_owned()).collect(),
+            Vec::new(),
+        ))
+    }
+
+    /// Drops the index on `columns` of the table `table` that an earlier version declared, by
+    /// the name this crate gave it (`coqui_ix_` and a hash); nothing happens when the database
+    /// holds none. Refused when the schema is built (`Usage`) while the table still declares an
+    /// index on those columns.
+    pub fn drop_index(table: &str, columns: &[&str]) -> Self {
+        Self(StepKind::DropIndex(
+            table.to_owned(),
+            columns.iter().map(|&column| column.to_owned()).collect(),
         ))
     }
 
@@ -147,7 +170,11 @@ impl Step {
     /// constraint and never a value, when rows already collide; the upgrade then changes
     /// nothing.
     pub fn add_unique(table: &str, name: &str) -> Self {
-        Self(StepKind::AddUnique(table.to_owned(), name.to_owned()))
+        Self(StepKind::AddUnique(
+            table.to_owned(),
+            name.to_owned(),
+            Vec::new(),
+        ))
     }
 
     /// Makes the text index on `column` that the table `table` declares
@@ -179,8 +206,8 @@ impl Step {
         })
     }
 
-    /// Lets an `add_text_index`, `add_bounds_index` or `add_hash_index` step drop what the
-    /// declared index takes the place of, named as the database names it: an index, a table (an
+    /// Lets an `add_index`, `add_unique`, `add_text_index`, `add_bounds_index` or
+    /// `add_hash_index` step drop what the declared index takes the place of, named as the database names it: an index, a table (an
     /// FTS5 or R*Tree table goes with its shadow tables), a view, a trigger, or a column of the
     /// step's table (a generated one), each kept by hand or by
     /// [`objects`](RecordSchemaBuilder::objects), whose digest of it is forgotten. An index
@@ -207,9 +234,17 @@ impl Step {
                     replacing,
                 })
             }
+            StepKind::AddIndex(table, columns, mut replacing) => {
+                replacing.extend(names.iter().map(|&name| name.to_owned()));
+                Self(StepKind::AddIndex(table, columns, replacing))
+            }
+            StepKind::AddUnique(table, name, mut replacing) => {
+                replacing.extend(names.iter().map(|&name| name.to_owned()));
+                Self(StepKind::AddUnique(table, name, replacing))
+            }
             StepKind::Refused(reason) => Self(StepKind::Refused(reason)),
             other => Self(StepKind::Refused(format!(
-                "replacing is given to the step {:?}, which makes no text, bounds or hash index",
+                "replacing is given to the step {:?}, which makes no index",
                 Self(other)
             ))),
         }
@@ -298,8 +333,9 @@ impl Step {
         match &self.0 {
             StepKind::AddTable(table)
             | StepKind::AddColumn(table, _)
-            | StepKind::AddIndex(table, _)
-            | StepKind::AddUnique(table, _)
+            | StepKind::AddIndex(table, ..)
+            | StepKind::AddUnique(table, ..)
+            | StepKind::DropIndex(table, _)
             | StepKind::AddDeclared { table, .. } => table,
             StepKind::Copy { into, .. } => into,
             StepKind::Refused(_) => "",
@@ -635,6 +671,26 @@ fn objects_of(texts: &[Text], dialect: Dialect, tables: &[Def]) -> Result<Vec<St
     Ok(statements)
 }
 
+/// Refuses a name a step replaces that the schema or this crate made.
+fn check_replacing(schema: &RecordSchema, replacing: &[String]) -> Result<()> {
+    for replaced in replacing {
+        let declared = schema.tables.iter().any(|def| {
+            def.name.eq_ignore_ascii_case(replaced)
+                || def
+                    .uniques
+                    .iter()
+                    .any(|unique| unique.name.eq_ignore_ascii_case(replaced))
+        });
+        if declared || replaced.to_ascii_lowercase().starts_with(RESERVED) {
+            return Err(Error::usage(format!(
+                "a step replaces {replaced}, which is the schema's own: a step replaces \
+                 what was made without it"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
     if let StepKind::Refused(reason) = &step.0 {
         return Err(Error::usage(reason.clone()));
@@ -677,9 +733,23 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
             }
             Ok(())
         }
-        StepKind::AddIndex(_, columns) => {
-            if def.indexes.iter().any(|index| &index.columns == columns) {
+        StepKind::DropIndex(_, columns) => {
+            if def
+                .indexes
+                .iter()
+                .any(|index| &index.columns == columns && index.only.is_none())
+            {
+                Err(Error::usage(format!(
+                    "a step drops the index on {} that table {name} still declares",
+                    columns.join(", ")
+                )))
+            } else {
                 Ok(())
+            }
+        }
+        StepKind::AddIndex(_, columns, replacing) => {
+            if def.indexes.iter().any(|index| &index.columns == columns) {
+                check_replacing(schema, replacing)
             } else {
                 Err(Error::usage(format!(
                     "a step adds an index on {} that table {name} does not declare",
@@ -687,9 +757,9 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
                 )))
             }
         }
-        StepKind::AddUnique(_, unique) => {
+        StepKind::AddUnique(_, unique, replacing) => {
             if def.unique(unique).is_some() {
-                Ok(())
+                check_replacing(schema, replacing)
             } else {
                 Err(Error::usage(format!(
                     "a step adds unique constraint {unique}, which table {name} does not declare"
@@ -709,22 +779,7 @@ fn check_step(schema: &RecordSchema, step: &Step) -> Result<()> {
                     "a step adds {what}, which table {name} does not declare"
                 )));
             }
-            for replaced in replacing {
-                let declared = schema.tables.iter().any(|def| {
-                    def.name.eq_ignore_ascii_case(replaced)
-                        || def
-                            .uniques
-                            .iter()
-                            .any(|unique| unique.name.eq_ignore_ascii_case(replaced))
-                });
-                if declared || replaced.to_ascii_lowercase().starts_with(RESERVED) {
-                    return Err(Error::usage(format!(
-                        "a step replaces {replaced}, which is the schema's own: a step replaces \
-                         what was made without it"
-                    )));
-                }
-            }
-            Ok(())
+            check_replacing(schema, replacing)
         }
         StepKind::Copy { from, refused, .. } => {
             if let Some(refused) = refused {

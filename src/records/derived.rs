@@ -708,6 +708,18 @@ fn forget_objects(tx: &mut Transaction<'_>, names_gone: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Drops each name of `replacing` that the database holds, as a step's
+/// [`replacing`](crate::records::Step::replacing) says.
+pub(crate) fn drop_replacing(
+    tx: &mut Transaction<'_>,
+    schema: &str,
+    def: &Def,
+    replacing: &[String],
+) -> Result<()> {
+    let names: Vec<&String> = replacing.iter().collect();
+    drop_replaced(tx, schema, def, &names)
+}
+
 /// What a name `replacing` gives is, in the database.
 enum Replaced {
     Index,

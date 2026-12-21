@@ -435,11 +435,12 @@ impl Step {
     pub fn add_table(table: &str) -> Step;
     pub fn add_column(table: &str, column: &str) -> Step;   // nullable, or with a default
     pub fn add_index(table: &str, columns: &[&str]) -> Step;
+    pub fn drop_index(table: &str, columns: &[&str]) -> Step;   // drops the index an earlier version declared there (its `coqui_ix_` name); Usage at build while the table still declares one
     pub fn add_unique(table: &str, name: &str) -> Step;    // makes the unique the table declares under `name`
     pub fn add_text_index(table: &str, column: &str) -> Step;   // makes the declared index from the rows
     pub fn add_bounds_index(table: &str) -> Step;
     pub fn add_hash_index(table: &str, column: &str) -> Step;
-    pub fn replacing(self, names: &[&str]) -> Step;   // what such a step takes over or drops: indexes, tables, views, triggers, columns
+    pub fn replacing(self, names: &[&str]) -> Step;   // what an add_index, add_unique or declared-index step takes over or drops: indexes, tables, views, triggers, columns
     pub fn copy<T>(from: &Table<T>, into: &str,
                    convert: impl Fn(guatiao::Value) -> Result<guatiao::Value, guatiao::MapError> + Send + Sync + 'static) -> Step;
     pub fn dropping(self, names: &[&str]) -> Step;   // a copy's leave to drop what was made outside the store
@@ -1094,7 +1095,8 @@ adoption too. Every other name is dropped (an index, a table, an FTS5 or R*Tree 
 shadow tables, a view, a trigger, then a column of the step's table such as a generated one), its
 `objects` digest forgotten, and the declared index is built from the rows. A table a record
 schema owns is refused (`Usage`); a name starting with `coqui_db_`, a declared table's or unique's,
-or `replacing` on another step is `Usage` at `build`. SQLite never adopts: it drops and builds.
+or `replacing` on a step that makes no index is `Usage` at `build`. On `add_index` and `add_unique`
+it drops the named objects before the index or constraint is made. SQLite never adopts: it drops and builds.
 The step runs in the migration's transaction, so on PostgreSQL the table stays under ACCESS
 EXCLUSIVE (a dropped column, the index build) until it commits: readers and writers of it wait out
 the build, which grows with its rows.

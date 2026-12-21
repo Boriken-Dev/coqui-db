@@ -1224,9 +1224,16 @@ fn run_step(
                 .ok_or_else(|| Error::usage(format!("table {} has no column {name}", def.name)))?;
             add_column(tx, def, index)
         }
-        StepKind::AddIndex(..) => {
+        StepKind::AddIndex(_, _, replacing) => {
+            derived::drop_replacing(tx, &schema.name, def, replacing)?;
             let indexes = names(tx, &Catalog::Indexes)?;
             create_indexes(tx, def, &indexes)
+        }
+        StepKind::DropIndex(_, columns) => {
+            let mut parts = vec![def.name.as_str()];
+            parts.extend(columns.iter().map(String::as_str));
+            let name = made_name("coqui_ix_", &parts);
+            tx.batch(&format!("DROP INDEX IF EXISTS {}", quote(&name)))
         }
         StepKind::AddDeclared {
             which, replacing, ..
@@ -1237,8 +1244,11 @@ fn run_step(
                 def.name
             ))),
         },
-        StepKind::AddUnique(_, name) => match def.unique(name) {
-            Some(unique) => make_unique(tx, def, unique),
+        StepKind::AddUnique(_, name, replacing) => match def.unique(name) {
+            Some(unique) => {
+                derived::drop_replacing(tx, &schema.name, def, replacing)?;
+                make_unique(tx, def, unique)
+            }
             None => Err(Error::usage(format!(
                 "table {} declares no unique constraint {name}",
                 def.name

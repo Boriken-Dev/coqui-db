@@ -13,6 +13,7 @@ use guatiao::{FromValue, List, Map, MapError, Schema, Timestamp, ToValue};
 mod copies;
 mod grouping;
 mod history;
+mod index_steps;
 mod indexes;
 mod instants;
 mod queries;
@@ -24,6 +25,8 @@ pub use copies::*;
 pub use grouping::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use history::*;
+#[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
+pub use index_steps::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use indexes::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]

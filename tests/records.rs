@@ -34,6 +34,8 @@ on_each_store!(
     contains_and_suffix_filter_text_by_bytes,
     count_values_counts_the_rows_that_have_a_value,
     rows_of_run_time_width_read_as_values,
+    a_dropped_index_is_gone_and_one_still_declared_is_usage,
+    replacing_on_an_index_or_unique_step_drops_what_was_made_by_hand,
     every_write_keeps_the_text_and_bounds_indexes_in_step,
     a_key_changed_by_sql_moves_the_row_in_its_indexes,
     a_stored_word_split_again_may_ask_another_question,
