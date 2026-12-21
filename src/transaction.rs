@@ -239,6 +239,10 @@ impl Transaction<'_> {
     }
 
     /// The kind of the first statement the database failed, if one did.
+    #[cfg_attr(
+        not(feature = "records"),
+        allow(dead_code, reason = "only a record write asks which kind failed")
+    )]
     pub(crate) fn failed_kind(&self) -> Option<ErrorKind> {
         self.failed.as_ref().map(|(kind, _)| *kind)
     }
