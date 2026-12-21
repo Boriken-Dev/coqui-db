@@ -23,7 +23,12 @@ pub(crate) enum Mode {
 /// maximal run of characters for which `char::is_alphanumeric` holds, of at most 2047 bytes as
 /// written, lower-cased by `str::to_lowercase`. A longer run is no word: PostgreSQL leaves it
 /// out of a text index, and a match leaves it out of what it looks for. Nothing is stemmed or
-/// folded but case.
+/// folded but case. The limit holds where the column is written by `split`: a longer word
+/// written another way (by SQL, or by a writer of its own) is kept in the column and no match
+/// ever finds it.
+///
+/// Lower-casing can add a mark that is no letter (`İ` is `i` and U+0307), so a stored word
+/// split again is another question: split the asker's text, never stored words.
 ///
 /// The words reach the store as parameters, never as query syntax: a quote, a star or a keyword
 /// in a term is only a character.

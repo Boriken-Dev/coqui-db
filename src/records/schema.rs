@@ -189,6 +189,10 @@ impl Step {
     /// ignored. A table a record schema owns is refused (`Usage`) when the step runs. Refused
     /// when the schema is built (`Usage`): a name starting with `coqui_db_`, one of a table or a
     /// unique constraint the schema declares, and this given to any other step.
+    ///
+    /// The step runs in the migration's transaction, so on PostgreSQL the table is under ACCESS
+    /// EXCLUSIVE (a dropped column, the build) until it commits: readers and writers of the table
+    /// wait out the build of its rows.
     pub fn replacing(self, names: &[&str]) -> Self {
         match self.0 {
             StepKind::AddDeclared {

@@ -994,7 +994,11 @@ the caller's: made with the table, by `Step::add_text_index`, `add_bounds_index`
   joined by one space (`Words::split(text).collect::<Vec<_>>().join(" ")`). The rule is runs of
   Unicode letters and digits, lower-cased by `str::to_lowercase`: no stemming, stop words or
   diacritic folding (`café` and `cafe` differ, `ẞ` is `ß`, a CJK run is one word, `abc123` and
-  `3`, `14` of `3.14` are words). A word over 2047 bytes is none (PostgreSQL's limit) on both.
+  `3`, `14` of `3.14` are words). A word over 2047 bytes is none (PostgreSQL's limit) on both
+  when the column is written by `Words::split`; one written another way (SQL, a writer of its
+  own) is kept in the column and never found. Lower-casing can add a mark that is no letter (`İ`
+  is `i` and U+0307), so a stored word split again asks another question: split the asker's text,
+  not stored words.
   SQLite keeps it in FTS5 with the `ascii` tokenizer, PostgreSQL in a GIN of
   `string_to_array(column, ' ')`, so what is written is what matches, alike. A column holding
   anything else (punctuation, upper case) is matched otherwise on each store.
@@ -1024,7 +1028,8 @@ On SQLite a text or bounds index is a virtual table `coqui_db_text_<hash>` / `co
 beside the table, its rows named by the key when that is one integer column and otherwise by a
 mapping table `coqui_db_textkey_<hash>` / `coqui_db_boundskey_<hash>` (an `AUTOINCREMENT` id per
 key, never reused), kept in step by three triggers (`<name>_i`, `_u`, `_d`) with every write, SQL's
-included, in the writing transaction. SQLite needs FTS5 and 3.43 (a contentless table that deletes)
+included, in the writing transaction; a key SQL changes moves the row (its mapping id kept). The
+store itself never changes a key. SQLite needs FTS5 and 3.43 (a contentless table that deletes)
 for a text index and the R*Tree for a bounds index: an open of a schema declaring one is
 `Unsupported` otherwise. On PostgreSQL each is one index `coqui_ix_<hash>`.
 
@@ -1037,6 +1042,9 @@ shadow tables, a view, a trigger, then a column of the step's table such as a ge
 `objects` digest forgotten, and the declared index is built from the rows. A table a record
 schema owns is refused (`Usage`); a name starting with `coqui_db_`, a declared table's or unique's,
 or `replacing` on another step is `Usage` at `build`. SQLite never adopts: it drops and builds.
+The step runs in the migration's transaction, so on PostgreSQL the table stays under ACCESS
+EXCLUSIVE (a dropped column, the index build) until it commits: readers and writers of it wait out
+the build, which grows with its rows.
 
 Limits:
 

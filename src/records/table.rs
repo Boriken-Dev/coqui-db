@@ -190,7 +190,7 @@ pub enum TextSearch {
     /// them in FTS5 with its `ascii` tokenizer, which splits on the spaces only and keeps every
     /// other character; PostgreSQL in a GIN index of `string_to_array(column, ' ')`. A column
     /// holding anything else (punctuation, upper case, two spaces) is matched otherwise on each
-    /// store.
+    /// store, and a word over 2047 bytes that `split` would have dropped is kept and never found.
     Words,
     /// The column holds free text, which each store splits itself: SQLite's FTS5 `unicode61`
     /// tokenizer with `remove_diacritics 0`, and PostgreSQL's `to_tsvector('simple', column)`.
