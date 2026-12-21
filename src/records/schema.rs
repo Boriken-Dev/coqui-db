@@ -233,14 +233,17 @@ impl Step {
     /// `Contended` (a deadlock with a writer) runs again from the start, up to 4 runs. It must
     /// have no side effects; only the record it returns counts.
     ///
-    /// The old table is dropped with everything it holds beyond its columns. An index of it is
-    /// carried over when `into` declares a like one (the same columns, and the same filter for
-    /// a partial one), or when the schema's [`objects`](RecordSchemaBuilder::objects) declare
-    /// it, and a UNIQUE constraint or unique index when `into` declares a unique of the same
-    /// columns ([`Table::unique`]), made on the new table (`InvalidData` when converted rows
-    /// collide); the views over it are dropped first and those the objects declare made again. Any
-    /// other index, UNIQUE constraint, generated column or view refuses the upgrade with `Usage`
-    /// naming each, unless [`dropping`](Self::dropping) names it.
+    /// The old table is dropped with everything it holds beyond its columns, and `into` is made
+    /// with what it declares. What `from` declares goes with it, found under the name the store
+    /// gives it (never read from the database): every index, unique index, text, bounds and
+    /// hash index, and a unique ([`Table::unique`]) held under its name on its columns, so a
+    /// copy that changes a table's indexes needs no [`dropping`](Self::dropping). A UNIQUE
+    /// constraint or unique index of the old table is also carried when `into` declares a unique
+    /// of the same columns, made on the new table (`InvalidData` when converted rows collide),
+    /// and an index the schema's [`objects`](RecordSchemaBuilder::objects) declare is made
+    /// again; the views over it are dropped first and those the objects declare made again.
+    /// Anything else, made outside the store (an index, UNIQUE constraint, generated column or
+    /// view), refuses the upgrade with `Usage` naming each, unless `dropping` names it.
     pub fn copy<T>(
         from: &Table<T>,
         into: &str,
@@ -260,9 +263,10 @@ impl Step {
     }
 
     /// Lets a [`copy`](Self::copy) drop the indexes, UNIQUE constraints and generated columns of
-    /// the old table, and the views over it, named in `names`, as the database names them; a
-    /// name the table lacks is ignored. Given to any other step, the schema is refused when
-    /// built.
+    /// the old table, and the views over it, named in `names`, as the database names them: what
+    /// was made outside the store, since what the old table's declaration makes goes without
+    /// being named. A name the table lacks is ignored. Given to any other step, the schema is
+    /// refused when built.
     pub fn dropping(self, names: &[&str]) -> Self {
         match self.0 {
             StepKind::Copy {
@@ -321,6 +325,8 @@ pub struct RecordSchema {
     pub(crate) objects: Objects,
     /// Whether every record write to its tables needs a `hold` of the table first.
     pub(crate) require_hold: bool,
+    /// The oldest version a store may be kept at and still be brought up.
+    pub(crate) oldest: Option<i64>,
 }
 
 /// The indexes and views a schema declares in SQL beside its tables, each dialect's own.
@@ -351,6 +357,7 @@ pub struct RecordSchemaBuilder {
     existing: Option<(i64, Vec<String>)>,
     objects: Vec<Text>,
     require_hold: bool,
+    oldest: Option<i64>,
 }
 
 impl RecordSchema {
@@ -365,6 +372,7 @@ impl RecordSchema {
             existing: None,
             objects: Vec::new(),
             require_hold: false,
+            oldest: None,
         }
     }
 
@@ -432,6 +440,16 @@ impl RecordSchemaBuilder {
         self
     }
 
+    /// The oldest version this schema brings a store up from: a store kept below `version` is
+    /// refused when opened (`Unsupported`, naming `version` and the version kept), before any
+    /// step runs, so a build that dropped the steps of old versions says so rather than failing
+    /// half-way. A database the schema has never opened is made at the schema's version and
+    /// never refused; one [`existing`](Self::existing) adopts at a version below `version` is.
+    pub fn oldest(mut self, version: i64) -> Self {
+        self.oldest = Some(version);
+        self
+    }
+
     /// Indexes and views in SQL beside the tables, which the store makes where missing each time
     /// it opens, after the tables are brought up to date: an index a [`Table`] cannot declare (of
     /// an expression, or of a kind one store has, such as PostgreSQL's GIN), or a view over the
@@ -475,11 +493,20 @@ impl RecordSchemaBuilder {
     /// step outside `1..=version` or naming a table, column or index the schema does not
     /// declare, a column added that may not be empty and has no default, a copy whose `into`
     /// keys on other columns than its `from`, an [`existing`](Self::existing) version
-    /// outside `0..=version` or with no table, and [`objects`](Self::objects) holding another
+    /// outside `0..=version` or with no table, an [`oldest`](Self::oldest) version outside
+    /// `1..=version`, and [`objects`](Self::objects) holding another
     /// statement than an index or a view, or naming one twice or by a table's name.
     pub fn build(self) -> Result<RecordSchema> {
         if self.name.is_empty() {
             return Err(Error::usage("a record schema's name is not empty"));
+        }
+        if let Some(oldest) = self.oldest
+            && (oldest < 1 || oldest > self.version)
+        {
+            return Err(Error::usage(format!(
+                "the oldest version a store is brought up from is in 1..={}, not {oldest}",
+                self.version
+            )));
         }
         if let Some((version, tables)) = &self.existing
             && (*version < 0 || *version > self.version || tables.is_empty())
@@ -530,6 +557,7 @@ impl RecordSchemaBuilder {
             existing: self.existing,
             objects,
             require_hold: self.require_hold,
+            oldest: self.oldest,
         };
         let mut steps = self.steps;
         for (version, step) in &steps {

@@ -27,6 +27,10 @@ macro_rules! on_each_store {
 }
 
 on_each_store!(
+    a_copy_drops_every_index_its_from_declares,
+    a_copy_still_refuses_an_index_made_by_hand,
+    a_unique_held_on_other_columns_under_a_declared_name_is_refused,
+    oldest_refuses_a_store_kept_below_it,
     every_write_keeps_the_text_and_bounds_indexes_in_step,
     a_key_changed_by_sql_moves_the_row_in_its_indexes,
     a_stored_word_split_again_may_ask_another_question,

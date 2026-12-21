@@ -157,6 +157,7 @@ impl coqui_db::records::RecordSchemaBuilder
 pub fn coqui_db::records::RecordSchemaBuilder::build(self) -> coqui_db::Result<coqui_db::records::RecordSchema>
 pub fn coqui_db::records::RecordSchemaBuilder::existing(self, i64, &[&str]) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::objects(self, coqui_db::Text) -> Self
+pub fn coqui_db::records::RecordSchemaBuilder::oldest(self, i64) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::require_hold(self) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::step(self, i64, coqui_db::records::Step) -> Self
 pub fn coqui_db::records::RecordSchemaBuilder::table<T>(self, &coqui_db::records::Table<T>) -> Self

@@ -15,9 +15,9 @@ use super::row::{self, KeyGiven, Layout};
 use super::sql::{
     Catalog, REVISIONS, add_counter, columns, counters, create_indexes, create_table, held_uniques,
     index_name, keeps_microseconds, last_assigned, made_name, make_uniques, names, quote,
-    refuse_case_twin, run_given, unique_sql_columns, written,
+    refuse_case_twin, run_given, unique_sql_columns,
 };
-use super::table::{Def, Index, is_instant, nanoseconds_column};
+use super::table::{Def, is_instant, nanoseconds_column};
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::lex::{Brackets, Skipped, skip};
@@ -34,7 +34,7 @@ pub(super) type Converter<'a> = &'a (
 
 /// Moves every row of `from` into `into` through `convert`, then drops `from`; refuses, before
 /// anything is changed, when `from` holds an index, a UNIQUE constraint or a generated column
-/// that `into` does not declare, or a view stands over it that `objects` does not declare, and
+/// that neither table declares, or a view stands over it that `objects` does not declare, and
 /// `dropping` does not name it. The views over `from` are dropped first; what `objects`
 /// declares is made again once the steps are done.
 #[expect(
@@ -328,21 +328,8 @@ fn refuse_losses(
     objects: &[Statement],
     views: &BTreeMap<String, View>,
 ) -> Result<()> {
-    let dialect = tx.dialect();
-    // Indexes of the two tables are alike when they name the same declared columns, however
-    // each table keeps them; an index the database holds is like a declared one when it is on
-    // the SQL columns that keep them.
-    let like = |def: &Def, index: &Index| -> (Vec<String>, Option<String>) {
-        let columns = index
-            .columns
-            .iter()
-            .map(|column| column.to_ascii_lowercase())
-            .collect();
-        let only = index.only.as_ref().map(|only| written(def, only, dialect));
-        (columns, only)
-    };
-    let declared: Vec<(Vec<String>, Option<String>)> =
-        into.indexes.iter().map(|index| like(into, index)).collect();
+    // An index the database holds is like a plain one `into` declares when it is on the SQL
+    // columns that keep them.
     let plain: Vec<Vec<String>> = into
         .indexes
         .iter()
@@ -354,15 +341,16 @@ fn refuse_losses(
                 .collect()
         })
         .collect();
-    // An index `from` declares, which `into` declares as well: gone with the old table and made
-    // on the new one.
+    // Every index `from` declares is the store's, found under the name the store computes for
+    // it: it goes with the old table, and `into` makes what it declares.
     let carried: Vec<String> = from
         .indexes
         .iter()
-        .filter(|index| declared.contains(&like(from, index)))
         .map(|index| index_name(from, index))
         .collect();
-    // A unique of `from` on the columns of one `into` declares: made on the new table.
+    // A unique of `from` on the columns of one `into` declares is made on the new table; one
+    // `from` declares goes with the old table when the database holds it, under its declared
+    // name, on its declared columns.
     let declared_uniques: Vec<Vec<String>> = into
         .uniques
         .iter()
@@ -370,7 +358,13 @@ fn refuse_losses(
         .collect();
     let carried_uniques: Vec<String> = held_uniques(tx, &from.name)?
         .into_iter()
-        .filter(|held| declared_uniques.contains(&held.columns))
+        .filter(|held| {
+            declared_uniques.contains(&held.columns)
+                || from.uniques.iter().any(|unique| {
+                    unique.name.eq_ignore_ascii_case(&held.name)
+                        && unique_sql_columns(from, unique) == held.columns
+                })
+        })
         .map(|held| held.name.to_ascii_lowercase())
         .collect();
     // A text, bounds or hash index either declares is the store's: it goes with the old table.

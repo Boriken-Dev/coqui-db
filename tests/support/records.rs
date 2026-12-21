@@ -10,12 +10,15 @@ use coqui_db::{Error, ErrorKind, Settings, Text, Value};
 use guatiao::schema::SchemaRef;
 use guatiao::{FromValue, List, Map, MapError, Schema, Timestamp, ToValue};
 
+mod copies;
 mod grouping;
 mod indexes;
 mod instants;
 mod queries;
 mod revisions;
 mod writes;
+#[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
+pub use copies::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use grouping::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
@@ -3145,23 +3148,14 @@ pub fn turning_flatten_on_and_off_is_a_copy_step(maker: &dyn Maker) {
 
     let refused = maker.store(&schema_of(3, &[&nested])).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+    // The index on a flattened column, which the flat table declares, goes with it.
     let off = RecordSchema::builder("test", 3)
         .table(&nested)
         .step(3, Step::copy(&flat, "things", Ok))
         .build()
         .unwrap();
-    let refused = maker.store(&off).unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
-    assert!(refused.to_string().contains("index"), "{refused}");
-    let off = RecordSchema::builder("test", 3)
-        .table(&nested)
-        .step(
-            3,
-            Step::copy(&flat, "things", Ok).dropping(&[&flat_index_name(maker)]),
-        )
-        .build()
-        .unwrap();
     let store = maker.store(&off).expect("the copy nests again");
+    assert!(flat_index_names(maker).is_empty());
     let read = store
         .read(|tx| tx.find(&nested, &Filter::all(), &Order::by_key(), 9))
         .unwrap();
@@ -3169,8 +3163,8 @@ pub fn turning_flatten_on_and_off_is_a_copy_step(maker: &dyn Maker) {
     assert_eq!(read, rows);
 }
 
-/// The name of the one index of the flattened things table, as the database calls it.
-fn flat_index_name(maker: &dyn Maker) -> String {
+/// The names of the store's indexes of the things table, as the database calls them.
+fn flat_index_names(maker: &dyn Maker) -> Vec<String> {
     let database = maker.database().unwrap();
     let sql = match database.dialect() {
         coqui_db::Dialect::Postgres => {
@@ -3183,7 +3177,12 @@ fn flat_index_name(maker: &dyn Maker) -> String {
               AND name LIKE 'coqui_ix_%'"
         }
     };
-    database.read_one(sql, &[]).unwrap()[0].text(0).unwrap()
+    database
+        .read_one(sql, &[])
+        .unwrap()
+        .iter()
+        .map(|row| row.text(0).unwrap())
+        .collect()
 }
 
 fn job_keys(rows: &[Stored<JobV1>]) -> Vec<&str> {

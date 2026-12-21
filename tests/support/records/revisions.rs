@@ -221,7 +221,8 @@ pub fn an_index_on_the_revision_is_made_by_a_step_adoption_and_a_copy(maker: &dy
     for page in feed_pages("letters_kept") {
         served(maker, &page);
     }
-    // A copy into a table that does not declare it would drop it.
+    // A copy into a table that does not declare it drops it with the old table, which declared
+    // it.
     let store = maker
         .store(&named("parcels", 1, &[&mail_table("parcels")]))
         .unwrap();
@@ -232,9 +233,32 @@ pub fn an_index_on_the_revision_is_made_by_a_step_adoption_and_a_copy(maker: &dy
         .step(2, Step::copy(&mail_table("parcels"), "parcels_kept", Ok))
         .build()
         .unwrap();
-    let refused = maker.store(&dropped).unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
-    assert!(refused.to_string().contains("would drop"), "{refused}");
+    maker
+        .store(&dropped)
+        .expect("the indexes the old table declared go with it");
+    let database = maker.database().unwrap();
+    let left: Vec<String> = database
+        .read_one(
+            match database.dialect() {
+                coqui_db::Dialect::Postgres => {
+                    "SELECT indexname::text FROM pg_catalog.pg_indexes \
+                     WHERE schemaname = current_schema() \
+                     AND tablename IN ('parcels', 'parcels_kept') \
+                     AND indexname <> 'parcels_kept_pkey'"
+                }
+                _ => {
+                    "SELECT name FROM sqlite_master WHERE type = 'index' \
+                     AND tbl_name IN ('parcels', 'parcels_kept') \
+                     AND name NOT LIKE 'sqlite_autoindex_%'"
+                }
+            },
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.text(0).unwrap())
+        .collect();
+    assert!(left.is_empty(), "no index is left behind: {left:?}");
 }
 
 pub fn a_unique_and_a_partial_index_may_name_the_revision(maker: &dyn Maker) {

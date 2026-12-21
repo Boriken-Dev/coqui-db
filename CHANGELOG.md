@@ -194,9 +194,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `Location::relative_to(base)` a relative file joined to a folder. Each reads back through
   `parse` from its text. The `databases` feature enables every database this release supports
   (`sqlite` and `postgres`), so a program picks one by its location at run time.
+- Records: `RecordSchemaBuilder::oldest(v)`, the oldest version a schema brings a store up from: a
+  store kept below `v` is refused (`Unsupported`, naming both versions) before any step runs.
 
 ### Changed
 
+- Records: a `copy` drops, with its old table, everything the old table's declaration makes (every
+  index and partial index, unique, text, bounds and hash index), found under the name the store
+  gives it, never read from the database, so a copy that changes a table's indexes needs no
+  `dropping`. An index the old table declared that the new one lacks refused the copy unless the
+  step named it, which meant reading the catalog for its name. What was made outside the store is
+  still refused unless `dropping` names it.
 - Records (performance): a typed query whose filter keeps every row is sent with no `WHERE`, in a
   read of its own and inside `in_query` alike, and a grouped query or one with running sums and no
   `having` has no `WHERE` around its groups or sums. Each was sent `WHERE 1 = 1`, which kept

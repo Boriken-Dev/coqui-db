@@ -361,6 +361,18 @@ impl Migration<'_, '_> {
                 ),
             ));
         }
+        if let Some(oldest) = schema.oldest
+            && stored < oldest
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "the records of schema {} are at version {stored}; this build brings them \
+                     up from version {oldest} on: open them with an earlier build first",
+                    schema.name
+                ),
+            ));
+        }
         if adopted {
             // Before any step, which may name it.
             add_revision_columns(tx, schema)?;

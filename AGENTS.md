@@ -427,6 +427,7 @@ impl RecordSchemaBuilder {   // #[must_use]
     pub fn existing(self, version: i64, tables: &[&str]) -> Self;   // where a database made without this crate starts
     #[deprecated] pub fn objects(self, text: Text) -> Self;   // indexes and views in SQL, made where missing, remade with a new version
     pub fn require_hold(self) -> Self;                     // a write to its tables needs RecordTx::hold first
+    pub fn oldest(self, version: i64) -> Self;             // a store kept below it is refused before any step
     pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
 }
 pub struct Step;   // Debug, Clone
@@ -441,7 +442,7 @@ impl Step {
     pub fn replacing(self, names: &[&str]) -> Step;   // what such a step takes over or drops: indexes, tables, views, triggers, columns
     pub fn copy<T>(from: &Table<T>, into: &str,
                    convert: impl Fn(guatiao::Value) -> Result<guatiao::Value, guatiao::MapError> + Send + Sync + 'static) -> Step;
-    pub fn dropping(self, names: &[&str]) -> Step;   // a copy's leave to drop these indexes, constraints, generated columns
+    pub fn dropping(self, names: &[&str]) -> Step;   // a copy's leave to drop what was made outside the store
 }
 
 pub struct Filter;   // Debug, Clone, PartialEq, Default (all); #[must_use]
@@ -568,8 +569,8 @@ made name another column has. When `column` may be left out or null, one of its 
 neither optional nor nullable, or have a default: a row whose first such column is empty has
 `column` left out (`Usage` at `build` when there is none). The record reads and writes as before.
 Flattening a field a store already holds, or no longer flattening it, changes the columns, so the
-store is `SchemaLacking` until a `copy` from the table as it was moves the rows (an index on a
-flattened column goes in `dropping` when the new table has none like it); `add_column` of a field
+store is `SchemaLacking` until a `copy` from the table as it was moves the rows (an index the old
+table declares on a flattened column goes with it); `add_column` of a field
 inside a flattened field that may be left out is refused at `build` unless the field is optional.
 
 On SQL: `Int` is `INTEGER`/`BIGINT`, the instant kinds are as below, `Real`
@@ -763,7 +764,8 @@ SQLite UNIQUE the table's statement holds. A declared unique the database lacks 
 until `Step::add_unique(table, name)` makes it; rows that already collide refuse the step with
 `InvalidData` naming the table and the constraint, never a value. A `copy` makes `into`'s uniques
 and carries a unique of `from` (a UNIQUE in the table's statement included) on the columns of one
-`into` declares, with no `dropping` needed; rows that collide refuse it the same way.
+`into` declares, with no `dropping` needed; rows that collide refuse it the same way. A unique
+`from` declares, held under its name on its declared columns, goes with the old table.
 
 A transaction takes a table's counter at its first write to the table, before any of its rows (a
 removal included), and holds it to commit, so writers of one table queue on the counter and never
@@ -958,7 +960,10 @@ does not check a view. It is never a step.
   database holds any of those tables, it is taken to be at that version: the steps above it run, and
   each declared table it holds gets the `coqui_db_revision` column with its rows at revision 0.
 - A schema opened before runs each step above its stored version, in order; a newer stored version
-  is `SchemaNewer`.
+  is `SchemaNewer`. A schema built with `oldest(v)` refuses a store kept below `v`, adopted by
+  `existing` included, before any step runs (`Unsupported`, naming `v` and the version kept;
+  nothing changes), so a build that dropped the steps of old versions says so. A new database is
+  made as declared. `v` outside `1..=version` is `Usage` at `build`.
 - Then every declared table, column and index must be there, and each column of the type, the
   nullability (a key column may be nullable) and, on PostgreSQL, for text the collation `"C"` the
   schema needs: otherwise `SchemaLacking`, naming each. An instant column must be of its kind's
@@ -986,12 +991,18 @@ every row stays. No step drops rows. `convert` may run more than once over every
 failed as `Contended` runs again from the start, up to 4 runs), so it must have no side effects:
 only the record it returns counts.
 The table a copy makes ends as one made fresh: its revision column defaults to 0 and, on PostgreSQL,
-its primary key is named `<table>_pkey`. `from` is dropped with all it holds: an index of it is
-carried over when `into` declares an index on the same columns, and any other index, unique index,
-UNIQUE constraint or generated column refuses the upgrade (`Usage`, naming each, nothing changed)
-unless the step names it in `dropping` (as the database names it; a name the table lacks is
-ignored). `dropping` on another step refuses the schema at `build`. A copy into another name drops
-`from`'s counter.
+its primary key is named `<table>_pkey`. `from` is dropped with all it holds, and `into` is made
+with what it declares. What `from`'s declaration makes goes with it, found under the name the store
+gives it (computed from the declaration, never read from the database), so a copy that changes a
+table's indexes names none of them: every index and partial index (`coqui_ix_<hash>`), every text,
+bounds and hash index (with SQLite's virtual and mapping tables and triggers), and each declared
+unique the database holds under its name on its declared columns. An index of the database on the
+columns of a plain index `into` declares goes too, as does a UNIQUE constraint or unique index on
+the columns of a unique `into` declares. Anything else, made outside the store (an index, unique
+index, UNIQUE constraint or generated column, a unique of a declared name on other columns),
+refuses the upgrade (`Usage`, naming each, nothing changed) unless the step names it in `dropping`
+(as the database names it; a name the table lacks is ignored). `dropping` on another step refuses
+the schema at `build`. A copy into another name drops `from`'s counter.
 A `files:` location is `Unsupported` here.
 
 **Partial indexes.** `index_where(columns, only)` indexes only the rows the filter `only` answers.
