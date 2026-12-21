@@ -780,8 +780,8 @@ impl<T> Table<T> {
     /// SQLite keeps it in a contentless FTS5 table beside this one, named by a hash of the
     /// declaration (`coqui_db_text_<hash>`), its rows named by the key when that is one whole
     /// number and otherwise by a mapping table (`coqui_db_textkey_<hash>`) of the key; triggers
-    /// keep both in step with every write, SQL's included. PostgreSQL keeps it as an expression
-    /// index (`coqui_ix_<hash>`). A store that holds the table without it refuses the schema
+    /// keep both in step with every write, SQL's included (a key SQL changes moves the row).
+    /// PostgreSQL keeps it as an expression index (`coqui_ix_<hash>`). A store that holds the table without it refuses the schema
     /// (`SchemaLacking`) until [`Step::add_text_index`](super::Step::add_text_index) makes it.
     /// One text index per column; refused when the table is checked (`Usage`) for a column that
     /// is not text.

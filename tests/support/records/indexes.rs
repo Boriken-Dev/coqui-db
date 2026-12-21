@@ -1634,6 +1634,236 @@ pub fn adopting_a_database_takes_its_identical_indexes(maker: &dyn Maker) {
     }
 }
 
+/// The integer ids `filter` answers of `table`, in order.
+fn int_ids<T>(tx: &mut RecordTx<'_>, table: &Table<T>, filter: Filter) -> Vec<i64> {
+    tx.select::<(i64,)>(
+        &Query::table(table)
+            .columns(&["id"])
+            .filter(filter)
+            .order(Order::asc("id")),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|(id,)| id)
+    .collect()
+}
+
+/// What the text and bounds indexes answer of the four tables: text-keyed reports and spots
+/// (through mapping tables), integer-keyed values and places (by rowid).
+#[derive(Debug, PartialEq)]
+struct Found {
+    reports: Vec<String>,
+    spots: Vec<String>,
+    values: Vec<i64>,
+    places: Vec<i64>,
+}
+
+/// A key changed by SQL moves the row in the text and bounds indexes, whether a mapping table
+/// names it (its id kept, the old key's entry gone) or the key is the rowid; a rollback undoes
+/// the move, and the store's own writes find the row under its new key afterwards. The store
+/// itself never changes a key.
+pub fn a_key_changed_by_sql_moves_the_row_in_its_indexes(maker: &dyn Maker) {
+    let (report_table, spot_table) = (reports("reports"), spots("spots"));
+    let (value_table, place_table) = (vals("vals"), places("places"));
+    let schema = RecordSchema::builder("test", 1)
+        .table(&report_table)
+        .table(&spot_table)
+        .table(&value_table)
+        .table(&place_table)
+        .build()
+        .unwrap();
+    let store = maker.store(&schema).expect("the store opens");
+    let database = maker.database().unwrap();
+    let sqlite = database.dialect() == Dialect::Sqlite;
+    store
+        .write(|tx| {
+            tx.insert(&report_table, &report("s", "x", "a", "alpha"))?;
+            tx.insert(&report_table, &report("t", "x", "a", "beta"))?;
+            tx.insert(&spot_table, &spot("s", 0.0, 1.0, 0.0, 1.0))?;
+            tx.insert(&spot_table, &spot("t", 5.0, 6.0, 5.0, 6.0))?;
+            tx.insert_assigned(&value_table, &val("i1", "title", "gamma", None))?;
+            tx.insert_assigned(&place_table, &place("p1", (0.0, 1.0), (0.0, 1.0)))?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    let (first_value, first_place) = store
+        .read(|tx| {
+            Ok::<_, Error>((
+                int_ids(tx, &value_table, Filter::all())[0],
+                int_ids(tx, &place_table, Filter::all())[0],
+            ))
+        })
+        .unwrap();
+    let unit = area(0.0, 1.0, 0.0, 1.0);
+    let found = |tx: &mut RecordTx<'_>| Found {
+        reports: text_ids(tx, &report_table, matches(&["alpha"])),
+        spots: text_ids(tx, &spot_table, Filter::within(unit)),
+        values: int_ids(tx, &value_table, Filter::matches("text", any(&["gamma"]))),
+        places: int_ids(tx, &place_table, Filter::within(unit)),
+    };
+    let moved = format!(
+        "UPDATE \"reports\" SET \"id\" = 'k' WHERE \"id\" = 's'; \
+         UPDATE \"spots\" SET \"id\" = 'k' WHERE \"id\" = 's'; \
+         UPDATE \"vals\" SET \"id\" = 100 WHERE \"id\" = {first_value}; \
+         UPDATE \"places\" SET \"id\" = 100 WHERE \"id\" = {first_place}"
+    );
+    let before = Found {
+        reports: vec!["s".to_owned()],
+        spots: vec!["s".to_owned()],
+        values: vec![first_value],
+        places: vec![first_place],
+    };
+    let after = Found {
+        reports: vec!["k".to_owned()],
+        spots: vec!["k".to_owned()],
+        values: vec![100],
+        places: vec![100],
+    };
+    let mapping_keys = |table: &str, kind: &str| -> Vec<String> {
+        if !sqlite {
+            return Vec::new();
+        }
+        let map = sqlite_virtual(&database, table, kind).replacen(
+            &format!("{kind}_"),
+            &format!("{kind}key_"),
+            1,
+        );
+        database
+            .read_one(&format!("SELECT \"id\" FROM \"{map}\" ORDER BY 1"), &[])
+            .unwrap()
+            .iter()
+            .map(|row| row.text(0).unwrap())
+            .collect()
+    };
+    let mapping_id = |table: &str, kind: &str, key: &str| -> Option<i64> {
+        if !sqlite {
+            return None;
+        }
+        let map = sqlite_virtual(&database, table, kind).replacen(
+            &format!("{kind}_"),
+            &format!("{kind}key_"),
+            1,
+        );
+        Some(number(
+            &database,
+            &format!("SELECT \"coqui_db_rowid\" FROM \"{map}\" WHERE \"id\" = $1"),
+            &[text(key)],
+        ))
+    };
+    let held_id = mapping_id("reports", "text", "s");
+
+    // Inside a transaction the move is seen at once; a rollback puts every index back.
+    let rolled: Result<(), Error> = store.write(|tx| {
+        tx.sql(|sql| sql.batch(&moved))?;
+        assert_eq!(found(tx), after, "inside the transaction");
+        tx.sql(|sql| sql.batch("SELECT * FROM coqui_db_no_such_table"))
+    });
+    assert!(rolled.is_err());
+    assert_eq!(store.read(|tx| Ok::<_, Error>(found(tx))).unwrap(), before);
+
+    store
+        .write(|tx| {
+            tx.sql(|sql| sql.batch(&moved))?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    assert_eq!(store.read(|tx| Ok::<_, Error>(found(tx))).unwrap(), after);
+    if sqlite {
+        assert_eq!(mapping_keys("reports", "text"), ["k", "t"]);
+        assert_eq!(mapping_keys("spots", "bounds"), ["k", "t"]);
+        assert_eq!(
+            mapping_id("reports", "text", "k"),
+            held_id,
+            "the mapping id follows the key"
+        );
+    }
+
+    // The key and the words changed in one statement.
+    store
+        .write(|tx| {
+            tx.sql(|sql| {
+                sql.batch(
+                    "UPDATE \"reports\" SET \"id\" = 'm', \"words\" = 'zeta' WHERE \"id\" = 't'",
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(ids_of(&store, &report_table, matches(&["zeta"])), ["m"]);
+    assert_eq!(
+        ids_of(&store, &report_table, matches(&["beta"])),
+        Vec::<String>::new()
+    );
+
+    // The store's writes find each row under its new key; a new row of an old key is a new
+    // mapping entry, its id never one handed out before.
+    store
+        .write(|tx| {
+            tx.put(&report_table, &report("k", "x", "a", "delta"))?;
+            tx.insert(&report_table, &report("s", "x", "a", "alpha"))?;
+            tx.delete(&spot_table, &[text("k")])?;
+            tx.delete_where(&value_table, &Filter::eq("id", 100))?;
+            tx.delete_where(&place_table, &Filter::eq("id", 100))
+        })
+        .unwrap();
+    assert_eq!(ids_of(&store, &report_table, matches(&["delta"])), ["k"]);
+    assert_eq!(ids_of(&store, &report_table, matches(&["alpha"])), ["s"]);
+    assert_eq!(
+        store.read(|tx| Ok::<_, Error>(found(tx))).unwrap(),
+        Found {
+            reports: vec!["s".to_owned()],
+            spots: Vec::new(),
+            values: Vec::new(),
+            places: Vec::new(),
+        }
+    );
+    if sqlite {
+        assert_eq!(mapping_keys("reports", "text"), ["k", "m", "s"]);
+        assert_eq!(mapping_keys("spots", "bounds"), ["t"]);
+        assert!(mapping_id("reports", "text", "s") > mapping_id("reports", "text", "m"));
+    }
+
+    // The store never changes a key itself.
+    let refused = store
+        .write(|tx| {
+            tx.update_where(
+                &report_table,
+                &Filter::eq("id", "k"),
+                &[("id", coqui_db::records::Expr::value("n"))],
+            )
+        })
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+}
+
+/// Lower-casing can add a mark that is no letter (`İ` is `i` and U+0307), so a stored word fed
+/// back through the rule is another question: split the asker's text, not the stored words.
+pub fn a_stored_word_split_again_may_ask_another_question(maker: &dyn Maker) {
+    let table = reports("reports");
+    let store = maker
+        .store(&schema_of(1, &[&table]))
+        .expect("the store opens");
+    store
+        .write(|tx| tx.insert(&table, &report("r1", "s", "a", "İstanbul")))
+        .unwrap();
+    let stored = store
+        .read(|tx| tx.get(&table, &[text("r1")]))
+        .unwrap()
+        .unwrap()
+        .row
+        .words;
+    assert_eq!(stored, "i\u{307}stanbul");
+    assert_eq!(Words::split(&stored).collect::<Vec<_>>(), ["i", "stanbul"]);
+    assert_eq!(ids_of(&store, &table, matches(&["İstanbul"])), ["r1"]);
+    assert_eq!(
+        ids_of(&store, &table, matches(&[stored.as_str()])),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        ids_of(&store, &table, matches(&["istanbul"])),
+        Vec::<String>::new()
+    );
+}
+
 /// A missing piece of a declared index is `SchemaLacking` until a step makes it; a retired
 /// schema leaves no table or trigger of its indexes.
 pub fn a_missing_index_is_lacking_and_a_retired_table_leaves_nothing(maker: &dyn Maker) {

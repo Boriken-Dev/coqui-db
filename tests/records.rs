@@ -28,6 +28,8 @@ macro_rules! on_each_store {
 
 on_each_store!(
     every_write_keeps_the_text_and_bounds_indexes_in_step,
+    a_key_changed_by_sql_moves_the_row_in_its_indexes,
+    a_stored_word_split_again_may_ask_another_question,
     a_copy_into_the_same_name_or_another_keeps_the_indexes,
     words_answer_alike_on_every_store,
     simple_text_skips_rows_outside_a_partial_index,

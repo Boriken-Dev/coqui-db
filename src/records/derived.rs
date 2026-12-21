@@ -362,17 +362,43 @@ pub(crate) fn sqlite_create(def: &Def, declared: &Declared) -> Vec<String> {
         quote(&after_insert),
         body(&on_insert)
     ));
-    let watched: Vec<String> = shape.watched.iter().map(|name| quote(name)).collect();
+    // A key changed by SQL moves the row: its virtual-table row goes by the old key, the mapping
+    // row (its id kept) follows the key, and the row comes back under the new one.
+    let mut watched: Vec<String> = shape.watched.iter().map(|name| quote(name)).collect();
+    for key in &keys {
+        if !watched.contains(key) {
+            watched.push(key.clone());
+        }
+    }
     let changed: Vec<String> = watched
         .iter()
         .map(|column| format!("old.{column} IS NOT new.{column}"))
         .collect();
+    let mut on_update = vec![delete_old];
+    if let Some(mapping) = &mapping {
+        let moved: Vec<String> = keys
+            .iter()
+            .map(|key| format!("{key} = new.{key}"))
+            .collect();
+        let key_changed: Vec<String> = keys
+            .iter()
+            .map(|key| format!("old.{key} IS NOT new.{key}"))
+            .collect();
+        on_update.push(format!(
+            "UPDATE {} SET {} WHERE {} AND ({})",
+            quote(mapping),
+            moved.join(", "),
+            this_row("old."),
+            key_changed.join(" OR ")
+        ));
+    }
+    on_update.push(insert_new);
     statements.push(format!(
         "CREATE TRIGGER {} AFTER UPDATE OF {} ON {table} WHEN {} BEGIN {}END",
         quote(&after_update),
         watched.join(", "),
         changed.join(" OR "),
-        body(&[delete_old, insert_new])
+        body(&on_update)
     ));
     statements.push(format!(
         "CREATE TRIGGER {} AFTER DELETE ON {table} BEGIN {}END",
@@ -987,8 +1013,10 @@ mod tests {
                     trigger("i")
                 ),
                 format!(
-                    "CREATE TRIGGER {} AFTER UPDATE OF \"words\" ON \"reports\" WHEN \
-                     old.\"words\" IS NOT new.\"words\" BEGIN {delete}; {insert}; END",
+                    "CREATE TRIGGER {} AFTER UPDATE OF \"words\", \"id\" ON \"reports\" WHEN \
+                     old.\"words\" IS NOT new.\"words\" OR old.\"id\" IS NOT new.\"id\" BEGIN \
+                     {delete}; UPDATE {m} SET \"id\" = new.\"id\" WHERE \"id\" = old.\"id\" AND \
+                     (old.\"id\" IS NOT new.\"id\"); {insert}; END",
                     trigger("u")
                 ),
                 format!(
