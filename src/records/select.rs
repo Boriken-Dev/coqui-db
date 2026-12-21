@@ -10,7 +10,7 @@ use super::expr::{self, Aggregate, Kind, Lowered, Render, Term};
 use super::filter::{Filter, column_kind};
 use super::group::{self, Lifted};
 use super::instant;
-use super::order::Order;
+use super::order::{By, Order};
 use super::plan::{Param, Statement};
 use super::query::{Body, Query, Select, SetOp};
 use super::render::{self, Sorted, column_parts, quote};
@@ -245,9 +245,21 @@ fn grouped_body(
         "SELECT {} FROM ({rows}) AS {rows_alias}",
         group_items.join(", ")
     );
+    let order = grouped.order.clone().or_else(|| top.then(Order::default));
     if !keys.is_empty() {
         groups.push_str(" GROUP BY ");
         groups.push_str(&keys.join(", "));
+        // An order of grouping keys alone is the groups' own too: SQLite then sorts once, for
+        // the GROUP BY, and reads the groups in order, where the answer's order alone sorts
+        // them again. The answer keeps its order, which is what decides the rows' order.
+        if let Some(order) = order
+            .as_ref()
+            .filter(|order| by_grouping(order, &grouped.keys))
+        {
+            let terms = render::sorted(&grouped.answer, order, dialect, text.params);
+            groups.push_str(" ORDER BY ");
+            groups.push_str(&render::order_by(&terms));
+        }
     }
     let groups_alias = text.alias();
     let outputs = answer_list(&grouped.answer, &grouped.items, text);
@@ -261,7 +273,6 @@ fn grouped_body(
         "SELECT {} FROM ({groups}) AS {groups_alias}{having}",
         outputs.join(", ")
     );
-    let order = grouped.order.clone().or_else(|| top.then(Order::default));
     if let Some(order) = order {
         let terms = render::sorted(&grouped.answer, &order, dialect, text.params);
         if !terms.is_empty() {
@@ -271,6 +282,15 @@ fn grouped_body(
     }
     sql.push_str(&paging(query, text));
     sql
+}
+
+/// Whether `order` names grouping keys alone, so the groups can be sorted by it: its tie-break
+/// adds only the keys it leaves out.
+fn by_grouping(order: &Order, keys: &[String]) -> bool {
+    order
+        .keys
+        .iter()
+        .all(|key| matches!(&key.by, By::Column(name) if keys.contains(name)))
 }
 
 /// A checked read of `def` with running sums, in two levels: the rows the filter keeps, each
@@ -561,7 +581,7 @@ fn by_position(order: &Order, columns: &[(String, ColumnKind, bool)], tie: bool)
     };
     let mut named = Vec::new();
     for key in &order.keys {
-        if let super::order::By::Column(name) = &key.by
+        if let By::Column(name) = &key.by
             && let Some(index) = columns.iter().position(|(column, ..)| column == name)
         {
             add(index, key.descending, key.empty_first());
@@ -1221,10 +1241,41 @@ mod tests {
             statement.sql,
             "SELECT \"bucket\", \"coqui_db_a1\" FROM (SELECT \"bucket\", count(*) AS \
              \"coqui_db_a1\" FROM (SELECT *, (\"id\" / NULLIF($1::int8, 0)) AS \"bucket\" FROM \
-             \"events\") AS s1 GROUP BY \"bucket\") AS s2 ORDER BY \
+             \"events\") AS s1 GROUP BY \"bucket\" ORDER BY \"bucket\" ASC) AS s2 ORDER BY \
              \"bucket\" ASC"
         );
         assert_eq!(statement.params.len(), 1);
+        // An order of grouping keys alone, with a having, sorts the groups too; one naming an
+        // aggregate sorts only the answer.
+        let by_keys = Query::table(&events())
+            .select([col("kind"), col("score"), Expr::count()])
+            .group_by(&["kind", "score"])
+            .having(Expr::count().gt(Expr::value(1)))
+            .order(Order::desc("score"))
+            .limit(3);
+        let groups = "SELECT \"kind\", \"score\", count(*) AS \"coqui_db_a1\" FROM (SELECT * FROM \
+                      \"events\") AS s1 GROUP BY \"kind\", \"score\"";
+        let sorted = "ORDER BY \"score\" DESC NULLS LAST, \"kind\" ASC";
+        for (dialect, one) in [(Dialect::Sqlite, "$1"), (Dialect::Postgres, "$1::int8")] {
+            assert_eq!(
+                select(&by_keys, dialect).sql,
+                format!(
+                    "SELECT \"kind\", \"score\", \"coqui_db_a1\" FROM ({groups} {sorted}) AS s2 \
+                     WHERE \"coqui_db_a1\" > {one} {sorted} LIMIT $2"
+                )
+            );
+        }
+        let by_count = Query::table(&events())
+            .select([col("kind"), col("score"), Expr::count()])
+            .group_by(&["kind", "score"])
+            .order(Order::desc_by(Expr::count()));
+        assert_eq!(
+            select(&by_count, Dialect::Sqlite).sql,
+            format!(
+                "SELECT \"kind\", \"score\", \"coqui_db_a1\" FROM ({groups}) AS s2 ORDER BY \
+                 \"coqui_db_a1\" DESC, \"kind\" ASC, \"score\" ASC NULLS FIRST"
+            )
+        );
         // A grouped query compared with: the groups having more than one row.
         let repeated = Query::table(&events())
             .columns(&["kind"])
@@ -1555,6 +1606,25 @@ mod tests {
                 .order(Order::asc("id"));
             limited.check(Some(Dialect::Sqlite)).unwrap();
             let shown = plan(&catalog, &select(&limited, Dialect::Sqlite));
+            assert!(shown.contains("USE TEMP B-TREE FOR ORDER BY"), "{shown}");
+        }
+
+        #[test]
+        fn groups_ordered_by_their_keys_are_sorted_once() {
+            let catalog = catalog();
+            let counts = Query::table(&catalog.items)
+                .select([Expr::column("kind"), Expr::count()])
+                .group_by(&["kind"]);
+            for query in [counts.clone(), counts.clone().order(Order::desc("kind"))] {
+                query.check(Some(Dialect::Sqlite)).unwrap();
+                let shown = plan(&catalog, &select(&query, Dialect::Sqlite));
+                assert!(shown.contains("USE TEMP B-TREE FOR GROUP BY"), "{shown}");
+                assert!(!shown.contains("FOR ORDER BY"), "{shown}");
+            }
+            // Ordered by its count, the answer is sorted after the groups are made.
+            let by_count = counts.order(Order::desc_by(Expr::count()));
+            by_count.check(Some(Dialect::Sqlite)).unwrap();
+            let shown = plan(&catalog, &select(&by_count, Dialect::Sqlite));
             assert!(shown.contains("USE TEMP B-TREE FOR ORDER BY"), "{shown}");
         }
     }

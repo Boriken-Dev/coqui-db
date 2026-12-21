@@ -815,7 +815,8 @@ leave empty values out and are empty when every value is, or over no row. A grou
 `distinct`; it is a side of a set operation, the query of an `in_query`, counted by `count_of`, and
 paged by `past` in its `having`. Sent as `SELECT … FROM (SELECT <keys>, <aggregates> FROM (SELECT
 *, <key expressions> FROM t WHERE …) AS s1 GROUP BY <keys>) AS s2 WHERE <having> ORDER BY …`, each
-`WHERE` only when its filter or `having` leaves rows out.
+`WHERE` only when its filter or `having` leaves rows out; an order of grouping names alone is
+written on the groups too (`GROUP BY <keys> ORDER BY …`), so SQLite sorts the rows once.
 
 `Expr::running_sum(column, order)` is the sum of a number column over a row and every row before it
 in `order`, among the rows the filter keeps: `sum(c) OVER (ORDER BY … ROWS BETWEEN UNBOUNDED

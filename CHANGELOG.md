@@ -197,6 +197,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   It was a derived table whenever the two operations differed, which SQLite sorted again before
   merging it. A side that is ordered, limited or offset, and a compound right side, are still
   derived tables, and the method chain is still the precedence on both stores.
+- Records (performance): a grouped query ordered by its grouping names alone, as one with no order
+  is, sorts its groups by that order where it makes them, as well as its answer, so SQLite sorts
+  the rows once, for the `GROUP BY`, and reads the groups in order; it sorted the groups a second
+  time.
 
 ### Deprecated
 
