@@ -1149,8 +1149,22 @@ mod tests {
         assert_eq!(
             rendered(&def, &Filter::intersects(area), Dialect::Postgres).0,
             "(box(point(\"x0\", \"y0\"), point(\"x1\", \"y1\")) && box(point($1, $3), point($2, \
-             $4)) AND \"x0\" <= $6 AND \"x1\" >= $5 AND \"y0\" <= $8 AND \"y1\" >= $7 AND \"x0\" \
-             <= \"x1\" AND \"y0\" <= \"y1\")"
+             $4)) AND \"x0\" <= $6 AND \"x1\" >= $5 AND \"y0\" <= $8 AND \"y1\" >= $7 AND \
+             (LEAST(\"x0\", \"x1\") <> \"x1\" OR \"x0\" = \"x1\") AND (LEAST(\"y0\", \"y1\") <> \
+             \"y1\" OR \"y0\" = \"y1\"))"
+        );
+        // Narrowed by overlap too, as PostgreSQL estimates `&&` above `<@`; the columns decide.
+        let (postgres, values) = rendered(&def, &Filter::within(area), Dialect::Postgres);
+        assert_eq!(
+            postgres,
+            "(box(point(\"x0\", \"y0\"), point(\"x1\", \"y1\")) && box(point($1, $3), point($2, \
+             $4)) AND \"x0\" >= $5 AND \"x1\" <= $6 AND \"y0\" >= $7 AND \"y1\" <= $8 AND \
+             (LEAST(\"x0\", \"x1\") <> \"x1\" OR \"x0\" = \"x1\") AND (LEAST(\"y0\", \"y1\") <> \
+             \"y1\" OR \"y0\" = \"y1\"))"
+        );
+        assert_eq!(
+            values,
+            [-1.0, 1.0, -2.0, 2.0, -1.0, 1.0, -2.0, 2.0].map(Value::Real)
         );
     }
 

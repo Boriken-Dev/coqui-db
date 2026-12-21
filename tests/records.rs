@@ -35,6 +35,7 @@ on_each_store!(
     simple_text_skips_rows_outside_a_partial_index,
     a_box_on_the_edge_of_an_area_is_inside,
     random_areas_answer_as_rust_does,
+    an_area_holding_every_row_is_estimated_as_its_narrowing,
     random_words_answer_as_rust_does,
     each_declared_index_serves_its_filter,
     a_catalogs_text_and_place_terms_run_on_declared_indexes,

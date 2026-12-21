@@ -258,6 +258,20 @@ fn postgres_indexes(
         .collect()
 }
 
+/// PostgreSQL's text of `Filter::within` on the `places` table, as the store writes it.
+const POSTGRES_WITHIN: &str = "SELECT \"item\" FROM \"places\" WHERE (box(point(\"min_lon\", \
+     \"min_lat\"), point(\"max_lon\", \"max_lat\")) && box(point($1, $3), point($2, $4)) AND \
+     \"min_lon\" >= $5 AND \"max_lon\" <= $6 AND \"min_lat\" >= $7 AND \"max_lat\" <= $8 AND \
+     (LEAST(\"min_lon\", \"max_lon\") <> \"max_lon\" OR \"min_lon\" = \"max_lon\") AND \
+     (LEAST(\"min_lat\", \"max_lat\") <> \"max_lat\" OR \"min_lat\" = \"max_lat\"))";
+
+/// PostgreSQL's text of `Filter::intersects` on the `places` table, as the store writes it.
+const POSTGRES_INTERSECTS: &str = "SELECT \"item\" FROM \"places\" WHERE (box(point(\"min_lon\", \
+     \"min_lat\"), point(\"max_lon\", \"max_lat\")) && box(point($1, $3), point($2, $4)) AND \
+     \"min_lon\" <= $6 AND \"max_lon\" >= $5 AND \"min_lat\" <= $8 AND \"max_lat\" >= $7 AND \
+     (LEAST(\"min_lon\", \"max_lon\") <> \"max_lon\" OR \"min_lon\" = \"max_lon\") AND \
+     (LEAST(\"min_lat\", \"max_lat\") <> \"max_lat\" OR \"min_lat\" = \"max_lat\"))";
+
 /// The plan of `query` with its parameters bound: PostgreSQL's with sequential scans priced
 /// out when `forced`, SQLite's query plan.
 fn plan_of(database: &coqui_db::Database, query: &str, params: &[Value], forced: bool) -> String {
@@ -967,6 +981,67 @@ pub fn random_areas_answer_as_rust_does(maker: &dyn Maker) {
     }
 }
 
+/// An area holding every row answers every row; on PostgreSQL, which prices a box operator at
+/// a fixed share of the rows, the exact sides and the upright check keep the estimate near the
+/// narrowing's own instead of multiplying it down to one row.
+pub fn an_area_holding_every_row_is_estimated_as_its_narrowing(maker: &dyn Maker) {
+    const PLACES: i64 = 10_000;
+    let place_table = places("places");
+    let store = maker
+        .store(&schema_of(1, &[&place_table]))
+        .expect("the store opens");
+    let database = maker.database().unwrap();
+    database
+        .write(|tx| {
+            tx.batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {PLACES}) \
+                 INSERT INTO places (item, source, min_lat, max_lat, min_lon, max_lon) SELECT \
+                 'm' || i, 'exif', (i % 179) - 89.5, (i % 179) - 89.5 + (i % 10) / 20.0, \
+                 (i * 7 % 359) - 179.5, (i * 7 % 359) - 179.5 + (i % 10) / 20.0 FROM n"
+            ))?;
+            tx.batch("ANALYZE")
+        })
+        .unwrap();
+    let world = area(-180.0, 180.0, -90.0, 90.0);
+    for filter in [Filter::within(world), Filter::intersects(world)] {
+        let counted = store.read(|tx| tx.count(&place_table, &filter)).unwrap();
+        assert_eq!(counted, PLACES as u64);
+    }
+    if database.dialect() != Dialect::Postgres {
+        return;
+    }
+    let estimate = |query: &str, params: &[Value]| {
+        let plan = plan_of(&database, query, params, false);
+        let rows = plan.split("rows=").nth(1).and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|rows| rows.parse::<f64>().ok())
+        });
+        (
+            rows.unwrap_or_else(|| panic!("no estimate in {plan}")),
+            plan,
+        )
+    };
+    let bounds = [-180.0, 180.0, -90.0, 90.0, -180.0, 180.0, -90.0, 90.0].map(Value::Real);
+    let (narrowing, _) = estimate(
+        "SELECT \"item\" FROM \"places\" WHERE box(point(\"min_lon\", \"min_lat\"), \
+         point(\"max_lon\", \"max_lat\")) && box(point($1, $3), point($2, $4))",
+        &bounds[..4],
+    );
+    let mut low = Vec::new();
+    for statement in [POSTGRES_WITHIN, POSTGRES_INTERSECTS] {
+        let (rows, plan) = estimate(statement, &bounds);
+        println!("{statement}\n{plan}\nestimated {rows} of {PLACES}, the narrowing {narrowing}\n");
+        if rows * 2.0 < narrowing {
+            low.push(format!("{rows} by {statement}"));
+        }
+    }
+    assert!(
+        low.is_empty(),
+        "estimated of {PLACES}, the narrowing alone {narrowing}: {low:#?}"
+    );
+}
+
 /// Whether a row's word list answers a question, in Rust.
 type Holds<'a> = Box<dyn Fn(&[String]) -> bool + 'a>;
 
@@ -1116,15 +1191,10 @@ pub fn each_declared_index_serves_its_filter(maker: &dyn Maker) {
             assert!(plan.contains(&hash[0].0), "{plan}");
             shown.push((equal.to_owned(), plan));
             let gist = postgres_indexes(&database, "places", "gist");
-            let within = "SELECT \"item\" FROM \"places\" WHERE (box(point(\"min_lon\", \
-                          \"min_lat\"), point(\"max_lon\", \"max_lat\")) <@ box(point($1, $3), \
-                          point($2, $4)) AND \"min_lon\" >= $5 AND \"max_lon\" <= $6 AND \
-                          \"min_lat\" >= $7 AND \"max_lat\" <= $8 AND \"min_lon\" <= \"max_lon\" \
-                          AND \"min_lat\" <= \"max_lat\")";
             let bounds = [-67.0, -65.0, 17.0, 19.0, -67.0, -65.0, 17.0, 19.0].map(Value::Real);
-            let plan = plan_of(&database, within, &bounds, true);
+            let plan = plan_of(&database, POSTGRES_WITHIN, &bounds, true);
             assert!(plan.contains(&gist[0].0), "{plan}");
-            shown.push((within.to_owned(), plan));
+            shown.push((POSTGRES_WITHIN.to_owned(), plan));
         }
         _ => {
             let fts = sqlite_virtual(&database, "searched", "text");
@@ -2077,7 +2147,7 @@ pub fn a_catalog_at_scale_searches_by_its_indexes(maker: &dyn Maker) {
             plan_of(
                 &database,
                 "SELECT \"item\" FROM \"places\" WHERE box(point(\"min_lon\", \"min_lat\"), \
-                 point(\"max_lon\", \"max_lat\")) <@ box(point($1, $3), point($2, $4))",
+                 point(\"max_lon\", \"max_lat\")) && box(point($1, $3), point($2, $4))",
                 &[10.0, 20.0, -5.0, 5.0].map(Value::Real),
                 false,
             ),

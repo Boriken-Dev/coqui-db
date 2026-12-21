@@ -1176,8 +1176,8 @@ fn matches(
 }
 
 /// The rows whose box, the bounds index's `columns`, is inside or meets `area`: the index
-/// narrows (SQLite's R*Tree by the boxes meeting the area, as it keeps bounds rounded outward
-/// to 32 bits; PostgreSQL's GiST by its fuzzy box operators), and the row's own columns decide.
+/// narrows by the boxes meeting the area (SQLite's R*Tree keeps bounds rounded outward to 32
+/// bits, PostgreSQL's GiST compares with a tolerance), and the row's own columns decide.
 fn within(
     def: &Def,
     columns: &[String; 4],
@@ -1187,14 +1187,12 @@ fn within(
     params: &mut Vec<Param>,
 ) -> String {
     let values = [area.min_x, area.max_x, area.min_y, area.max_y];
-    let narrow = if dialect == Dialect::Postgres {
+    let postgres = dialect == Dialect::Postgres;
+    let narrow = if postgres {
+        // PostgreSQL prices `&&` at a fixed 0.5% of the rows whatever the area, and `<@` at 0.1%.
         let [min_x, max_x, min_y, max_y] = values.map(|value| push(params, Value::Real(value)));
-        let op = match spatial {
-            Spatial::Within => "<@",
-            Spatial::Intersects => "&&",
-        };
         format!(
-            "{} {op} box(point({min_x}, {min_y}), point({max_x}, {max_y}))",
+            "{} && box(point({min_x}, {min_y}), point({max_x}, {max_y}))",
             derived::postgres_box(columns)
         )
     } else {
@@ -1227,7 +1225,18 @@ fn within(
             format!("{x0} <= {max_x} AND {x1} >= {min_x} AND {y0} <= {max_y} AND {y1} >= {min_y}")
         }
     };
-    format!("({narrow} AND {exact} AND {x0} <= {x1} AND {y0} <= {y1})")
+    // An upright box. On PostgreSQL the LEAST form equals `x0 <= x1` for every float8 (NaN, ±0 and
+    // NULL included), but is priced near every row where a two-column `<=` is priced at a third,
+    // so a box holding every row is not estimated at one. Do not write it back as `<=`.
+    let upright = if postgres {
+        format!(
+            "(LEAST({x0}, {x1}) <> {x1} OR {x0} = {x1}) AND (LEAST({y0}, {y1}) <> {y1} OR {y0} = \
+             {y1})"
+        )
+    } else {
+        format!("{x0} <= {x1} AND {y0} <= {y1}")
+    };
+    format!("({narrow} AND {exact} AND {upright})")
 }
 
 fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope: &str) -> String {

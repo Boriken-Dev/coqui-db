@@ -201,6 +201,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is, sorts its groups by that order where it makes them, as well as its answer, so SQLite sorts
   the rows once, for the `GROUP BY`, and reads the groups in order; it sorted the groups a second
   time.
+- Records (performance): on PostgreSQL `Filter::within` narrows by `&&` as `intersects` does, and
+  both check that a box is upright as `LEAST(x0, x1) <> x1 OR x0 = x1`. PostgreSQL prices `<@` at
+  0.1% of the rows and `x0 <= x1` at a third, whatever the area, so an area holding all 10,000 rows
+  was estimated at one and a query joining it planned a nested loop; it is now estimated as the
+  narrowing alone is (0.5%). The answers are the same.
 
 ### Deprecated
 
