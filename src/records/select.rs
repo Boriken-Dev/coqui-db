@@ -6,7 +6,7 @@
 //! text depends on neither store's precedence. Pure: a query and a dialect in, a statement out.
 
 use super::expr::{self, Aggregate, Kind, Lowered, Render, Term};
-use super::filter::column_kind;
+use super::filter::{Filter, column_kind};
 use super::group::{self, Lifted};
 use super::instant;
 use super::order::Order;
@@ -104,7 +104,7 @@ pub(crate) fn exists(query: &Query, dialect: Dialect) -> Statement {
 /// unless ordered.
 pub(crate) fn rows(def: &Def, query: &Query, select: &Select, dialect: Dialect) -> Statement {
     let mut params = Vec::new();
-    let condition = render::condition(def, &select.filter.0, dialect, &mut params);
+    let condition = where_clause(def, &select.filter, dialect, &mut params);
     let order = query.order.clone().unwrap_or_default();
     let by = render::order_by(&render::sorted(def, &order, dialect, &mut params));
     let mut text = Text {
@@ -116,7 +116,7 @@ pub(crate) fn rows(def: &Def, query: &Query, select: &Select, dialect: Dialect) 
     let paged = paging(query, &mut text);
     Statement::rows(
         format!(
-            "SELECT {} FROM {} WHERE {condition} ORDER BY {by}{paged}",
+            "SELECT {} FROM {}{condition} ORDER BY {by}{paged}",
             render::select_list(def, dialect),
             quote(&def.name),
         ),
@@ -139,10 +139,10 @@ fn body(query: &Query, text: &mut Text<'_>, top: bool) -> String {
                 return grouped_body(query, select, def, text, top);
             }
             let columns = select_list(def, select, text);
-            let condition = render::condition(def, &select.filter.0, text.dialect, text.params);
+            let condition = where_clause(def, &select.filter, text.dialect, text.params);
             let distinct = if select.distinct { "DISTINCT " } else { "" };
             let mut sql = format!(
-                "SELECT {distinct}{} FROM {} WHERE {condition}",
+                "SELECT {distinct}{} FROM {}{condition}",
                 columns.join(", "),
                 quote(&def.name)
             );
@@ -214,9 +214,9 @@ fn grouped_body(
             row_items.push(format!("{} AS {}", render.typed(&lowered), quote(name)));
         }
     }
-    let condition = render::condition(def, &select.filter.0, dialect, text.params);
+    let condition = where_clause(def, &select.filter, dialect, text.params);
     let rows = format!(
-        "SELECT {} FROM {} WHERE {condition}",
+        "SELECT {} FROM {}{condition}",
         row_items.join(", "),
         quote(&def.name)
     );
@@ -240,18 +240,14 @@ fn grouped_body(
     }
     let groups_alias = text.alias();
     let outputs = answer_list(&grouped.answer, &grouped.items, text);
-    let having = match &grouped.having {
-        Some(having) => render::condition_in(
-            &grouped.answer,
-            &having.0,
-            dialect,
-            text.params,
-            &groups_alias,
-        ),
-        None => "1 = 1".to_owned(),
-    };
+    let having = having_clause(
+        &grouped.answer,
+        grouped.having.as_ref(),
+        text,
+        &groups_alias,
+    );
     let mut sql = format!(
-        "SELECT {} FROM ({groups}) AS {groups_alias} WHERE {having}",
+        "SELECT {} FROM ({groups}) AS {groups_alias}{having}",
         outputs.join(", ")
     );
     let order = grouped.order.clone().or_else(|| top.then(Order::default));
@@ -295,26 +291,22 @@ fn windowed_body(
         };
         row_items.push(format!("{sum} AS {}", quote(&window.name)));
     }
-    let condition = render::condition(def, &select.filter.0, dialect, text.params);
+    let condition = where_clause(def, &select.filter, dialect, text.params);
     let rows = format!(
-        "SELECT {} FROM {} WHERE {condition}",
+        "SELECT {} FROM {}{condition}",
         row_items.join(", "),
         quote(&def.name)
     );
     let rows_alias = text.alias();
     let outputs = answer_list(&windowed.answer, &windowed.items, text);
-    let having = match &windowed.having {
-        Some(having) => render::condition_in(
-            &windowed.answer,
-            &having.0,
-            dialect,
-            text.params,
-            &rows_alias,
-        ),
-        None => "1 = 1".to_owned(),
-    };
+    let having = having_clause(
+        &windowed.answer,
+        windowed.having.as_ref(),
+        text,
+        &rows_alias,
+    );
     let mut sql = format!(
-        "SELECT {} FROM ({rows}) AS {rows_alias} WHERE {having}",
+        "SELECT {} FROM ({rows}) AS {rows_alias}{having}",
         outputs.join(", ")
     );
     let order = windowed.order.clone().or_else(|| top.then(Order::default));
@@ -325,6 +317,35 @@ fn windowed_body(
     }
     sql.push_str(&paging(query, text));
     sql
+}
+
+/// ` WHERE` and `filter` of rows of `def`, or nothing when it keeps every row: SQLite reads
+/// `c IN (SELECT k FROM t)` from t's index on `k` only when that subquery has no `WHERE` at all.
+fn where_clause(def: &Def, filter: &Filter, dialect: Dialect, params: &mut Vec<Param>) -> String {
+    if filter.is_all() {
+        return String::new();
+    }
+    format!(
+        " WHERE {}",
+        render::condition(def, &filter.0, dialect, params)
+    )
+}
+
+/// ` WHERE` and `having` of the rows of `answer`, read from the derived table `alias`, or
+/// nothing when there is none or it keeps every row.
+fn having_clause(
+    answer: &Def,
+    having: Option<&Filter>,
+    text: &mut Text<'_>,
+    alias: &str,
+) -> String {
+    match having {
+        Some(having) if !having.is_all() => format!(
+            " WHERE {}",
+            render::condition_in(answer, &having.0, text.dialect, text.params, alias)
+        ),
+        _ => String::new(),
+    }
 }
 
 /// What a grouped or windowed read answers, each item over the columns of `answer`, as `text`
@@ -644,25 +665,25 @@ mod tests {
             // (a ∪ b) ∩ c on SQLite: each tree is spelled so both read it alike.
             assert_eq!(
                 sql(&left, dialect),
-                "SELECT * FROM (SELECT \"item\" FROM \"a\" WHERE 1 = 1 UNION SELECT \"item\" FROM \
-                 \"b\" WHERE 1 = 1) AS s1 INTERSECT SELECT \"item\" FROM \"c\" WHERE 1 = 1"
+                "SELECT * FROM (SELECT \"item\" FROM \"a\" UNION SELECT \"item\" FROM \
+                 \"b\") AS s1 INTERSECT SELECT \"item\" FROM \"c\""
             );
             assert_eq!(
                 sql(&right, dialect),
-                "SELECT \"item\" FROM \"a\" WHERE 1 = 1 UNION SELECT * FROM (SELECT \"item\" FROM \
-                 \"b\" WHERE 1 = 1 INTERSECT SELECT \"item\" FROM \"c\" WHERE 1 = 1) AS s1"
+                "SELECT \"item\" FROM \"a\" UNION SELECT * FROM (SELECT \"item\" FROM \
+                 \"b\" INTERSECT SELECT \"item\" FROM \"c\") AS s1"
             );
             assert_eq!(
                 sql(&chain, dialect),
-                "SELECT \"item\" FROM \"a\" WHERE 1 = 1 UNION SELECT \"item\" FROM \"b\" WHERE \
-                 1 = 1 UNION SELECT \"item\" FROM \"c\" WHERE 1 = 1"
+                "SELECT \"item\" FROM \"a\" UNION SELECT \"item\" FROM \"b\" UNION SELECT \
+                 \"item\" FROM \"c\""
             );
         }
         let except = a.clone().except(b.clone().except(c.clone()));
         assert_eq!(
             sql(&except, Dialect::Sqlite),
-            "SELECT \"item\" FROM \"a\" WHERE 1 = 1 EXCEPT SELECT * FROM (SELECT \"item\" FROM \
-             \"b\" WHERE 1 = 1 EXCEPT SELECT \"item\" FROM \"c\" WHERE 1 = 1) AS s1"
+            "SELECT \"item\" FROM \"a\" EXCEPT SELECT * FROM (SELECT \"item\" FROM \
+             \"b\" EXCEPT SELECT \"item\" FROM \"c\") AS s1"
         );
         let paged = a
             .clone()
@@ -675,8 +696,8 @@ mod tests {
         let (text, values) = sent(&paged, Dialect::Sqlite);
         assert_eq!(
             text,
-            "SELECT * FROM (SELECT \"item\" FROM \"a\" WHERE 1 = 1 ORDER BY \"item\" DESC, \
-             \"tag\" ASC LIMIT $1) AS s1 UNION SELECT \"item\" FROM \"b\" WHERE 1 = 1 ORDER BY 1 \
+            "SELECT * FROM (SELECT \"item\" FROM \"a\" ORDER BY \"item\" DESC, \
+             \"tag\" ASC LIMIT $1) AS s1 UNION SELECT \"item\" FROM \"b\" ORDER BY 1 \
              ASC LIMIT $2 OFFSET $3"
         );
         assert_eq!(values, [Value::Int(2), Value::Int(3), Value::Int(1)]);
@@ -784,8 +805,8 @@ mod tests {
             Query::table(&events()).filter(Filter::in_query("id", items("tags").limit(5)).not());
         assert_eq!(
             sql(&limited, Dialect::Sqlite),
-            "SELECT \"id\" FROM \"events\" WHERE (\"id\" IN (SELECT \"item\" FROM \"tags\" WHERE \
-             1 = 1 LIMIT $1)) IS NOT TRUE ORDER BY \"id\" ASC"
+            "SELECT \"id\" FROM \"events\" WHERE (\"id\" IN (SELECT \"item\" FROM \"tags\" LIMIT \
+             $1)) IS NOT TRUE ORDER BY \"id\" ASC"
         );
     }
 
@@ -912,17 +933,17 @@ mod tests {
         let query = |order: Order| Query::table(&events()).order(order);
         assert_eq!(
             sql(&query(Order::desc("at").then_desc("id")), Dialect::Postgres),
-            "SELECT \"id\" FROM \"events\" WHERE 1 = 1 ORDER BY \"at\" DESC, \"at_nsec\" DESC, \
+            "SELECT \"id\" FROM \"events\" ORDER BY \"at\" DESC, \"at_nsec\" DESC, \
              \"id\" DESC"
         );
         assert_eq!(
             sql(&query(Order::asc("score").empty_last()), Dialect::Sqlite),
-            "SELECT \"id\" FROM \"events\" WHERE 1 = 1 ORDER BY \"score\" ASC NULLS LAST, \"id\" \
+            "SELECT \"id\" FROM \"events\" ORDER BY \"score\" ASC NULLS LAST, \"id\" \
              ASC"
         );
         assert_eq!(
             sql(&query(Order::desc("score")), Dialect::Postgres),
-            "SELECT \"id\" FROM \"events\" WHERE 1 = 1 ORDER BY \"score\" DESC NULLS LAST, \"id\" \
+            "SELECT \"id\" FROM \"events\" ORDER BY \"score\" DESC NULLS LAST, \"id\" \
              ASC"
         );
         let by_expr = query(Order::desc_by(
@@ -936,7 +957,7 @@ mod tests {
         let statement = select(&by_expr, Dialect::Sqlite);
         assert_eq!(
             statement.sql,
-            "SELECT \"id\" FROM \"events\" WHERE 1 = 1 ORDER BY (COALESCE(\"score\", $1) + \"id\") \
+            "SELECT \"id\" FROM \"events\" ORDER BY (COALESCE(\"score\", $1) + \"id\") \
              DESC, \"id\" ASC"
         );
         assert_eq!(
@@ -961,19 +982,19 @@ mod tests {
         let distinct = items("tags").distinct();
         assert_eq!(
             sql(&distinct, Dialect::Sqlite),
-            "SELECT DISTINCT \"item\" FROM \"tags\" WHERE 1 = 1 ORDER BY 1 ASC"
+            "SELECT DISTINCT \"item\" FROM \"tags\" ORDER BY 1 ASC"
         );
         let both = Query::table(&tags("tags"))
             .distinct()
             .order(Order::desc("tag"));
         assert_eq!(
             sql(&both, Dialect::Postgres),
-            "SELECT DISTINCT \"item\", \"tag\" FROM \"tags\" WHERE 1 = 1 ORDER BY 2 DESC, 1 ASC"
+            "SELECT DISTINCT \"item\", \"tag\" FROM \"tags\" ORDER BY 2 DESC, 1 ASC"
         );
         let counted = count_of(&items("tags").offset(2), Dialect::Sqlite);
         assert_eq!(
             counted.sql,
-            "SELECT count(*) FROM (SELECT \"item\" FROM \"tags\" WHERE 1 = 1 LIMIT -1 OFFSET $1) \
+            "SELECT count(*) FROM (SELECT \"item\" FROM \"tags\" LIMIT -1 OFFSET $1) \
              AS s1"
         );
         // However many rows the query compared with answers, the statement sends its one value.
@@ -996,7 +1017,7 @@ mod tests {
         );
         assert_eq!(
             decoded.sql,
-            "SELECT (extract(epoch FROM \"at\") * 1000000)::int8 FROM \"stamped\" WHERE 1 = 1 \
+            "SELECT (extract(epoch FROM \"at\") * 1000000)::int8 FROM \"stamped\" \
              ORDER BY \"id\" ASC"
         );
     }
@@ -1032,13 +1053,13 @@ mod tests {
             select(&query, Dialect::Sqlite).sql,
             "SELECT \"id\", (\"score\" / $1), (\"at\" + $2 + (\"at_nsec\" + $3) / 1000000000), \
              ((\"at_nsec\" + $3) % 1000000000), length(CAST(\"kind\" AS BLOB)), CAST((\"id\" + \
-             $4) AS REAL) FROM \"events\" WHERE 1 = 1 ORDER BY \"id\" ASC"
+             $4) AS REAL) FROM \"events\" ORDER BY \"id\" ASC"
         );
         assert_eq!(
             select(&query, Dialect::Postgres).sql,
             "SELECT \"id\", (\"score\" / NULLIF($1::int8, 0)), (\"at\" + $2::int8 + (\"at_nsec\" \
              + $3::int8) / 1000000000), ((\"at_nsec\" + $3::int8) % 1000000000), \
-             octet_length(\"kind\"), (\"id\" + $4::float8) FROM \"events\" WHERE 1 = 1 ORDER BY \
+             octet_length(\"kind\"), (\"id\" + $4::float8) FROM \"events\" ORDER BY \
              \"id\" ASC"
         );
         // A native instant is read as its microseconds, a text value with its type said.
@@ -1056,7 +1077,7 @@ mod tests {
         assert_eq!(
             select(&native, Dialect::Postgres).sql,
             "SELECT DISTINCT (extract(epoch FROM \"at\") * 1000000)::int8, $1::text, $2::int8, \
-             $3::int8 FROM \"stamped\" WHERE 1 = 1 ORDER BY 3 DESC, 4 DESC, 1 ASC, 2 ASC"
+             $3::int8 FROM \"stamped\" ORDER BY 3 DESC, 4 DESC, 1 ASC, 2 ASC"
         );
         let refused = |query: Query| query.check(Some(Dialect::Sqlite)).unwrap_err().to_string();
         assert!(refused(Query::table(&events()).select([Expr::null()])).contains("Expr::null"));
@@ -1104,7 +1125,7 @@ mod tests {
                  (SELECT \"kind\", count(*) AS \"coqui_db_a1\", (CAST(substr({sqlite_last}, 1, \
                  12) AS INTEGER) - 62167219200) AS \"last\", CAST(substr({sqlite_last}, 13) AS \
                  INTEGER) AS \"last_nsec\", sum(\"score\") AS \"coqui_db_a3\" FROM (SELECT * FROM \
-                 \"events\" WHERE 1 = 1) AS s1 GROUP BY \"kind\") AS s2 WHERE 1 = 1 ORDER BY \
+                 \"events\") AS s1 GROUP BY \"kind\") AS s2 ORDER BY \
                  \"last\" DESC, \"last_nsec\" DESC, \"kind\" ASC"
             )
         );
@@ -1116,8 +1137,8 @@ mod tests {
                  (SELECT \"kind\", count(*) AS \"coqui_db_a1\", (div({postgres_last}, \
                  1000000000) - 62167219200)::int8 AS \"last\", mod({postgres_last}, \
                  1000000000)::int8 AS \"last_nsec\", sum(\"score\")::int8 AS \"coqui_db_a3\" FROM \
-                 (SELECT * FROM \"events\" WHERE 1 = 1) AS s1 GROUP BY \"kind\") AS s2 WHERE 1 = \
-                 1 ORDER BY \"last\" DESC, \"last_nsec\" DESC, \"kind\" ASC"
+                 (SELECT * FROM \"events\") AS s1 GROUP BY \"kind\") AS s2 ORDER BY \"last\" \
+                 DESC, \"last_nsec\" DESC, \"kind\" ASC"
             )
         );
         // A group key holding a value is worked out per row and grouped by its name, never
@@ -1136,7 +1157,7 @@ mod tests {
             statement.sql,
             "SELECT \"bucket\", \"coqui_db_a1\" FROM (SELECT \"bucket\", count(*) AS \
              \"coqui_db_a1\" FROM (SELECT *, (\"id\" / NULLIF($1::int8, 0)) AS \"bucket\" FROM \
-             \"events\" WHERE 1 = 1) AS s1 GROUP BY \"bucket\") AS s2 WHERE 1 = 1 ORDER BY \
+             \"events\") AS s1 GROUP BY \"bucket\") AS s2 ORDER BY \
              \"bucket\" ASC"
         );
         assert_eq!(statement.params.len(), 1);
@@ -1151,8 +1172,8 @@ mod tests {
         assert_eq!(
             select(&dups, Dialect::Sqlite).sql,
             "SELECT \"kind\", \"id\" FROM \"events\" WHERE \"kind\" IN (SELECT \"kind\" FROM \
-             (SELECT \"kind\", count(*) AS \"coqui_db_a1\" FROM (SELECT * FROM \"events\" WHERE 1 \
-             = 1) AS s1 GROUP BY \"kind\") AS s2 WHERE \"coqui_db_a1\" > $1) ORDER BY \"id\" ASC"
+             (SELECT \"kind\", count(*) AS \"coqui_db_a1\" FROM (SELECT * FROM \"events\") AS s1 \
+             GROUP BY \"kind\") AS s2 WHERE \"coqui_db_a1\" > $1) ORDER BY \"id\" ASC"
         );
         // A native instant's extreme is the store's own; one group of every row has no order.
         let native = Query::table(&stamped()).select([Expr::max(col("at")), Expr::avg(col("id"))]);
@@ -1160,13 +1181,13 @@ mod tests {
             sql(&native, Dialect::Postgres),
             "SELECT (extract(epoch FROM \"coqui_db_a1\") * 1000000)::int8, \"coqui_db_a2\" FROM \
              (SELECT max(\"at\") AS \"coqui_db_a1\", avg(\"id\")::float8 AS \"coqui_db_a2\" FROM \
-             (SELECT * FROM \"stamped\" WHERE 1 = 1) AS s1) AS s2 WHERE 1 = 1"
+             (SELECT * FROM \"stamped\") AS s1) AS s2"
         );
         assert_eq!(
             sql(&native, Dialect::Sqlite),
             "SELECT \"coqui_db_a1\", \"coqui_db_a2\" FROM (SELECT max(\"at\") AS \"coqui_db_a1\", \
-             avg(\"id\") AS \"coqui_db_a2\" FROM (SELECT * FROM \"stamped\" WHERE 1 = 1) AS s1) AS \
-             s2 WHERE 1 = 1"
+             avg(\"id\") AS \"coqui_db_a2\" FROM (SELECT * FROM \"stamped\") AS s1) AS \
+             s2"
         );
     }
 
@@ -1292,7 +1313,7 @@ mod tests {
             sent(&shown, Dialect::Sqlite).0,
             "SELECT \"id\", \"total\" FROM (SELECT *, sum(\"id\") OVER (ORDER BY \"at\" DESC, \
              \"at_nsec\" DESC, \"id\" DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS \
-             \"total\" FROM \"events\" WHERE 1 = 1) AS s1 WHERE 1 = 1 ORDER BY \"id\" ASC"
+             \"total\" FROM \"events\") AS s1 ORDER BY \"id\" ASC"
         );
         let refused = |query: Query| query.check(Some(Dialect::Sqlite)).unwrap_err().to_string();
         let sum = || Expr::running_sum("id", &Order::desc("at"));
@@ -1333,5 +1354,118 @@ mod tests {
             refused(Query::table(&events()).select([sum().named("kind")]))
                 .contains("named kind, which a store takes for the table's column kind")
         );
+    }
+
+    /// The plans SQLite makes for the text sent: shapes its planner reads well or badly.
+    #[cfg(feature = "sqlite")]
+    mod plans {
+        use super::*;
+        use crate::records::{RecordSchema, Store};
+        use crate::{Location, Settings};
+
+        #[derive(guatiao::ToValue, guatiao::FromValue, guatiao::Schema)]
+        struct Item {
+            id: String,
+            kind: String,
+        }
+
+        #[derive(guatiao::ToValue, guatiao::FromValue, guatiao::Schema)]
+        struct Relation {
+            item: String,
+            other: String,
+        }
+
+        struct Catalog {
+            _directory: tempfile::TempDir,
+            store: Store,
+            items: Table<Item>,
+            relations: Table<Relation>,
+        }
+
+        /// Items keyed by text, and relations keyed by (item, other), a few rows in each.
+        fn catalog() -> Catalog {
+            let directory = tempfile::tempdir().expect("a temporary directory");
+            let path = directory.path().join("plans.db");
+            let location = Location::parse(&format!("sqlite:{}", path.display())).unwrap();
+            let items = Table::new::<Item>("items").key(&["id"]);
+            let relations = Table::new::<Relation>("relations").key(&["item", "other"]);
+            let schema = RecordSchema::builder("plans", 1)
+                .table(&items)
+                .table(&relations)
+                .build()
+                .unwrap();
+            let store = Store::open(location, &schema, Settings::default()).unwrap();
+            store
+                .write(|tx| {
+                    for n in 0..50 {
+                        let id = format!("i{n:03}");
+                        let kind = ["a", "b", "c"][n % 3].to_owned();
+                        tx.put(
+                            &items,
+                            &Item {
+                                id: id.clone(),
+                                kind,
+                            },
+                        )?;
+                        if n % 2 == 0 {
+                            let other = format!("o{n}");
+                            tx.put(&relations, &Relation { item: id, other })?;
+                        }
+                    }
+                    Ok::<_, crate::Error>(())
+                })
+                .unwrap();
+            Catalog {
+                _directory: directory,
+                store,
+                items,
+                relations,
+            }
+        }
+
+        /// SQLite's plan for `statement`, its parameters bound, one line per step.
+        fn plan(catalog: &Catalog, statement: &Statement) -> String {
+            let values: Vec<Value> = statement
+                .params
+                .iter()
+                .map(|param| match param {
+                    Param::Value(value) => value.clone(),
+                    other => panic!("not a value: {other:?}"),
+                })
+                .collect();
+            let lines = catalog
+                .store
+                .database()
+                .unwrap()
+                .read(|tx| {
+                    tx.query(&format!("EXPLAIN QUERY PLAN {}", statement.sql), &values)?
+                        .iter()
+                        .map(|row| row.text(3))
+                        .collect::<crate::Result<Vec<String>>>()
+                })
+                .unwrap();
+            format!("{}\n{}", statement.sql, lines.join("\n"))
+        }
+
+        #[test]
+        fn a_subquery_of_every_row_is_read_from_its_index() {
+            let catalog = catalog();
+            let every = Query::table(&catalog.items);
+            let related = Query::table(&catalog.relations)
+                .columns(&["item"])
+                .filter(Filter::in_query("item", every.clone()));
+            related.check(Some(Dialect::Sqlite)).unwrap();
+            let shown = plan(&catalog, &exists(&related, Dialect::Sqlite));
+            assert!(shown.contains("FOR IN-OPERATOR"), "{shown}");
+            assert!(!shown.contains("LIST SUBQUERY"), "{shown}");
+            // A subquery with a filter is read into a list first, as SQLite does for any WHERE.
+            let some = every.filter(Filter::eq("kind", "a"));
+            let related = Query::table(&catalog.relations)
+                .columns(&["item"])
+                .filter(Filter::in_query("item", some));
+            related.check(Some(Dialect::Sqlite)).unwrap();
+            let shown = plan(&catalog, &exists(&related, Dialect::Sqlite));
+            assert!(shown.contains("LIST SUBQUERY"), "{shown}");
+        }
     }
 }

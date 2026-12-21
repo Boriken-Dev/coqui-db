@@ -782,7 +782,8 @@ each row into a tuple of `Cell`s, one per column: a width or a cell kind that do
 instant of either kind reads as a `Timestamp` (a `Value` cell gets its RFC 3339 text). A read of one
 table with no order answers in key order. `rows` reads whole rows of a plain query of `table` (no
 columns or expressions chosen, grouping, set operation or `distinct`). `count_of` is
-`SELECT count(*) FROM (query)`, `exists` `SELECT EXISTS (query)`.
+`SELECT count(*) FROM (query)`, `exists` `SELECT EXISTS (query)`. A query whose filter keeps every
+row is sent with no `WHERE`, so SQLite reads `c IN (SELECT k FROM t)` from t's index on `k`.
 
 `select(exprs)` answers expressions in place of columns, each named by `named`, its column, or
 `expression {n}`. A `named` name is checked as a column's (1 to 63 bytes, no control character, not
@@ -811,7 +812,8 @@ order it reads the rows passes them, though the total would not), else a number.
 leave empty values out and are empty when every value is, or over no row. A grouped query takes no
 `distinct`; it is a side of a set operation, the query of an `in_query`, counted by `count_of`, and
 paged by `past` in its `having`. Sent as `SELECT … FROM (SELECT <keys>, <aggregates> FROM (SELECT
-*, <key expressions> FROM t WHERE …) AS s1 GROUP BY <keys>) AS s2 WHERE <having> ORDER BY …`.
+*, <key expressions> FROM t WHERE …) AS s1 GROUP BY <keys>) AS s2 WHERE <having> ORDER BY …`, each
+`WHERE` only when its filter or `having` leaves rows out.
 
 `Expr::running_sum(column, order)` is the sum of a number column over a row and every row before it
 in `order`, among the rows the filter keeps: `sum(c) OVER (ORDER BY … ROWS BETWEEN UNBOUNDED

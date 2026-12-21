@@ -184,6 +184,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   step take over an identical PostgreSQL index (renamed, its OID kept) or drop what it replaces:
   an index, an FTS5 or R*Tree table, a view, a trigger, a generated column.
 
+### Changed
+
+- Records (performance): a typed query whose filter keeps every row is sent with no `WHERE`, in a
+  read of its own and inside `in_query` alike, and a grouped query or one with running sums and no
+  `having` has no `WHERE` around its groups or sums. Each was sent `WHERE 1 = 1`, which kept
+  SQLite from reading `c IN (SELECT k FROM t)` from t's index on `k`: it read the whole subquery
+  into a list first, every time the statement ran.
+
 ### Deprecated
 
 - `Filter::in_select`: `Filter::in_query` takes a typed `Query` and needs no SQL.
