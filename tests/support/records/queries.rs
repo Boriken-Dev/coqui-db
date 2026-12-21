@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use coqui_db::records::{Expr, Query, floor_microseconds};
 
+use super::grouping::Rng;
 use super::*;
 
 fn statements(store: &Store) -> u64 {
@@ -248,6 +249,220 @@ pub fn a_search_of_all_any_and_not_terms_is_one_query(maker: &dyn Maker) {
         found.iter().map(|row| row.row.id).collect::<Vec<_>>(),
         [2, 1]
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+const SET_OPS: [SetOp; 3] = [SetOp::Union, SetOp::Intersect, SetOp::Except];
+
+/// An order of a side or of the whole by its item, with a limit, an offset, both or neither.
+#[derive(Debug, Clone, Copy)]
+struct Page {
+    descending: bool,
+    limit: Option<u64>,
+    offset: Option<u64>,
+}
+
+/// A set operation as its method chain builds it, over the items of one tag at each leaf.
+#[derive(Debug, Clone)]
+enum Tree {
+    Leaf(&'static str, Option<Page>),
+    Op(SetOp, Box<Tree>, Box<Tree>, Option<Page>),
+}
+
+fn leaf(tag: &'static str) -> Tree {
+    Tree::Leaf(tag, None)
+}
+
+fn op(operation: SetOp, left: Tree, right: Tree) -> Tree {
+    Tree::Op(operation, Box::new(left), Box::new(right), None)
+}
+
+impl Tree {
+    fn query(&self, tables: &Tables) -> Query {
+        let (query, page) = match self {
+            Tree::Leaf(tag, page) => (term(tables, tag), page),
+            Tree::Op(operation, left, right, page) => {
+                let (left, right) = (left.query(tables), right.query(tables));
+                let query = match operation {
+                    SetOp::Union => left.union(right),
+                    SetOp::Intersect => left.intersect(right),
+                    SetOp::Except => left.except(right),
+                };
+                (query, page)
+            }
+        };
+        let Some(page) = page else {
+            return query;
+        };
+        let mut query = query.order(if page.descending {
+            Order::desc("item")
+        } else {
+            Order::asc("item")
+        });
+        if let Some(limit) = page.limit {
+            query = query.limit(limit);
+        }
+        if let Some(offset) = page.offset {
+            query = query.offset(offset);
+        }
+        query
+    }
+
+    /// What the tree answers, by Rust's set logic, in its order when it has one.
+    fn answer(&self, tagged: &BTreeMap<&str, BTreeSet<i64>>) -> Vec<i64> {
+        let (found, page): (BTreeSet<i64>, _) = match self {
+            Tree::Leaf(tag, page) => (tagged[tag].clone(), page),
+            Tree::Op(operation, left, right, page) => {
+                let left: BTreeSet<i64> = left.answer(tagged).into_iter().collect();
+                let right: BTreeSet<i64> = right.answer(tagged).into_iter().collect();
+                let found = match operation {
+                    SetOp::Union => left.union(&right).copied().collect(),
+                    SetOp::Intersect => left.intersection(&right).copied().collect(),
+                    SetOp::Except => left.difference(&right).copied().collect(),
+                };
+                (found, page)
+            }
+        };
+        let mut found: Vec<i64> = found.into_iter().collect();
+        let Some(page) = page else {
+            return found;
+        };
+        if page.descending {
+            found.reverse();
+        }
+        let skip = usize::try_from(page.offset.unwrap_or(0)).unwrap();
+        let take = page
+            .limit
+            .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap());
+        found.into_iter().skip(skip).take(take).collect()
+    }
+
+    /// The same tree with a page on some of its nodes, the whole among them.
+    fn paged(&self, rng: &mut Rng) -> Tree {
+        let mut page = || {
+            (rng.below(3) == 0).then(|| Page {
+                descending: rng.below(2) == 0,
+                limit: (rng.below(3) != 0).then(|| 1 + rng.below(8)),
+                offset: (rng.below(3) == 0).then(|| 1 + rng.below(4)),
+            })
+        };
+        match self {
+            Tree::Leaf(tag, _) => Tree::Leaf(tag, page()),
+            Tree::Op(operation, left, right, _) => {
+                let page = page();
+                Tree::Op(
+                    *operation,
+                    Box::new(left.paged(rng)),
+                    Box::new(right.paged(rng)),
+                    page,
+                )
+            }
+        }
+    }
+}
+
+/// Every tree of two operations over w, x and y and of three over w, x, y and z, each operation
+/// any of the three: every pairing of operations, nested to the left and to the right.
+fn every_tree() -> Vec<Tree> {
+    let (w, x, y, z) = (leaf("w"), leaf("x"), leaf("y"), leaf("z"));
+    let mut trees = Vec::new();
+    for a in SET_OPS {
+        for b in SET_OPS {
+            trees.push(op(b, op(a, w.clone(), x.clone()), y.clone()));
+            trees.push(op(a, w.clone(), op(b, x.clone(), y.clone())));
+            for c in SET_OPS {
+                let (w, x, y, z) = (w.clone(), x.clone(), y.clone(), z.clone());
+                trees.push(op(
+                    c,
+                    op(b, op(a, w.clone(), x.clone()), y.clone()),
+                    z.clone(),
+                ));
+                trees.push(op(
+                    c,
+                    op(a, w.clone(), op(b, x.clone(), y.clone())),
+                    z.clone(),
+                ));
+                trees.push(op(
+                    b,
+                    op(a, w.clone(), x.clone()),
+                    op(c, y.clone(), z.clone()),
+                ));
+                trees.push(op(
+                    a,
+                    w.clone(),
+                    op(c, op(b, x.clone(), y.clone()), z.clone()),
+                ));
+                trees.push(op(a, w, op(b, x, op(c, y, z))));
+            }
+        }
+    }
+    trees
+}
+
+/// Every tree of set operations three levels deep, each also with ordered, limited and offset
+/// sides, answers what Rust's set logic does. Each region of the four tags' Venn diagram holds
+/// items, so two trees answer alike only when they mean the same set: a side read with another
+/// store's precedence answers otherwise.
+pub fn nested_set_operations_answer_as_rust_does(maker: &dyn Maker) {
+    let tables = tables(maker);
+    let tags = ["w", "x", "y", "z"];
+    let mut tagged: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+    let mut pairs = Vec::new();
+    for region in 1..16_i64 {
+        for copy in 1..=2 {
+            let item = region * 10 + copy;
+            for (bit, tag) in tags.iter().enumerate() {
+                if region & (1 << bit) != 0 {
+                    pairs.push((item, *tag));
+                    tagged.entry(tag).or_default().insert(item);
+                }
+            }
+        }
+    }
+    tag(&tables, &pairs);
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let trees = every_tree();
+    assert_eq!(trees.len(), 2 * 9 + 5 * 27);
+    let mut cases = Vec::new();
+    for tree in &trees {
+        cases.push(tree.clone());
+        cases.push(tree.paged(&mut rng));
+        cases.push(tree.paged(&mut rng));
+    }
+    tables
+        .store
+        .read(|tx| {
+            for case in &cases {
+                let query = case.query(&tables);
+                let expected = case.answer(&tagged);
+                let found: Vec<i64> = tx
+                    .select::<(i64,)>(&query)?
+                    .into_iter()
+                    .map(|(id,)| id)
+                    .collect();
+                let ordered = matches!(case, Tree::Leaf(_, Some(_)) | Tree::Op(_, _, _, Some(_)));
+                if ordered {
+                    assert_eq!(found, expected, "{case:?}");
+                } else {
+                    let once: BTreeSet<i64> = found.iter().copied().collect();
+                    assert_eq!(once.len(), found.len(), "each row once: {case:?}");
+                    assert_eq!(once, expected.iter().copied().collect(), "{case:?}");
+                }
+                assert_eq!(
+                    tx.count_of(&query)?,
+                    u64::try_from(expected.len()).unwrap(),
+                    "{case:?}"
+                );
+            }
+            Ok::<_, Error>(())
+        })
+        .unwrap();
 }
 
 /// Events 1..=n in the time spec table, the rows a search reads.

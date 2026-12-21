@@ -199,7 +199,7 @@ pub fn a_select_answers_typed_expressions(maker: &dyn Maker) {
 }
 
 /// A small deterministic generator, so a brute-force comparison sees the same rows each run.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -209,7 +209,7 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 

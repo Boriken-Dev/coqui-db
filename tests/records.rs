@@ -59,6 +59,7 @@ on_each_store!(
     a_name_given_is_checked_as_a_column_name_is,
     floor_and_division_past_64_bits_are_errors_on_every_store,
     a_set_operation_answers_by_its_method_chain,
+    nested_set_operations_answer_as_rust_does,
     a_search_of_all_any_and_not_terms_is_one_query,
     in_query_compares_with_what_a_query_answers,
     in_query_over_many_rows_is_read_by_the_database,

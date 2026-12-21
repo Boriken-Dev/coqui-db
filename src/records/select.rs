@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The text of a checked [`Query`], per store: a read of one table, or a set operation whose
-//! text depends on neither store's precedence. Pure: a query and a dialect in, a statement out.
+//! The text of a checked [`Query`], per store: a read of one table, or a set operation written
+//! so the store's precedence reads it as its method chain. Pure: a query and a dialect in, a
+//! statement out.
 
 use super::expr::{self, Aggregate, Kind, Lowered, Render, Term};
 use super::filter::{Filter, column_kind};
@@ -174,20 +175,30 @@ fn body(query: &Query, text: &mut Text<'_>, top: bool) -> String {
     }
 }
 
-/// One side of a set operation. A side that is compound, or ordered, limited or offset, is read
-/// from a derived table, except the left side of a chain of one operation: so the text means
-/// the tree on SQLite, which reads left to right and takes no parenthesized side, and on
-/// PostgreSQL, where `INTERSECT` binds tighter than `UNION` and `EXCEPT`.
+/// One side of a set operation. A side that is ordered, limited or offset is read from a
+/// derived table, since an `ORDER BY` or `LIMIT` written in place would apply to the whole, and so
+/// is a compound side unless [`flat_on_the_left`] says the store reads it as written. Neither
+/// store takes a parenthesized side.
 fn side(query: &Query, parent: SetOp, left: bool, text: &mut Text<'_>) -> String {
     let plain = query.order.is_none() && query.limit.is_none() && query.offset.is_none();
     match &query.body {
         Body::Select(_) if plain => body(query, text, false),
-        Body::Set(op, ..) if plain && left && *op == parent => body(query, text, false),
+        Body::Set(op, ..) if plain && left && flat_on_the_left(*op, parent, text.dialect) => {
+            body(query, text, false)
+        }
         _ => {
             let alias = text.alias();
             format!("SELECT * FROM ({}) AS {alias}", body(query, text, false))
         }
     }
+}
+
+/// Whether a compound left side of `op`, written in place under `parent`, is read as that side:
+/// always on SQLite, which reads a compound left to right with one precedence; on PostgreSQL
+/// unless a `UNION` or `EXCEPT` stands under an `INTERSECT`, which binds tighter there. SQLite
+/// sorts a derived table in that place again before it merges it with the right side.
+fn flat_on_the_left(op: SetOp, parent: SetOp, dialect: Dialect) -> bool {
+    dialect != Dialect::Postgres || parent != SetOp::Intersect || op == SetOp::Intersect
 }
 
 /// A checked grouped read of `def`, in three levels: the rows the filter keeps, each with the
@@ -660,13 +671,47 @@ mod tests {
         let left = a.clone().union(b.clone()).intersect(c.clone());
         let right = a.clone().union(b.clone().intersect(c.clone()));
         let chain = a.clone().union(b.clone()).union(c.clone());
+        // Written plainly, `a UNION b INTERSECT c` is a ∪ (b ∩ c) on PostgreSQL and (a ∪ b) ∩ c
+        // on SQLite, which reads left to right: only PostgreSQL needs the left side apart.
+        assert_eq!(
+            sql(&left, Dialect::Postgres),
+            "SELECT * FROM (SELECT \"item\" FROM \"a\" UNION SELECT \"item\" FROM \"b\") AS s1 \
+             INTERSECT SELECT \"item\" FROM \"c\""
+        );
+        assert_eq!(
+            sql(&left, Dialect::Sqlite),
+            "SELECT \"item\" FROM \"a\" UNION SELECT \"item\" FROM \"b\" INTERSECT SELECT \
+             \"item\" FROM \"c\""
+        );
+        let differs = a.clone().except(b.clone()).intersect(c.clone());
+        assert_eq!(
+            sql(&differs, Dialect::Postgres),
+            "SELECT * FROM (SELECT \"item\" FROM \"a\" EXCEPT SELECT \"item\" FROM \"b\") AS s1 \
+             INTERSECT SELECT \"item\" FROM \"c\""
+        );
+        assert_eq!(
+            sql(&differs, Dialect::Sqlite),
+            "SELECT \"item\" FROM \"a\" EXCEPT SELECT \"item\" FROM \"b\" INTERSECT SELECT \
+             \"item\" FROM \"c\""
+        );
+        // An intersection binds tighter on PostgreSQL and reads first on SQLite, so on the
+        // left of any operation it is read as written on both.
+        let both = a.clone().intersect(b.clone()).except(c.clone());
+        let then = a
+            .clone()
+            .intersect(b.clone())
+            .union(c.clone())
+            .except(items("d"));
         for dialect in [Dialect::Sqlite, Dialect::Postgres] {
-            // Written plainly, `a UNION b INTERSECT c` is a ∪ (b ∩ c) on PostgreSQL and
-            // (a ∪ b) ∩ c on SQLite: each tree is spelled so both read it alike.
             assert_eq!(
-                sql(&left, dialect),
-                "SELECT * FROM (SELECT \"item\" FROM \"a\" UNION SELECT \"item\" FROM \
-                 \"b\") AS s1 INTERSECT SELECT \"item\" FROM \"c\""
+                sql(&both, dialect),
+                "SELECT \"item\" FROM \"a\" INTERSECT SELECT \"item\" FROM \"b\" EXCEPT SELECT \
+                 \"item\" FROM \"c\""
+            );
+            assert_eq!(
+                sql(&then, dialect),
+                "SELECT \"item\" FROM \"a\" INTERSECT SELECT \"item\" FROM \"b\" UNION SELECT \
+                 \"item\" FROM \"c\" EXCEPT SELECT \"item\" FROM \"d\""
             );
             assert_eq!(
                 sql(&right, dialect),
@@ -677,6 +722,25 @@ mod tests {
                 sql(&chain, dialect),
                 "SELECT \"item\" FROM \"a\" UNION SELECT \"item\" FROM \"b\" UNION SELECT \
                  \"item\" FROM \"c\""
+            );
+        }
+        let deeper = a
+            .clone()
+            .union(b.clone())
+            .intersect(c.clone())
+            .intersect(items("d"));
+        assert_eq!(
+            sql(&deeper, Dialect::Postgres),
+            "SELECT * FROM (SELECT \"item\" FROM \"a\" UNION SELECT \"item\" FROM \"b\") AS s1 \
+             INTERSECT SELECT \"item\" FROM \"c\" INTERSECT SELECT \"item\" FROM \"d\""
+        );
+        // A limited compound on the left is apart on both: its LIMIT is its own.
+        let limited = a.clone().intersect(b.clone()).limit(1).except(c.clone());
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            assert_eq!(
+                sql(&limited, dialect),
+                "SELECT * FROM (SELECT \"item\" FROM \"a\" INTERSECT SELECT \"item\" FROM \"b\" \
+                 LIMIT $1) AS s1 EXCEPT SELECT \"item\" FROM \"c\""
             );
         }
         let except = a.clone().except(b.clone().except(c.clone()));
@@ -1466,6 +1530,32 @@ mod tests {
             related.check(Some(Dialect::Sqlite)).unwrap();
             let shown = plan(&catalog, &exists(&related, Dialect::Sqlite));
             assert!(shown.contains("LIST SUBQUERY"), "{shown}");
+        }
+
+        #[test]
+        fn an_intersection_then_a_difference_is_merged_without_a_sort() {
+            let catalog = catalog();
+            let of_kind =
+                |kind: &str| Query::table(&catalog.items).filter(Filter::eq("kind", kind));
+            let related = Query::table(&catalog.relations).columns(&["item"]);
+            let ids = of_kind("a")
+                .intersect(Query::table(&catalog.items))
+                .except(related)
+                .order(Order::asc("id"));
+            ids.check(Some(Dialect::Sqlite)).unwrap();
+            let shown = plan(&catalog, &select(&ids, Dialect::Sqlite));
+            assert!(shown.contains("MERGE (EXCEPT)"), "{shown}");
+            assert!(shown.contains("MERGE (INTERSECT)"), "{shown}");
+            assert!(!shown.contains("TEMP B-TREE"), "{shown}");
+            // A side that is limited stays a derived table, which SQLite sorts to merge it.
+            let limited = of_kind("a")
+                .intersect(of_kind("b").union(of_kind("a")))
+                .limit(5)
+                .except(Query::table(&catalog.relations).columns(&["item"]))
+                .order(Order::asc("id"));
+            limited.check(Some(Dialect::Sqlite)).unwrap();
+            let shown = plan(&catalog, &select(&limited, Dialect::Sqlite));
+            assert!(shown.contains("USE TEMP B-TREE FOR ORDER BY"), "{shown}");
         }
     }
 }

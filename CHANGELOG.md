@@ -191,6 +191,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `having` has no `WHERE` around its groups or sums. Each was sent `WHERE 1 = 1`, which kept
   SQLite from reading `c IN (SELECT k FROM t)` from t's index on `k`: it read the whole subquery
   into a list first, every time the statement ran.
+- Records (performance): a compound query on the left of another set operation is written in
+  place, with no derived table, on SQLite always and on PostgreSQL unless it is a `UNION` or
+  `EXCEPT` under an `INTERSECT`, so `a.intersect(b).except(c)` is `a INTERSECT b EXCEPT c` on both.
+  It was a derived table whenever the two operations differed, which SQLite sorted again before
+  merging it. A side that is ordered, limited or offset, and a compound right side, are still
+  derived tables, and the method chain is still the precedence on both stores.
 
 ### Deprecated
 

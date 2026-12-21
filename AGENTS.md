@@ -769,8 +769,10 @@ otherwise); an instant expression sorts by its seconds then nanoseconds.
 **Queries.** `Query::table(t)` reads `t`'s key columns; `columns` chooses others, `filter`, `order`,
 `limit`, `offset` and `distinct` shape it. `union`, `intersect` and `except` combine two queries as
 sets, and the method chain is the precedence on both stores (`a.union(b).intersect(c)` is
-`(a ∪ b) ∩ c`): a side that is compound (except the left side of a chain of one operation) or
-ordered, limited or offset is sent as a derived table, `SELECT * FROM (…) AS sN`. The sides answer as
+`(a ∪ b) ∩ c`): a side that is ordered, limited or offset is sent as a derived table, `SELECT * FROM
+(…) AS sN`, and so is a compound right side. A compound left side is written in place on SQLite,
+which reads a compound left to right, and on PostgreSQL unless it is a `UNION` or `EXCEPT` under an
+`INTERSECT`, which binds tighter there. The sides answer as
 many columns, of one kind at each position; the answer takes the left side's names. An order of a
 compound, or of a `distinct` query, names the columns it answers (never an expression) and is sent by
 position; a distinct query adds the columns its order leaves out, a compound adds nothing. A query
