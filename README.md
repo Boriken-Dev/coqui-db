@@ -104,11 +104,11 @@ assert_eq!(found[0].setting, "statement_timeout");
 | Item | Purpose |
 | --- | --- |
 | `Location`, `location::redact` | where a database is; a location with its password hidden |
-| `Database`, `DatabaseBuilder` | open a database, run `read`, `read_lone`, `write` and `transaction`; `stats` |
+| `Database`, `DatabaseBuilder` | open a database (read-only if asked), run `read`, `read_lone`, `write` and `transaction`, one `read_statement` with its column names, and `compact`; `stats` |
 | `Transaction`, `Access`, `Isolation` | the statements of a transaction; what a transaction may do and how it is isolated |
 | `Schema`, `SchemaBuilder`, `Text` | tables, indexes, views, seeds and steps, with a text for each dialect |
 | `Settings` | timeouts, pool and password, as described data with `non_defaults()` |
-| `Value`, `Row` | what crosses the API |
+| `Value`, `Row`, `Answer` | what crosses the API |
 | `Error`, `ErrorKind` | one error type; what a caller can act on |
 | `tls::Roots` | the certificates `verify-full` trusts (`postgres`) |
 | `testing::TestSchema`, `testing::admin` | a schema of its own on a test server (`testing`) |

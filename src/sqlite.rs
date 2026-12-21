@@ -10,7 +10,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use rusqlite::types::{ToSqlOutput, ValueRef};
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
 use crate::database::pool::{Checkout, Pool};
 use crate::error::{Error, ErrorKind, Result};
@@ -18,7 +18,7 @@ use crate::lex::{Brackets, Skipped, skip};
 use crate::schema::is_identifier;
 use crate::settings::Settings;
 use crate::transaction::Access;
-use crate::value::{Row, Value};
+use crate::value::{Answer, Row, Value};
 
 /// A SQLite file and the connections to it.
 #[derive(Debug)]
@@ -26,6 +26,7 @@ pub(crate) struct Backend {
     path: String,
     busy_timeout: Duration,
     pragmas: String,
+    read_only: bool,
     pool: Pool<Connection>,
 }
 
@@ -33,18 +34,31 @@ impl Backend {
     /// Opens the file and its first connection, so a wrong path fails at once.
     pub(crate) fn open(path: &str, settings: &Settings) -> Result<Self> {
         let pragmas = pragma_sql(&settings.sqlite_pragmas)?;
-        let first = connect(path, settings.busy_timeout, &pragmas)?;
+        let read_only = settings.read_only;
+        let first = connect(path, settings.busy_timeout, &pragmas, read_only)?;
         Ok(Self {
             path: path.to_owned(),
             busy_timeout: settings.busy_timeout,
             pragmas,
+            read_only,
             pool: Pool::new(settings.pool_size, settings.checkout_timeout, first),
         })
     }
 
     pub(crate) fn checkout(&self) -> Result<Checkout<'_, Connection>> {
         self.pool
-            .checkout(|| connect(&self.path, self.busy_timeout, &self.pragmas))
+            .checkout(|| connect(&self.path, self.busy_timeout, &self.pragmas, self.read_only))
+    }
+
+    /// Rebuilds the file without its free pages, then folds the write-ahead log into it: the
+    /// rebuild goes through the log, so the file only shrinks, and the log only empties, once
+    /// it is checkpointed. Each is a statement of a connection with no transaction open.
+    pub(crate) fn compact(&self) -> Result<()> {
+        let connection = self.checkout()?;
+        connection.execute_batch("VACUUM;").map_err(error)?;
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(error)
     }
 }
 
@@ -66,7 +80,15 @@ fn pragma_sql(pragmas: &BTreeMap<String, String>) -> Result<String> {
     Ok(sql)
 }
 
-fn connect(path: &str, busy_timeout: Duration, pragmas: &str) -> Result<Connection> {
+fn connect(
+    path: &str,
+    busy_timeout: Duration,
+    pragmas: &str,
+    read_only: bool,
+) -> Result<Connection> {
+    if read_only {
+        return connect_read_only(path, busy_timeout, pragmas);
+    }
     let connection = Connection::open(path).map_err(error)?;
     connection.busy_timeout(busy_timeout).map_err(error)?;
     // WAL lets readers in other processes carry on while one writes. Changing to it answers busy
@@ -83,6 +105,24 @@ fn connect(path: &str, busy_timeout: Duration, pragmas: &str) -> Result<Connecti
             Err(failure) => return Err(error(failure)),
         }
     }
+    if !pragmas.is_empty() {
+        connection.execute_batch(pragmas).map_err(error)?;
+    }
+    Ok(connection)
+}
+
+/// A connection that cannot write, to a file that need not be writable: it makes no file, does
+/// not switch the journal mode, and reads the file's header, so a file that is not a database
+/// fails at once.
+fn connect_read_only(path: &str, busy_timeout: Duration, pragmas: &str) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(path, flags).map_err(error)?;
+    connection.busy_timeout(busy_timeout).map_err(error)?;
+    connection
+        .execute_batch("PRAGMA query_only = ON; PRAGMA schema_version;")
+        .map_err(error)?;
     if !pragmas.is_empty() {
         connection.execute_batch(pragmas).map_err(error)?;
     }
@@ -126,6 +166,30 @@ pub(crate) fn query(
     let mut statement = transaction
         .prepare_cached(&parameters(sql))
         .map_err(error)?;
+    rows_of(&mut statement, params)
+}
+
+/// One statement that writes nothing, its column names and its rows. A statement that would
+/// change the database, or a second one, is `Usage`.
+pub(crate) fn answer(
+    transaction: &rusqlite::Transaction<'_>,
+    sql: &str,
+    params: &[Value],
+) -> Result<Answer> {
+    let mut statement = transaction
+        .prepare_cached(&parameters(sql))
+        .map_err(error)?;
+    if !statement.readonly() {
+        return Err(Error::usage(
+            "a read statement may not write: this one would change the database",
+        ));
+    }
+    let columns = statement.column_names().map(str::to_owned).collect();
+    let rows = rows_of(&mut statement, params)?;
+    Ok(Answer { columns, rows })
+}
+
+fn rows_of(statement: &mut rusqlite::Statement<'_>, params: &[Value]) -> Result<Vec<Row>> {
     let columns = statement.column_count();
     let mut rows = statement
         .query(rusqlite::params_from_iter(params))
@@ -199,6 +263,9 @@ pub(crate) fn error(error: rusqlite::Error) -> Error {
     let kind = match error.sqlite_error_code() {
         Some(ErrorCode::ConstraintViolation) => ErrorKind::Conflict,
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => ErrorKind::TimedOut,
+        Some(ErrorCode::ReadOnly) => ErrorKind::PermissionDenied,
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => ErrorKind::InvalidData,
+        _ if matches!(error, rusqlite::Error::MultipleStatement) => ErrorKind::Usage,
         _ => ErrorKind::Other,
     };
     // A broken unique constraint is named by its columns: `UNIQUE constraint failed: t.a, t.b`.

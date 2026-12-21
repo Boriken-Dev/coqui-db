@@ -71,6 +71,12 @@ pub struct Settings {
     /// digits, `_`, `-`, `+`, `.`), after the connection's own setup. SQLite only; PostgreSQL
     /// ignores them. Default none.
     pub sqlite_pragmas: BTreeMap<String, String>,
+    /// Whether the database may only be read. SQLite opens the file read-only (a file or a
+    /// directory that cannot be written is no obstacle), keeps its journal mode as it is and
+    /// turns `query_only` on; PostgreSQL sets `default_transaction_read_only` on each
+    /// connection. A write, and `compact`, answer `PermissionDenied`. A records store opened on
+    /// it only checks that the records are as its schema declares. Default `false`.
+    pub read_only: bool,
 }
 
 impl Default for Settings {
@@ -91,6 +97,7 @@ impl Default for Settings {
             listen_queue: 1024,
             session_settings: BTreeMap::new(),
             sqlite_pragmas: BTreeMap::new(),
+            read_only: false,
         }
     }
 }

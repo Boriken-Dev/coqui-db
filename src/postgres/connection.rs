@@ -102,6 +102,9 @@ pub(crate) fn session_sql(parsed: &Parsed, settings: &Settings) -> Result<String
             sql.push_str(&format!("SET {name} = {}; ", value.as_millis().max(1)));
         }
     }
+    if settings.read_only && !parsed.options.contains("default_transaction_read_only") {
+        sql.push_str("SET default_transaction_read_only = on; ");
+    }
     for (name, value) in &settings.session_settings {
         if !is_setting_name(name) {
             return Err(Error::usage(format!(

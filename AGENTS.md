@@ -22,7 +22,7 @@ listens. The crate holds no `unsafe` (`#![forbid(unsafe_code)]`), no `static` an
 with a driver it emits `tracing` events at `debug`.
 
 The root re-exports `Database`, `DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`,
-`Isolation`, `Stats`, `Lease`, `Leases`, `Claims`, `Listener`, `Event`, `Notification`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
+`Isolation`, `Stats`, `Answer`, `Lease`, `Leases`, `Claims`, `Listener`, `Event`, `Notification`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
 `SchemaBuilder`, `Text`, `Settings`, `Row` and `Value`. The modules `location` (`redact`), `tls`
 (`postgres`), `testing` (`testing`) and `records` (`records`) are public.
 
@@ -81,11 +81,15 @@ impl Database {
     pub fn read<T, E: From<Error>>(&self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn read_lone<T, E: From<Error>>(&self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn read_one(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>>;
+    pub fn read_statement(&self, sql: &str, params: &[Value]) -> Result<Answer>;   // one query, with its column names
     pub fn write<T, E: From<Error>>(&self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn transaction(&self, access: Access) -> TransactionBuilder<'_>;   // .isolation(Isolation).run(work)
     pub fn listen(&self, channels: &[&str]) -> Result<Listener>;           // PostgreSQL; Unsupported on SQLite
     pub fn listens(&self) -> bool;                                         // whether listen and notify work: PostgreSQL
+    pub fn compact(&self) -> Result<()>;                                   // VACUUM; SQLite also empties its log
 }
+
+#[non_exhaustive] pub struct Answer { pub columns: Vec<String>, pub rows: Vec<Row> }   // Debug, Clone, PartialEq
 ```
 
 `Database` is `Send + Sync`. Its calls block the calling thread: async code calls them through
@@ -105,6 +109,17 @@ thread, waiting at most a second.
   `ROLLBACK TO SAVEPOINT` too, and for an error the client finds before sending (a wrong parameter
   count): a write cannot recover from a failed statement and commit. A read answers what `work`
   returned.
+- **`read_statement`** runs a person's own query and answers its column names with its rows (the
+  names are there when no row came back; an `AS` alias is the name). `params` are `$1`, `$2`, …, and
+  SQLite also takes `?`. It runs as `read` does, so the database refuses a change. The text is one
+  statement with at most a closing `;`, and starts as a query: `SELECT`, `WITH`, `VALUES` or
+  `EXPLAIN` (PostgreSQL also `TABLE` and `SHOW`). A second statement, any other first word
+  (`PRAGMA`, `BEGIN`, `ATTACH`, a write) and a statement that turns out to write (`WITH x AS (…)
+  DELETE …`) are `Usage`; SQLite's `pragma_…` table functions read what `PRAGMA` does.
+- **`compact`** gives back unused space. SQLite runs `VACUUM`, then `PRAGMA wal_checkpoint(TRUNCATE)`
+  so the log empties and the file shrinks, each on one connection with no transaction open;
+  PostgreSQL runs `VACUUM`. It holds the database's lock for as long as the rewrite takes
+  (`TimedOut` after `busy_timeout` on SQLite). `PermissionDenied` when read-only.
 - **`transaction(access).isolation(level).run(work)`**: `Access::{Read, Write}` and
   `Isolation::{ReadCommitted, RepeatableRead, Serializable}`; SQLite takes any isolation and stays
   serializable.
@@ -130,6 +145,7 @@ impl DatabaseBuilder {
     pub fn listen_queue(self, events: usize) -> Self;
     pub fn session_setting(self, name: impl Into<String>, value: impl Into<String>) -> Self;   // PostgreSQL only
     pub fn sqlite_pragma(self, name: impl Into<String>, value: impl Into<String>) -> Self;    // SQLite only
+    pub fn read_only(self, yes: bool) -> Self;                                 // default false
     pub fn schema(self, schema: Schema) -> Self;
     pub fn tls_roots(self, roots: tls::Roots) -> Self;                          // postgres
     pub fn tls_client_config(self, config: Arc<rustls::ClientConfig>) -> Self;  // postgres
@@ -151,6 +167,17 @@ empty or holds anything but letters, digits, `_`, `-`, `+` and `.` (`foreign_key
 `synchronous` `NORMAL`, `cache_size` `-2000`), is `Usage` from `open`, before anything runs. PostgreSQL
 ignores pragmas. The bundled SQLite is built with `foreign_keys` on, and `synchronous` is 2 (FULL). `tls_client_config` replaces the configuration the
 `sslmode` would build, for any mode but `disable`.
+
+**`read_only(true)`** (`Settings::read_only`) makes a database that can only be read. SQLite opens the
+file with `SQLITE_OPEN_READ_ONLY` and `query_only` on, never switches the journal mode, makes no file
+(a missing one fails to open) and reads the file's header, so a file or a directory that cannot be
+written is no obstacle, and a file that is not a database fails `open` as `InvalidData`; a database
+already in WAL mode needs its directory writable for the `-shm` file, or the log files present.
+PostgreSQL sets `default_transaction_read_only = on` on each connection. Any write transaction
+(`write`, `transaction(Access::Write)`, and so a `schema` given to the builder), a statement that
+writes, and `compact` are `PermissionDenied`. A `records::Store` opened on it only checks: the schema
+never opened here, or at a version below the stored one, is `SchemaLacking`; one above is
+`SchemaNewer`; what a writer would have made or changed is `SchemaLacking` too, and nothing is made.
 
 ## Transactions (`Transaction`)
 
@@ -1170,6 +1197,7 @@ Limits:
     pub listen_queue: usize,                     // 1024: events a listener queues before it says Lagged
     pub session_settings: BTreeMap<String, String>,   // PostgreSQL only
     pub sqlite_pragmas: BTreeMap<String, String>,     // SQLite only
+    pub read_only: bool,                              // false: see `read_only`
 }
 impl Settings { pub fn non_defaults(&self) -> Vec<NonDefault>; }
 ```
@@ -1198,6 +1226,11 @@ impl From<Error> for std::io::Error   // AlreadyExists, TimedOut, PermissionDeni
                                       // InvalidData (twice), ResourceBusy, Other (twice), in
                                       // ErrorKind order
 ```
+
+SQLite's own codes map as follows: a unique or key constraint is `Conflict`, busy and locked
+`TimedOut`, `SQLITE_READONLY` (and PostgreSQL's read-only transaction) `PermissionDenied`, a file that
+is not a database or is damaged (`SQLITE_NOTADB`, `SQLITE_CORRUPT`) `InvalidData`, and a second
+statement where one was asked `Usage`.
 
 `Unreachable` is a server that cannot be reached for now (refused, unresolvable name, starting, full):
 trying again may work. A malformed port, an unknown `sslmode`, a missing `sslrootcert` file, a bad
@@ -1301,6 +1334,8 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
   instant per transaction, the clock at its first read: a `ttl` counts from it, not from the
   commit.
 - `session_setting` is PostgreSQL's and `sqlite_pragma` is SQLite's: each is ignored by the other.
+- A read-only database refuses a `Schema` given to the builder (`PermissionDenied`): open it without
+  one, or open a `records::Store` on it, which only checks.
 - A PostgreSQL parameter of type `box`, `jsonb`, `timestamptz` or `float4` needs a cast in the SQL
   (`$1::text::jsonb`); see Values.
 - `Claims::renew` revives a lapsed claim nobody took; ask `holds` when that matters.

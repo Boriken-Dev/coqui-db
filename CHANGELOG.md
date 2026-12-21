@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `DatabaseBuilder::read_only` and `Settings::read_only`: a database that can only be read. SQLite
+  opens the file read-only (a file or directory that cannot be written is no obstacle, and the journal
+  mode is left as it is); PostgreSQL sets `default_transaction_read_only`. A write is
+  `PermissionDenied`, and a `records::Store` opened on it only checks its schema, answering
+  `SchemaLacking` or `SchemaNewer` and making nothing.
+- `Database::read_statement`, which runs one query that writes nothing and answers its column names
+  with its rows (`Answer`), and `Database::compact` (`VACUUM`, and on SQLite emptying the log).
+- SQLite errors: a file that is not a database or is damaged is `InvalidData`, `SQLITE_READONLY` is
+  `PermissionDenied`; PostgreSQL's read-only transaction is `PermissionDenied`.
 - Records: `Filter::contains` and `Filter::suffix` (text, case kept, literal); `Expr::count_values`,
   the count of rows where an expression is not empty; `Vec<Value>` as a row of `select`, one
   `Value` per column, for a query known only at run time; `Step::drop_index`, which drops an index

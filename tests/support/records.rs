@@ -17,6 +17,7 @@ mod index_steps;
 mod indexes;
 mod instants;
 mod queries;
+mod read_only;
 mod revisions;
 mod writes;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
@@ -34,6 +35,8 @@ pub use instants::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use queries::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
+pub use read_only::*;
+#[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use revisions::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use writes::*;
@@ -44,6 +47,8 @@ pub trait Maker {
     fn store(&self, schema: &RecordSchema) -> coqui_db::Result<Store>;
     /// The database at this maker's place, for SQL beside the store.
     fn database(&self) -> coqui_db::Result<coqui_db::Database>;
+    /// The store at this maker's place, opened read-only: it checks `schema` and makes nothing.
+    fn read_only_store(&self, schema: &RecordSchema) -> coqui_db::Result<Store>;
 }
 
 impl Maker for super::Fixture {
@@ -52,6 +57,11 @@ impl Maker for super::Fixture {
     }
     fn database(&self) -> coqui_db::Result<coqui_db::Database> {
         coqui_db::Database::builder(self.location.clone()).open()
+    }
+    fn read_only_store(&self, schema: &RecordSchema) -> coqui_db::Result<Store> {
+        let mut settings = Settings::default();
+        settings.read_only = true;
+        Store::open(self.location.clone(), schema, settings)
     }
 }
 

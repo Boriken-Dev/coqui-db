@@ -21,7 +21,7 @@ pub enum ErrorKind {
     /// The database was busy or locked, a statement or lock wait ran out, or no pooled
     /// connection was free in time.
     TimedOut,
-    /// The role may not do what was asked.
+    /// The role may not do what was asked, or the database was opened read-only.
     PermissionDenied,
     /// A server that cannot be reached for now: an unresolvable or unroutable name, a refused
     /// or dropped connection, a server still starting or full. Trying again may work.
@@ -38,8 +38,8 @@ pub enum ErrorKind {
     SchemaNewer,
     /// The database lacks a column the schema makes its tables with.
     SchemaLacking,
-    /// A value or an answer is not what was expected: a column of another type, a NULL where
-    /// there must be none, text that is not UTF-8.
+    /// A value or an answer is not what was expected: a SQLite file that is not a database or is
+    /// damaged, a column of another type, a NULL where there must be none, text that is not UTF-8.
     InvalidData,
     /// The database rolled the transaction back because it lost to another that holds what it
     /// needs (a deadlock or a serialization failure). Running it again may work.

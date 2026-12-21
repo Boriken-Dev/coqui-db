@@ -31,6 +31,7 @@ on_each_store!(
     a_copy_still_refuses_an_index_made_by_hand,
     a_unique_held_on_other_columns_under_a_declared_name_is_refused,
     oldest_refuses_a_store_kept_below_it,
+    a_read_only_store_only_checks,
     contains_and_suffix_filter_text_by_bytes,
     count_values_counts_the_rows_that_have_a_value,
     rows_of_run_time_width_read_as_values,

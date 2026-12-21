@@ -62,4 +62,4 @@ pub use schema::{Schema, SchemaBuilder, Text};
 pub use settings::Settings;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use transaction::{Access, Isolation, Stats, Transaction};
-pub use value::{Row, Value};
+pub use value::{Answer, Row, Value};

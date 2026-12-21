@@ -104,7 +104,7 @@ impl Store {
     /// [`oldest`](super::RecordSchemaBuilder::oldest) version; what the database fails with
     /// otherwise.
     pub fn with_database(database: Database, schema: &RecordSchema) -> Result<Self> {
-        sql::migrate(&database, schema)?;
+        sql::bring_up(&database, schema)?;
         Ok(Self {
             database,
             schemas: vec![schema.clone()],
@@ -149,7 +149,7 @@ impl Store {
                 )));
             }
         }
-        sql::migrate(&self.database, schema)?;
+        sql::bring_up(&self.database, schema)?;
         match self
             .schemas
             .iter_mut()

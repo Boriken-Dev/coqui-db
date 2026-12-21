@@ -19,7 +19,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::location::Location;
 use crate::settings::Settings;
 use crate::transaction::{Access, Isolation};
-use crate::value::{Row, Value};
+use crate::value::{Answer, Row, Value};
 use block_on::block_on;
 use connection::{Link, Runtime};
 use tls::Roots;
@@ -80,6 +80,12 @@ impl Backend {
         self.link.listen(channels, retry, queued)
     }
 
+    /// `VACUUM` on a connection of its own, outside any transaction.
+    pub(crate) fn compact(&self) -> Result<()> {
+        let client = self.checkout()?;
+        block_on(client.batch_execute("VACUUM")).map_err(error)
+    }
+
     /// A new client in place of `client`, which the server closed.
     pub(crate) fn reconnect(&self, client: &mut tokio_postgres::Client) -> Result<()> {
         *client = self.link.connect()?;
@@ -111,6 +117,34 @@ impl Tx<'_> {
         .iter()
         .map(row)
         .collect()
+    }
+
+    /// One query, with the names of its columns. The server refusing a write in the read-only
+    /// transaction is `Usage`: the statement was not a read.
+    pub(crate) fn answer(&self, sql: &str, params: &[Value]) -> Result<Answer> {
+        let prepared = match self {
+            Self::Transaction(tx) => block_on(tx.prepare(sql)),
+            Self::Lone(client) => block_on(client.prepare(sql)),
+        }
+        .map_err(error)?;
+        let columns = prepared
+            .columns()
+            .iter()
+            .map(|column| column.name().to_owned())
+            .collect();
+        let found = match self {
+            Self::Transaction(tx) => block_on(tx.query(&prepared, &parameters(params))),
+            Self::Lone(client) => block_on(client.query(&prepared, &parameters(params))),
+        }
+        .map_err(|failure| {
+            if failure.code() == Some(&tokio_postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION) {
+                Error::usage("a read statement may not write: this one would change the database")
+            } else {
+                error(failure)
+            }
+        })?;
+        let rows = found.iter().map(row).collect::<Result<Vec<_>>>()?;
+        Ok(Answer { columns, rows })
     }
 
     pub(crate) fn batch(&self, sql: &str) -> Result<()> {
@@ -261,7 +295,12 @@ pub(crate) fn error(error: tokio_postgres::Error) -> Error {
         {
             ErrorKind::TimedOut
         }
-        Some(code) if *code == SqlState::INSUFFICIENT_PRIVILEGE => ErrorKind::PermissionDenied,
+        Some(code)
+            if *code == SqlState::INSUFFICIENT_PRIVILEGE
+                || *code == SqlState::READ_ONLY_SQL_TRANSACTION =>
+        {
+            ErrorKind::PermissionDenied
+        }
         _ if connection_gone(&error) => ErrorKind::ConnectionLost,
         _ => ErrorKind::Other,
     };

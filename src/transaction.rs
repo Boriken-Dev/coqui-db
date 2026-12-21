@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
-use crate::value::{Row, Value};
+use crate::value::{Answer, Row, Value};
 
 /// What a transaction may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl Counters {
         self.transactions.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn statement(&self) {
+    pub(crate) fn statement(&self) {
         self.statements.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -199,6 +199,23 @@ impl Transaction<'_> {
             Inner::Sqlite(transaction) => crate::sqlite::query(transaction, sql, params),
             #[cfg(feature = "postgres")]
             Inner::Postgres(transaction) => transaction.query(sql, params),
+        };
+        self.noted(result)
+    }
+
+    /// Runs one query that writes nothing and returns its column names and rows: what
+    /// [`Database::read_statement`](crate::Database::read_statement) answers.
+    ///
+    /// # Errors
+    ///
+    /// As [`query`](Self::query), and `Usage` for a statement that would write or a second one.
+    pub(crate) fn query_named(&mut self, sql: &str, params: &[Value]) -> Result<Answer> {
+        self.counted()?;
+        let result = match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(transaction) => crate::sqlite::answer(transaction, sql, params),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(transaction) => transaction.answer(sql, params),
         };
         self.noted(result)
     }

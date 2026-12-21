@@ -11,7 +11,8 @@ use core::time::Duration;
 use coqui_builder::{Datum, NonDefault, Shown};
 
 use crate::dialect::Dialect;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
+use crate::lex::Brackets;
 use crate::listen::Listener;
 use crate::location::{Location, TlsMode};
 use crate::schema::Schema;
@@ -145,6 +146,12 @@ impl DatabaseBuilder {
         self.settings
             .sqlite_pragmas
             .insert(name.into(), value.into());
+        self
+    }
+
+    /// Whether the database may only be read; see [`Settings::read_only`]. Default `false`.
+    pub fn read_only(mut self, yes: bool) -> Self {
+        self.settings.read_only = yes;
         self
     }
 
@@ -429,6 +436,82 @@ impl Database {
         self.read_lone(|tx| tx.query(sql, params))
     }
 
+    /// Runs one statement that only reads, such as a person's own query, and answers its column
+    /// names with its rows. `params` are `$1`, `$2`, …; SQLite also takes its own `?`.
+    ///
+    /// The text is one query (`SELECT`, `WITH`, `VALUES` or `EXPLAIN`, and `TABLE` or `SHOW` on
+    /// PostgreSQL), with at most a closing `;`. It runs in a read transaction, as
+    /// [`read`](Self::read) does, so the database itself refuses a change.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for a second statement, for one that does not start as a query (`PRAGMA`,
+    /// `BEGIN`, `ATTACH`, a write), and for one that turns out to write (`WITH x AS (…) DELETE`);
+    /// the database's own otherwise, as [`read`](Self::read).
+    pub fn read_statement(&self, sql: &str, params: &[crate::Value]) -> Result<crate::Answer> {
+        let postgres = self.dialect() == Dialect::Postgres;
+        let brackets = if postgres {
+            Brackets::Plain
+        } else {
+            Brackets::Quote
+        };
+        let shape = crate::lex::shape(sql, brackets);
+        if shape.statements != 1 {
+            return Err(Error::usage(
+                "a read statement is one statement, with at most a closing `;`",
+            ));
+        }
+        let reads = match shape.keyword.as_str() {
+            "SELECT" | "WITH" | "VALUES" | "EXPLAIN" => true,
+            "TABLE" | "SHOW" => postgres,
+            _ => false,
+        };
+        if !reads {
+            return Err(Error::usage(
+                "a read statement starts as a query: SELECT, WITH, VALUES or EXPLAIN (on SQLite \
+                 `pragma_…` functions read what PRAGMA does)",
+            ));
+        }
+        self.read(|tx| tx.query_named(sql, params))
+    }
+
+    /// Gives back the space the database holds and no longer uses. SQLite rebuilds the file
+    /// (`VACUUM`) and then empties the write-ahead log into it (`PRAGMA wal_checkpoint(TRUNCATE)`),
+    /// each outside a transaction; PostgreSQL runs `VACUUM`. It takes the database's lock a
+    /// while: a file of many pages is rewritten.
+    ///
+    /// # Errors
+    ///
+    /// `PermissionDenied` for a database opened read-only, `TimedOut` when another connection
+    /// holds it longer than the busy timeout, the database's own otherwise.
+    pub fn compact(&self) -> Result<()> {
+        self.refuse_write()?;
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(backend) => {
+                self.counters.statement();
+                self.counters.statement();
+                backend.compact()
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(backend) => {
+                self.counters.statement();
+                backend.compact()
+            }
+        }
+    }
+
+    /// `PermissionDenied` for a database opened read-only.
+    fn refuse_write(&self) -> Result<()> {
+        if self.settings.read_only {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the database was opened read-only",
+            ));
+        }
+        Ok(())
+    }
+
     /// Runs `work` in a write transaction: `READ COMMITTED` on PostgreSQL whatever the server's
     /// default, so each statement sees what the last writer committed, and `IMMEDIATE` on
     /// SQLite, so a read-then-write never meets another writer half-way. An `Err` from `work`
@@ -477,6 +560,9 @@ impl Database {
         lone: bool,
         work: impl FnOnce(&mut Transaction<'_>) -> core::result::Result<T, E>,
     ) -> core::result::Result<T, E> {
+        if access == Access::Write {
+            self.refuse_write()?;
+        }
         // A lone statement is not a transaction, whatever the database does for it.
         if !lone {
             self.counters.transaction();

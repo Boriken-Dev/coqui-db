@@ -48,6 +48,57 @@ pub(crate) fn skip(sql: &str, at: usize, brackets: Brackets) -> Option<Skipped> 
     }
 }
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+/// What the text of a statement is made of, read without parsing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shape {
+    /// The first word, in upper case; empty when the text has none.
+    pub(crate) keyword: String,
+    /// How many statements the text holds: runs of code between `;`.
+    pub(crate) statements: usize,
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+/// The first word and the number of statements of `sql`, leaving strings, quoted names and
+/// comments out of both.
+pub(crate) fn shape(sql: &str, brackets: Brackets) -> Shape {
+    let mut keyword = String::new();
+    let mut statements = 0;
+    let mut open = false;
+    let mut index = 0;
+    while index < sql.len() {
+        match skip(sql, index, brackets) {
+            Some(Skipped::Comment(end)) => index = end,
+            Some(Skipped::Quoted(end)) => {
+                open = true;
+                index = end;
+            }
+            None => {
+                let character = sql[index..].chars().next().expect("inside the text");
+                if character == ';' {
+                    statements += usize::from(open);
+                    open = false;
+                } else if !character.is_whitespace() {
+                    if !open && statements == 0 && keyword.is_empty() {
+                        keyword = sql[index..]
+                            .chars()
+                            .take_while(char::is_ascii_alphabetic)
+                            .collect::<String>()
+                            .to_ascii_uppercase();
+                    }
+                    open = true;
+                }
+                index += character.len_utf8();
+            }
+        }
+    }
+    statements += usize::from(open);
+    Shape {
+        keyword,
+        statements,
+    }
+}
+
 /// The byte after the quote that closes the one at `at`, a doubled quote being a literal one.
 fn closing(bytes: &[u8], at: usize, quote: u8) -> usize {
     let mut index = at + 1;
@@ -140,5 +191,23 @@ mod tests {
             end_of("/* open", Brackets::Plain),
             Some(Skipped::Comment(7))
         );
+    }
+
+    #[test]
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    fn the_first_word_and_the_statements_leave_out_text_and_comments() {
+        let one = shape(
+            "  /* c */ select ';' , \"a;b\" -- x;\n FROM t ;  -- end",
+            Brackets::Plain,
+        );
+        assert_eq!((one.keyword.as_str(), one.statements), ("SELECT", 1));
+        let two = shape("SELECT 1; SELECT 2", Brackets::Plain);
+        assert_eq!(two.statements, 2);
+        let none = shape(" ; -- nothing ", Brackets::Plain);
+        assert_eq!((none.keyword.as_str(), none.statements), ("", 0));
+        let body = shape("SELECT $$a;b$$, $1", Brackets::Plain);
+        assert_eq!(body.statements, 1);
+        let bracket = shape("SELECT [a;b] FROM t", Brackets::Quote);
+        assert_eq!(bracket.statements, 1);
     }
 }

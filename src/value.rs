@@ -115,6 +115,17 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
+/// What a statement answered: the names of its columns and its rows.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Answer {
+    /// The name of each column, in order, as the database gives it (the alias of `AS`); present
+    /// when no row came back.
+    pub columns: Vec<String>,
+    /// The rows, each of one value per column.
+    pub rows: Vec<Row>,
+}
+
 /// One result row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row(Vec<Value>);
