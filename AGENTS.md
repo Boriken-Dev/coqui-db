@@ -66,6 +66,7 @@ impl Database {
     pub fn write<T, E: From<Error>>(&self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn transaction(&self, access: Access) -> TransactionBuilder<'_>;   // .isolation(Isolation).run(work)
     pub fn listen(&self, channels: &[&str]) -> Result<Listener>;           // PostgreSQL; Unsupported on SQLite
+    pub fn listens(&self) -> bool;                                         // whether listen and notify work: PostgreSQL
 }
 ```
 
@@ -321,7 +322,7 @@ does the work). Once another holder has taken the row, `renew` is 0 and `holds` 
 
 ```rust
 impl Dialect { pub fn supports_listen(self) -> bool; }   // PostgreSQL true, SQLite and Files false
-impl Database { pub fn listen(&self, channels: &[&str]) -> Result<Listener>; }
+impl Database { pub fn listen(&self, channels: &[&str]) -> Result<Listener>; pub fn listens(&self) -> bool; }
 impl Transaction<'_> { pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()>; }
 pub struct Listener;   // Debug, Send; #[must_use]; dropping it ends its connection
 impl Listener {
@@ -332,6 +333,9 @@ impl Listener {
 #[non_exhaustive] pub struct Notification { pub channel: String, pub payload: String, pub process_id: i32 }
 ```
 
+`Database::listens()` says whether `listen` and `notify` work on the database without naming its
+dialect (`Dialect::supports_listen` of its dialect): true on PostgreSQL, false on SQLite. A records
+store has the same in `Store::listens`, `Store::listen` and `RecordTx::notify` (Records, below).
 `listen` opens a connection of its own on the database's runtime (it takes no slot of the pool), issues
 `LISTEN` for each channel and returns once the server has answered. A channel is an identifier of at
 most 63 bytes (`Usage` otherwise, as is no channel), and its case is kept. `notify` runs
@@ -482,6 +486,8 @@ impl Store {
     pub fn retire(&self, name: &str, rows: Retire) -> Result<Vec<Retired>>;   // drops a schema's tables and bookkeeping
     pub fn database(&self) -> Option<&Database>;
     pub fn schema(&self) -> &RecordSchema;   // the one opened with, at its current version
+    pub fn listens(&self) -> bool;           // whether listen and RecordTx::notify work: PostgreSQL
+    pub fn listen(&self, channels: &[&str]) -> Result<Listener>;   // Database::listen on the store's database
     pub fn read<T, E: From<Error>>(&self, work: impl FnOnce(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn write<T, E: From<Error>>(&self, work: impl FnMut(&mut RecordTx<'_>) -> Result<T, E>) -> Result<T, E>;   // runs again when Contended
 }
@@ -516,6 +522,7 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn counter_of(&mut self, tables: &[&dyn AnyTable]) -> Result<i64>;   // the sum, one statement
     pub fn now(&mut self) -> Result<Timestamp>;   // the database's clock: Transaction::now's one instant per transaction
     pub fn sql<T>(&mut self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T>) -> Result<T>;   // SQL in this transaction
+    pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()>;   // delivered once, at commit; no record write
 }
 #[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
 pub trait Cell {}    // sealed: i64, f64, bool, String, Vec<u8>, guatiao Timestamp, Value, Option<C: Cell>
@@ -697,8 +704,8 @@ record write to a table it did not hold is `Usage` naming the table and the tabl
 built with `require_hold()` refuses a record write to its tables without a prior `hold` (`Usage`,
 `table t is written, and this transaction holds []`, nothing sent): the twelve writes (`insert`,
 `insert_at`, `insert_assigned`, `put`, `put_at`, `update_if`, `delete`, `delete_where`,
-`delete_all`, `update_where`, `increment`, `take`). `RecordTx::sql` is never refused and never
-counts as a record write, before or after a `hold`. A transaction writing tables of a
+`delete_all`, `update_where`, `increment`, `take`). `RecordTx::sql` and `RecordTx::notify` are never
+refused and never count as a record write, before or after a `hold`. A transaction writing tables of a
 `require_hold` schema and of an attached one without it holds them all, before its first read.
 Read `now()` after `hold`: an instant read before the wait judges expiry by a stale clock. Holding
 everything first is what makes check-then-write safe across connections (a count against a cap, an
@@ -901,6 +908,13 @@ tables included, and sees this transaction's writes; it may write tables of its 
 write a record table's rows (a row it writes keeps the revision it gives, 0 when left out, and no
 counter moves, so the store does not see the change), nor alter or drop a record table,
 `coqui_db_schema` or `coqui_db_revisions`.
+
+`RecordTx::notify(channel, payload)` is `Transaction::notify` in the transaction the records are
+written in: delivered to the store's listeners (`Store::listen`, on any handle of the database) when
+it commits, never when it rolls back. In a `Store::write` that runs its work again after `Contended`,
+the failed run is rolled back with its notifications, so only the run that commits delivers: once.
+It is `Unsupported` where `Store::listens` is false (SQLite), and `Usage` in a read, for a channel that
+is not an identifier of at most 63 bytes, or for a payload of 8000 bytes or more.
 
 `RecordTx::within(tx, store)` makes the record operations of `store` over a transaction the caller
 began on the store's own handle (`store.database()`, through `Database::write` or `read`), so code

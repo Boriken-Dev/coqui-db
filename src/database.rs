@@ -335,6 +335,13 @@ impl Database {
         non_defaults(&self.location, &self.settings)
     }
 
+    /// Whether [`listen`](Self::listen) and [`Transaction::notify`] work on this database: true
+    /// on PostgreSQL, false on SQLite, which one process holds.
+    #[must_use]
+    pub fn listens(&self) -> bool {
+        self.dialect().supports_listen()
+    }
+
     /// What this handle has asked of its database so far.
     #[must_use]
     pub fn stats(&self) -> Stats {

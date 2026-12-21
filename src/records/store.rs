@@ -25,6 +25,7 @@ use super::table::{ColumnKind, Def, Table};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
+use crate::listen::Listener;
 use crate::location::Location;
 use crate::settings::Settings;
 use crate::transaction::Transaction;
@@ -195,6 +196,24 @@ impl Store {
     #[must_use]
     pub fn schema(&self) -> &RecordSchema {
         &self.schemas[0]
+    }
+
+    /// Whether [`listen`](Self::listen) and [`RecordTx::notify`] work on this store: true on
+    /// PostgreSQL, false on SQLite.
+    #[must_use]
+    pub fn listens(&self) -> bool {
+        self.database.listens()
+    }
+
+    /// A [`Listener`] on `channels`, as [`Database::listen`] makes one on the store's database:
+    /// it hears what [`RecordTx::notify`] sends once its transaction commits.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` where [`listens`](Self::listens) is false; what [`Database::listen`] fails
+    /// with otherwise.
+    pub fn listen(&self, channels: &[&str]) -> Result<Listener> {
+        self.database.listen(channels)
     }
 
     /// Runs `work` in a transaction that writes nothing: it sees one snapshot.
@@ -1106,6 +1125,23 @@ impl<'a> RecordTx<'a> {
             ))
         });
         self.exec.sql.note(answer)
+    }
+
+    /// Sends `payload` to the listeners of `channel` ([`Store::listen`]) once this transaction
+    /// commits, and to none if it rolls back, as [`Transaction::notify`] does.
+    ///
+    /// In a [`Store::write`] that runs its work again after `Contended`, the run that failed is
+    /// rolled back with its notifications, so only the run that commits delivers: once. It is
+    /// not a record write: allowed before or after a [`hold`](Self::hold), and never refused by
+    /// [`require_hold`](super::RecordSchemaBuilder::require_hold).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` where [`Store::listens`] is false (SQLite). `Usage` in a read transaction,
+    /// for a channel that is not an identifier of at most 63 bytes, or for a payload of 8000
+    /// bytes or more, before anything is sent; the database's own otherwise.
+    pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()> {
+        self.sql(|tx| tx.notify(channel, payload))
     }
 
     /// The store's clock, the database's own, as a [`Timestamp`](guatiao::Timestamp): the type an

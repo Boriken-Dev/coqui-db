@@ -173,6 +173,7 @@ pub fn coqui_db::records::RecordTx<'a>::increment<T: guatiao::value::visit::Walk
 pub fn coqui_db::records::RecordTx<'a>::insert<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::insert_assigned<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<coqui_db::records::Assigned>
 pub fn coqui_db::records::RecordTx<'a>::insert_at<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], &T) -> coqui_db::Result<i64>
+pub fn coqui_db::records::RecordTx<'a>::notify(&mut self, &str, &str) -> coqui_db::Result<()>
 pub fn coqui_db::records::RecordTx<'a>::now(&mut self) -> coqui_db::Result<guatiao::value::time::timestamp::Timestamp>
 pub fn coqui_db::records::RecordTx<'a>::put<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::put_at<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], &T) -> coqui_db::Result<i64>
@@ -206,6 +207,8 @@ pub struct coqui_db::records::Store
 impl coqui_db::records::Store
 pub fn coqui_db::records::Store::attach(&mut self, &coqui_db::records::RecordSchema) -> coqui_db::Result<()>
 pub fn coqui_db::records::Store::database(&self) -> core::option::Option<&coqui_db::Database>
+pub fn coqui_db::records::Store::listen(&self, &[&str]) -> coqui_db::Result<coqui_db::Listener>
+pub fn coqui_db::records::Store::listens(&self) -> bool
 pub fn coqui_db::records::Store::open(coqui_db::location::Location, &coqui_db::records::RecordSchema, coqui_db::Settings) -> coqui_db::Result<Self>
 pub fn coqui_db::records::Store::read<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_db::records::RecordTx<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>
 pub fn coqui_db::records::Store::retire(&self, &str, coqui_db::records::Retire) -> coqui_db::Result<alloc::vec::Vec<coqui_db::records::Retired>>
@@ -385,6 +388,7 @@ impl coqui_db::Database
 pub fn coqui_db::Database::builder(coqui_db::location::Location) -> coqui_db::DatabaseBuilder
 pub fn coqui_db::Database::dialect(&self) -> coqui_db::Dialect
 pub fn coqui_db::Database::listen(&self, &[&str]) -> coqui_db::Result<coqui_db::Listener>
+pub fn coqui_db::Database::listens(&self) -> bool
 pub fn coqui_db::Database::location(&self) -> &coqui_db::location::Location
 pub fn coqui_db::Database::non_defaults(&self) -> alloc::vec::Vec<coqui_builder::non_default::NonDefault>
 pub fn coqui_db::Database::read<T, E: core::convert::From<coqui_db::Error>>(&self, impl core::ops::function::FnOnce(&mut coqui_db::Transaction<'_>) -> core::result::Result<T, E>) -> core::result::Result<T, E>

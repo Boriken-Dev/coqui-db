@@ -183,6 +183,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   GIN, GiST or hash index. `TextSearch::Words` answers alike on both stores. `replacing` lets such a
   step take over an identical PostgreSQL index (renamed, its OID kept) or drop what it replaces:
   an index, an FTS5 or R*Tree table, a view, a trigger, a generated column.
+- `Database::listens` says whether `listen` and `notify` work on the database (PostgreSQL), without
+  naming its dialect; `records::Store::listens` and `Store::listen` say and do the same for a
+  store, and `RecordTx::notify` sends a notification from a record transaction: delivered once at
+  commit, never after a rollback, and only by the run that commits when `Store::write` runs its
+  work again after `Contended`. It is no record write: `require_hold` never refuses it.
 
 ### Changed
 
