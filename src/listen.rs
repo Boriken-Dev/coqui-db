@@ -193,7 +193,9 @@ impl Listener {
         Self { events, task }
     }
 
-    /// The next event, waiting up to `timeout` for one: `None` when none came.
+    /// The next event, waiting up to `timeout` for one: `None` when none came. It blocks the
+    /// thread while it waits: from async code, call it on a blocking thread (such as tokio's
+    /// `spawn_blocking`).
     ///
     /// # Errors
     ///

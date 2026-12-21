@@ -1133,7 +1133,8 @@ impl<'a> RecordTx<'a> {
     /// commits, and to none if it rolls back, as [`Transaction::notify`] does.
     ///
     /// In a [`Store::write`] that runs its work again after `Contended`, the run that failed is
-    /// rolled back with its notifications, so only the run that commits delivers: once. It is
+    /// rolled back with its notifications, so only the run that commits delivers: once. Identical
+    /// notifications (same channel and payload) in one transaction arrive as one. It is
     /// not a record write: allowed before or after a [`hold`](Self::hold), and never refused by
     /// [`require_hold`](super::RecordSchemaBuilder::require_hold).
     ///

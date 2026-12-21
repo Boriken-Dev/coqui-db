@@ -355,7 +355,8 @@ impl Database {
     /// [`listen_retry`](DatabaseBuilder::listen_retry); anything sent while it was down is lost. At most
     /// [`listen_queue`](DatabaseBuilder::listen_queue) events wait to be read: past that the queue
     /// is dropped and one [`Event::Lagged`](crate::Event::Lagged) delivered, which means the same as
-    /// `Reconnected`: read the state again.
+    /// `Reconnected`: read the state again. Make the listener before reading the state it
+    /// watches: a change between the read and the listener's start is otherwise missed.
     ///
     /// # Errors
     ///
