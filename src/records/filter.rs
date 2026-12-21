@@ -39,6 +39,8 @@ pub(crate) enum Node {
     IsNull(String),
     NotNull(String),
     Prefix(String, String),
+    Contains(String, String),
+    Suffix(String, String),
     InSelect(String, String, Vec<Value>),
     /// Columns compared with the rows a query answers, as a row when there are several.
     InQuery(Vec<String>, Box<Query>),
@@ -175,6 +177,20 @@ impl Filter {
     /// Rows whose text `column` starts with `prefix`, compared by bytes, case and all.
     pub fn prefix(column: &str, prefix: &str) -> Self {
         Self(Node::Prefix(column.to_owned(), prefix.to_owned()))
+    }
+
+    /// Rows whose text `column` holds `needle` anywhere, compared by bytes, case and all.
+    ///
+    /// An empty `needle` answers every row whose `column` is not empty.
+    pub fn contains(column: &str, needle: &str) -> Self {
+        Self(Node::Contains(column.to_owned(), needle.to_owned()))
+    }
+
+    /// Rows whose text `column` ends with `suffix`, compared by bytes, case and all.
+    ///
+    /// An empty `suffix` answers every row whose `column` is not empty.
+    pub fn suffix(column: &str, suffix: &str) -> Self {
+        Self(Node::Suffix(column.to_owned(), suffix.to_owned()))
     }
 
     /// Rows whose `column` is one of the values `query` answers, read by the database in the
@@ -359,7 +375,9 @@ pub(crate) fn named_columns(node: &Node) -> Vec<String> {
             | Node::In(column, _)
             | Node::IsNull(column)
             | Node::NotNull(column)
-            | Node::Prefix(column, _) => {
+            | Node::Prefix(column, _)
+            | Node::Contains(column, _)
+            | Node::Suffix(column, _) => {
                 if !found.contains(column) {
                     found.push(column.clone());
                 }
@@ -408,13 +426,20 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>, negated: bool) -> Res
                 .try_for_each(|value| check_value(def, column, value))
         }
         Node::IsNull(column) | Node::NotNull(column) => column_kind(def, column).map(|_| ()),
-        Node::Prefix(column, _) => match column_kind(def, column)? {
-            ColumnKind::Text => Ok(()),
-            _ => Err(Error::usage(format!(
-                "table {}: a prefix is of a text column, and {column} is not one",
-                def.name
-            ))),
-        },
+        Node::Prefix(column, _) | Node::Contains(column, _) | Node::Suffix(column, _) => {
+            let what = match node {
+                Node::Prefix(..) => "a prefix",
+                Node::Contains(..) => "contains",
+                _ => "a suffix",
+            };
+            match column_kind(def, column)? {
+                ColumnKind::Text => Ok(()),
+                _ => Err(Error::usage(format!(
+                    "table {}: {what} is of a text column, and {column} is not one",
+                    def.name
+                ))),
+            }
+        }
         Node::InSelect(column, select, params) => {
             match column_kind(def, column)? {
                 ColumnKind::Nested => {

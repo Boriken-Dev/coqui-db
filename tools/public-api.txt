@@ -71,6 +71,7 @@ pub fn coqui_db::records::Expr::coalesce(self, coqui_db::records::Expr) -> Self
 pub fn coqui_db::records::Expr::column(&str) -> Self
 pub fn coqui_db::records::Expr::count() -> Self
 pub fn coqui_db::records::Expr::count_distinct(coqui_db::records::Expr) -> Self
+pub fn coqui_db::records::Expr::count_values(coqui_db::records::Expr) -> Self
 pub fn coqui_db::records::Expr::div(self, coqui_db::records::Expr) -> Self
 pub fn coqui_db::records::Expr::duration(core::time::Duration) -> Self
 pub fn coqui_db::records::Expr::eq(self, coqui_db::records::Expr) -> coqui_db::records::Filter
@@ -96,6 +97,7 @@ impl coqui_db::records::Filter
 pub fn coqui_db::records::Filter::all() -> Self
 pub fn coqui_db::records::Filter::and(self, coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Filter::at_or_past(&coqui_db::records::Order, &[coqui_db::Value]) -> Self
+pub fn coqui_db::records::Filter::contains(&str, &str) -> Self
 pub fn coqui_db::records::Filter::eq(&str, impl core::convert::Into<coqui_db::Value>) -> Self
 pub fn coqui_db::records::Filter::ge(&str, impl core::convert::Into<coqui_db::Value>) -> Self
 pub fn coqui_db::records::Filter::gt(&str, impl core::convert::Into<coqui_db::Value>) -> Self
@@ -113,6 +115,7 @@ pub fn coqui_db::records::Filter::not_null(&str) -> Self
 pub fn coqui_db::records::Filter::or(self, coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Filter::past(&coqui_db::records::Order, &[coqui_db::Value]) -> Self
 pub fn coqui_db::records::Filter::prefix(&str, &str) -> Self
+pub fn coqui_db::records::Filter::suffix(&str, &str) -> Self
 pub fn coqui_db::records::Filter::tuple_in_query(&[&str], coqui_db::records::Query) -> Self
 pub fn coqui_db::records::Filter::within(coqui_db::records::Area) -> Self
 impl core::default::Default for coqui_db::records::Filter
@@ -269,6 +272,7 @@ impl coqui_db::records::Cell for guatiao::value::time::timestamp::Timestamp
 impl coqui_db::records::Cell for i64
 impl<C: coqui_db::records::Cell> coqui_db::records::Cell for core::option::Option<C>
 pub trait coqui_db::records::Cells: coqui_db::records::cell::sealed::Cells
+impl coqui_db::records::Cells for alloc::vec::Vec<coqui_db::Value>
 impl<A: coqui_db::records::Cell, B: coqui_db::records::Cell, C: coqui_db::records::Cell, D: coqui_db::records::Cell, E: coqui_db::records::Cell, F: coqui_db::records::Cell, G: coqui_db::records::Cell, H: coqui_db::records::Cell, I: coqui_db::records::Cell, J: coqui_db::records::Cell, K: coqui_db::records::Cell, L: coqui_db::records::Cell> coqui_db::records::Cells for (A, B, C, D, E, F, G, H, I, J, K, L)
 impl<A: coqui_db::records::Cell, B: coqui_db::records::Cell, C: coqui_db::records::Cell, D: coqui_db::records::Cell, E: coqui_db::records::Cell, F: coqui_db::records::Cell, G: coqui_db::records::Cell, H: coqui_db::records::Cell, I: coqui_db::records::Cell, J: coqui_db::records::Cell, K: coqui_db::records::Cell> coqui_db::records::Cells for (A, B, C, D, E, F, G, H, I, J, K)
 impl<A: coqui_db::records::Cell, B: coqui_db::records::Cell, C: coqui_db::records::Cell, D: coqui_db::records::Cell, E: coqui_db::records::Cell, F: coqui_db::records::Cell, G: coqui_db::records::Cell, H: coqui_db::records::Cell, I: coqui_db::records::Cell, J: coqui_db::records::Cell> coqui_db::records::Cells for (A, B, C, D, E, F, G, H, I, J)

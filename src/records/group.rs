@@ -591,6 +591,8 @@ fn ungrouped_node(node: &Node, answer: &Def, def: &Def) -> Result<()> {
         | Node::IsNull(column)
         | Node::NotNull(column)
         | Node::Prefix(column, _)
+        | Node::Contains(column, _)
+        | Node::Suffix(column, _)
         | Node::Matches(column, _)
         | Node::InSelect(column, ..) => ungrouped_name(column, answer, def),
         Node::Area(..) => Err(refused(
@@ -697,7 +699,10 @@ impl Lifted {
     /// Whether the aggregate may be empty: every one but a count over no row of a query
     /// with no grouping, or over rows whose values are all empty.
     fn nullable(&self, rows: &Def, grouped: bool) -> Result<bool> {
-        if matches!(self.aggregate, Aggregate::Count | Aggregate::CountDistinct) {
+        if matches!(
+            self.aggregate,
+            Aggregate::Count | Aggregate::CountDistinct | Aggregate::CountValues
+        ) {
             return Ok(false);
         }
         let of_nullable = match &self.of {
@@ -718,7 +723,7 @@ fn aggregate_kind(rows: &Def, aggregate: Aggregate, of: Option<&Term>) -> Result
     let kind = lowered.kind();
     let refuse = |why: &str| Err(refused(rows, format!("{name} {why}, not {kind:?}")));
     match aggregate {
-        Aggregate::Count | Aggregate::CountDistinct => Ok(ColumnKind::Int),
+        Aggregate::Count | Aggregate::CountDistinct | Aggregate::CountValues => Ok(ColumnKind::Int),
         Aggregate::Min | Aggregate::Max => match kind {
             Kind::Bool => refuse("takes a value with an order"),
             Kind::Instant => Ok(match lowered {

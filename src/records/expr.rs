@@ -78,6 +78,7 @@ pub(crate) enum Term {
 pub(crate) enum Aggregate {
     Count,
     CountDistinct,
+    CountValues,
     Min,
     Max,
     Avg,
@@ -90,6 +91,7 @@ impl Aggregate {
         match self {
             Self::Count => "count",
             Self::CountDistinct => "count_distinct",
+            Self::CountValues => "count_values",
             Self::Min => "min",
             Self::Max => "max",
             Self::Avg => "avg",
@@ -273,6 +275,12 @@ impl Expr {
     /// integer, never empty.
     pub fn count_distinct(of: Expr) -> Self {
         Self::aggregate(Aggregate::CountDistinct, Some(of))
+    }
+
+    /// How many of a group's rows have a value of `of`, that is, `of` not empty: an integer,
+    /// never empty. It stands where [`count`](Self::count) does.
+    pub fn count_values(of: Expr) -> Self {
+        Self::aggregate(Aggregate::CountValues, Some(of))
     }
 
     /// The least value of `of` over a group's rows, empty values left out, in the order

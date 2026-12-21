@@ -1292,6 +1292,27 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope
                 _ => format!("substr({}, 1, length({at})) = {at}", quote(column)),
             }
         }
+        // An empty needle is every row that has a value; SQLite's `substr(c, -0)` would read the
+        // whole text, so the case is written out.
+        Node::Contains(column, needle) | Node::Suffix(column, needle) if needle.is_empty() => {
+            format!("{} IS NOT NULL", quote(column))
+        }
+        Node::Contains(column, needle) => {
+            let at = place.put(&Value::from(needle.as_str()), ColumnKind::Text, dialect);
+            match dialect {
+                Dialect::Postgres => format!("strpos({}, {at}) > 0", quote(column)),
+                _ => format!("instr({}, {at}) > 0", quote(column)),
+            }
+        }
+        Node::Suffix(column, suffix) => {
+            let at = place.put(&Value::from(suffix.as_str()), ColumnKind::Text, dialect);
+            match dialect {
+                Dialect::Postgres => {
+                    format!("right({}, char_length({at})) = {at}", quote(column))
+                }
+                _ => format!("substr({}, -length({at})) = {at}", quote(column)),
+            }
+        }
         Node::InSelect(column, select, given) => {
             // Refused in an index, the one place values are written, and by the filter's check
             // when outside what a clause of this store takes.

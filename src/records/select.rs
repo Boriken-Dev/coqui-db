@@ -467,6 +467,7 @@ fn lifted(lift: &Lifted, rows: &Def, dialect: Dialect, params: &mut Vec<Param>) 
     let sql = match lift.aggregate {
         Aggregate::Count => "count(*)".to_owned(),
         Aggregate::CountDistinct => format!("count(DISTINCT {})", value(&mut render)),
+        Aggregate::CountValues => format!("count({})", value(&mut render)),
         Aggregate::Min | Aggregate::Max => {
             let function = lift.aggregate.name();
             let extreme = format!("{function}({})", value(&mut render));

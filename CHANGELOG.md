@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Records: `Filter::contains` and `Filter::suffix` (text, case kept, literal); `Expr::count_values`,
+  the count of rows where an expression is not empty; and `Vec<Value>` as a row of `select`, one
+  `Value` per column, for a query known only at run time.
+
 - Records (`records`): a `Table` of a Rust type deriving guatiao's `ToValue`, `FromValue` and
   `Schema`, or of a schema known at run time with rows as `guatiao::Value`, whose columns come
   from the schema (a nested field is one bytes column in guatiao's wire encoding), with key columns

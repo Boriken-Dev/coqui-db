@@ -28,8 +28,8 @@ mod sealed {
 
     /// What [`Cells`](super::Cells) asks of a type.
     pub trait Cells: Sized {
-        /// How many columns it reads.
-        fn width() -> usize;
+        /// How many columns it reads, or `None` when it reads as many as the query answers.
+        fn width() -> Option<usize>;
         /// Whether a column of `kind` reads into its cell at `index`.
         fn takes(index: usize, kind: ColumnKind) -> bool;
         /// It from a row's values, one per column, in order.
@@ -43,7 +43,9 @@ mod sealed {
 /// for a column that may be empty.
 pub trait Cell: sealed::Cell {}
 
-/// A row of a query's answer: a tuple of one to twelve [`Cell`]s, one per column in order.
+/// A row of a query's answer: a tuple of one to twelve [`Cell`]s, one per column in order, or a
+/// `Vec<Value>` of one [`Value`] per column, for a query whose columns are known only at run
+/// time.
 pub trait Cells: sealed::Cells {}
 
 fn wrong(what: &str) -> Error {
@@ -133,11 +135,24 @@ impl<C: Cell> sealed::Cell for Option<C> {
 }
 impl<C: Cell> Cell for Option<C> {}
 
+impl sealed::Cells for Vec<Value> {
+    fn width() -> Option<usize> {
+        None
+    }
+    fn takes(_: usize, _: ColumnKind) -> bool {
+        true
+    }
+    fn read(values: Vec<Value>) -> Result<Self> {
+        Ok(values)
+    }
+}
+impl Cells for Vec<Value> {}
+
 macro_rules! cells {
     ($width:literal; $($name:ident $index:tt),+) => {
         impl<$($name: Cell),+> sealed::Cells for ($($name,)+) {
-            fn width() -> usize {
-                $width
+            fn width() -> Option<usize> {
+                Some($width)
             }
             fn takes(index: usize, kind: ColumnKind) -> bool {
                 match index {
@@ -169,11 +184,12 @@ cells!(12; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
 
 /// Refuses `R` for a query answering `outputs`, before anything is sent.
 pub(crate) fn fits<R: Cells>(outputs: &[Output]) -> Result<()> {
-    if R::width() != outputs.len() {
+    if let Some(width) = R::width()
+        && width != outputs.len()
+    {
         return Err(Error::usage(format!(
-            "a query answers {} columns, and its rows are read into a tuple of {}",
-            outputs.len(),
-            R::width()
+            "a query answers {} columns, and its rows are read into a tuple of {width}",
+            outputs.len()
         )));
     }
     for (index, output) in outputs.iter().enumerate() {

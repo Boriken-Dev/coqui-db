@@ -452,6 +452,8 @@ impl Filter {
     pub fn in_list<V: Into<Value>>(column: &str, values: impl IntoIterator<Item = V>) -> Filter;
     pub fn is_null(column: &str) -> Filter;  pub fn not_null(column: &str) -> Filter;
     pub fn prefix(column: &str, prefix: &str) -> Filter;           // text, case kept
+    pub fn contains(column: &str, needle: &str) -> Filter;         // text, case kept, literal; empty = every row with a value
+    pub fn suffix(column: &str, suffix: &str) -> Filter;           // text, case kept, literal; empty = every row with a value
     pub fn in_query(column: &str, query: Query) -> Filter;         // column IN (query), read by the database
     pub fn tuple_in_query(columns: &[&str], query: Query) -> Filter;   // (a, b) IN (query)
     pub fn past(order: &Order, cursor: &[Value]) -> Filter;        // keyset: strictly after the cursor in `order`
@@ -472,6 +474,7 @@ impl Expr {
     pub fn floor(self) -> Expr;  pub fn least(self, other: Expr) -> Expr;  pub fn byte_length(self) -> Expr;
     pub fn named(self, name: &str) -> Expr;   // its name in Query::select, an order and group_by
     pub fn count() -> Expr;  pub fn count_distinct(of: Expr) -> Expr;   // aggregates: select, having, a grouped order
+    pub fn count_values(of: Expr) -> Expr;   // rows where `of` is not empty; where count() is
     pub fn min(of: Expr) -> Expr;  pub fn max(of: Expr) -> Expr;  pub fn avg(of: Expr) -> Expr;  pub fn sum(of: Expr) -> Expr;
     pub fn running_sum(column: &str, order: &Order) -> Expr;   // select and having of a query not grouped
     pub fn eq(self, other: Expr) -> Filter;   // also ne, lt, le, gt, ge: a Filter comparing two expressions
@@ -545,7 +548,7 @@ impl<'a> RecordTx<'a> {   // Debug
 }
 #[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
 pub trait Cell {}    // sealed: i64, f64, bool, String, Vec<u8>, guatiao Timestamp, Value, Option<C: Cell>
-pub trait Cells {}   // sealed: a tuple of 1 to 12 cells
+pub trait Cells {}   // sealed: a tuple of 1 to 12 cells, or Vec<Value>: one Value per column of the query, any width
 #[non_exhaustive] pub struct Assigned { pub key: i64, pub revision: i64 }   // Debug, Clone, Copy, PartialEq, Eq
 ```
 
@@ -782,7 +785,9 @@ SQLite admits one writer at a time and never deadlocks.
 
 Filters and orders name the table's columns or `REVISION` and are checked before anything is sent
 (`Usage`): an unknown column, a value of another kind, `Null` as a value, a nested column anywhere
-but `is_null`, `prefix` on a column that is not text. `Bool` compares as 0 and 1; `Real` takes an
+but `is_null`, `prefix`, `contains` or `suffix` on a column that is not text. `contains` and `suffix`
+are literal (no `%` or `_` wildcard) and keep case, like `prefix`; an empty needle matches every row
+whose column is not empty. `Bool` compares as 0 and 1; `Real` takes an
 `Int` too. An instant takes a guatiao `Timestamp` or RFC 3339 text, as above. An empty `in_list`
 matches nothing. `ne` and the comparisons skip empty columns; `not` answers every row its filter
 does not, so `Filter::eq("c", 1).not()` keeps the rows whose `c` is empty (`(f) IS NOT TRUE`);
@@ -832,7 +837,7 @@ in `filter`, inside another, or in a query's order that is not grouped. With agg
 `group_by`, every row is one group, answered once even over no row. `having` filters the groups. Its
 order names what it answers, grouping names or aggregates, and adds the grouping names it leaves out
 (ascending), so ties sort alike on both stores; with no order it is by the grouping. Aggregates:
-`count()` and `count_distinct(e)` are integers, never empty; `min`/`max` take any kind but a boolean,
+`count()`, `count_distinct(e)` and `count_values(e)` (rows where `e` is not empty) are integers, never empty; `min`/`max` take any kind but a boolean,
 text and bytes by their bytes, an instant to the nanosecond (a `TimeSpec`'s seconds and nanoseconds
 compared together; a native `Timestamp`'s microseconds); `avg` is a number of numbers (an instant is
 `Usage`; of numbers that are not integers the stores may differ in the last bit); `sum` is an

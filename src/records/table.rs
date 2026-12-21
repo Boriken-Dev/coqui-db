@@ -1075,7 +1075,9 @@ fn fixed(node: &Node) -> core::result::Result<(), String> {
         Node::Not(inner) => fixed(inner),
         Node::Compare(_, _, value) => writable(value),
         Node::In(_, values) => values.iter().try_for_each(writable),
-        Node::Prefix(_, prefix) => writable(&Value::from(prefix.as_str())),
+        Node::Prefix(_, text) | Node::Contains(_, text) | Node::Suffix(_, text) => {
+            writable(&Value::from(text.as_str()))
+        }
         Node::And(left, right) | Node::Or(left, right) => {
             fixed(left)?;
             fixed(right)
