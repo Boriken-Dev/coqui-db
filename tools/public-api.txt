@@ -8,9 +8,13 @@ pub struct coqui_db::location::Location
 impl coqui_db::location::Location
 pub fn coqui_db::location::Location::as_str(&self) -> &str
 pub fn coqui_db::location::Location::dialect(&self) -> coqui_db::Dialect
+pub fn coqui_db::location::Location::file(&std::path::Path) -> Self
+pub fn coqui_db::location::Location::file_path(&self) -> core::option::Option<&std::path::Path>
 pub fn coqui_db::location::Location::files_path(&self) -> core::option::Option<&str>
+pub fn coqui_db::location::Location::memory() -> Self
 pub fn coqui_db::location::Location::parse(&str) -> coqui_db::Result<Self>
 pub fn coqui_db::location::Location::redacted(&self) -> alloc::string::String
+pub fn coqui_db::location::Location::relative_to(&self, &std::path::Path) -> Self
 pub fn coqui_db::location::Location::sqlite_path(&self) -> core::option::Option<&str>
 pub fn coqui_db::location::Location::tls_mode(&self) -> coqui_db::location::TlsMode
 impl core::fmt::Debug for coqui_db::location::Location
@@ -458,9 +462,13 @@ pub struct coqui_db::Location
 impl coqui_db::location::Location
 pub fn coqui_db::location::Location::as_str(&self) -> &str
 pub fn coqui_db::location::Location::dialect(&self) -> coqui_db::Dialect
+pub fn coqui_db::location::Location::file(&std::path::Path) -> Self
+pub fn coqui_db::location::Location::file_path(&self) -> core::option::Option<&std::path::Path>
 pub fn coqui_db::location::Location::files_path(&self) -> core::option::Option<&str>
+pub fn coqui_db::location::Location::memory() -> Self
 pub fn coqui_db::location::Location::parse(&str) -> coqui_db::Result<Self>
 pub fn coqui_db::location::Location::redacted(&self) -> alloc::string::String
+pub fn coqui_db::location::Location::relative_to(&self, &std::path::Path) -> Self
 pub fn coqui_db::location::Location::sqlite_path(&self) -> core::option::Option<&str>
 pub fn coqui_db::location::Location::tls_mode(&self) -> coqui_db::location::TlsMode
 impl core::fmt::Debug for coqui_db::location::Location

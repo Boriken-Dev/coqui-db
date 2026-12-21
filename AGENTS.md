@@ -9,6 +9,7 @@ package and is self-contained. Development documentation lives with the source a
 | --- | --- | --- |
 | `sqlite` | `Database` and its transactions on SQLite (`rusqlite`, bundled; needs a C compiler) | no |
 | `postgres` | `Database` on PostgreSQL (`tokio-postgres`, `tokio-rustls`, `rustls` with ring, `rustls-native-certs`, `tokio`), and the `tls` module | no |
+| `databases` | every database this release supports: `sqlite` and `postgres`, so a program enables `records` and `databases` and picks one by its location at run time | no |
 | `testing` | `testing::TestSchema` and `testing::admin`; implies `postgres` (`uuid`) | no |
 | `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` (`guatiao`) | no |
 | `records` | the `records` module: tables of records whose columns come from a guatiao schema; implies `guatiao`. `Store`, `RecordTx` and `Stored` need `sqlite` or `postgres` too | no |
@@ -31,6 +32,10 @@ The root re-exports `Database`, `DatabaseBuilder`, `TransactionBuilder`, `Transa
 pub struct Location;   // Clone, PartialEq, Eq, FromStr, Display and Debug (password hidden)
 impl Location {
     pub fn parse(text: &str) -> Result<Location>;
+    pub fn file(path: &Path) -> Location;                // this build's one-file database (SQLite)
+    pub fn memory() -> Location;                         // a private database in memory, a new one each call
+    pub fn file_path(&self) -> Option<&Path>;            // the file, or a files: directory; None for a server or memory
+    pub fn relative_to(&self, base: &Path) -> Location;  // a relative file joined to base; anything else as it is
     pub fn dialect(&self) -> Dialect;
     pub fn tls_mode(&self) -> TlsMode;            // SQLite answers Disable
     pub fn sqlite_path(&self) -> Option<&str>;
@@ -49,6 +54,19 @@ a malformed `%` escape in a parameter are `InvalidLocation`. A PostgreSQL URL's 
 pass to the server (`options=-c search_path=…`); `sslmode` and `sslrootcert` (a PEM file, or
 `system`) are read here. `redact` hides a password in the user info and in a `password` parameter of
 any PostgreSQL URL and returns other text as it is.
+
+A caller names a database without naming its kind through `file(path)` and `memory()`, so a
+location from configuration picks the database alone. `file` is `sqlite:` and the path
+(`sqlite://` and the path when it starts with `//`); a relative path SQLite would read otherwise
+(empty, `:memory:`, starting `file:`) gets `./` before it, and a path that is not Unicode keeps its
+Unicode parts (U+FFFD for the rest). `memory()` is
+`sqlite:file:/coqui-db-memory-<16 hex digits>?vfs=memdb`, random each call: the handles open at it
+at once share one database (a pool of several connections, a second `Database`), and it is gone with
+the last of them; a location of another call is another database. `file_path` is the SQLite file or
+the `files:` directory, and `None` for a server, `:memory:`, `memory()` and any other SQLite URI
+filename (`file:…`). `relative_to(base)` joins a relative, unrooted `file_path` to `base` (a path
+read from a configuration file, joined to the file's folder) and returns any other location as it
+is. Each round-trips through `parse` and `as_str`, and `redact` treats them as it treats any.
 
 ## Database (`Database`, `DatabaseBuilder`; `sqlite` or `postgres`)
 

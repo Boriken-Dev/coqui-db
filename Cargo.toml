@@ -26,6 +26,8 @@ default = []
 sqlite = ["dep:rusqlite", "dep:tracing"]
 # PostgreSQL through `tokio-postgres`, with rustls (the ring provider) for TLS.
 postgres = ["dep:tokio-postgres", "dep:tokio-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:tokio", "dep:tracing"]
+# Every database this release supports, so a program picks one by its location at run time.
+databases = ["sqlite", "postgres"]
 # `testing::TestSchema`, a schema of its own on a test server.
 testing = ["postgres", "dep:uuid"]
 # guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings`.

@@ -188,6 +188,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   store, and `RecordTx::notify` sends a notification from a record transaction: delivered once at
   commit, never after a rollback, and only by the run that commits when `Store::write` runs its
   work again after `Contended`. It is no record write: `require_hold` never refuses it.
+- Locations without a scheme: `Location::file(path)` is this build's one-file database (SQLite),
+  `Location::memory()` a database in memory of its own, shared by the handles open at it at once
+  and gone with the last, `Location::file_path` the file or `files:` directory a location names,
+  and `Location::relative_to(base)` a relative file joined to a folder. Each reads back through
+  `parse` from its text. The `databases` feature enables every database this release supports
+  (`sqlite` and `postgres`), so a program picks one by its location at run time.
 
 ### Changed
 
