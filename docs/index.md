@@ -17,7 +17,7 @@ cargo add coqui-db --features sqlite,postgres
 | `sqlite` | `Database`, `Leases` and `Claims` on SQLite (bundled; needs a C compiler) | SQLite databases |
 | `postgres` | `Database` on PostgreSQL, `Listener`, TLS through rustls | PostgreSQL databases |
 | `databases` | `sqlite` and `postgres` | a program that picks its database by location |
-| `testing` | `testing::TestSchema`, `testing::admin` | tests on a PostgreSQL server |
+| `testing` | `testing::TestSchema`, `testing::admin`, `testing::Scratch`, `testing::layout`, `testing::rows` | tests on a PostgreSQL server or none |
 | `guatiao` | guatiao's derives on `Settings` | settings read from a document |
 | `records` | `records`: tables of typed records on a store over SQLite or PostgreSQL | records without SQL text |
 

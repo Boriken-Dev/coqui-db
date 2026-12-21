@@ -17,6 +17,8 @@ use super::sql::{Catalog, OBJECTS, columns, made_name, names, owner_of, part_typ
 use super::table::{Declared, Def, TextSearch, sql_columns};
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
+#[cfg(feature = "testing")]
+use crate::lex::{Brackets, Skipped, skip};
 use crate::transaction::Transaction;
 use crate::value::Value;
 
@@ -406,6 +408,51 @@ pub(crate) fn sqlite_create(def: &Def, declared: &Declared) -> Vec<String> {
         body(&on_delete)
     ));
     statements
+}
+
+/// The table's columns the insert trigger `trigger` (its SQL) of SQLite's virtual table `name`
+/// writes into it, in order, as [`sqlite_create`] writes the trigger: what the text or bounds
+/// index is of. `None` for a trigger of another shape.
+#[cfg(feature = "testing")]
+pub(crate) fn sqlite_indexed(trigger: &str, name: &str) -> Option<Vec<String>> {
+    let head = format!("INSERT INTO {} (", quote(name));
+    let rest = &trigger[trigger.rfind(&head)? + head.len()..];
+    let rest = &rest[rest.find(") SELECT ")? + ") SELECT ".len()..];
+    let bytes = rest.as_bytes();
+    let mut items: Vec<&str> = Vec::new();
+    let (mut depth, mut start, mut index) = (0_usize, 0, 0);
+    while index < rest.len() {
+        if let Some(Skipped::Quoted(end) | Skipped::Comment(end)) =
+            skip(rest, index, Brackets::Quote)
+        {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                items.push(rest[start..index].trim());
+                start = index + 1;
+            }
+            b' ' if depth == 0 && bytes[index..].starts_with(b" FROM ") => {
+                items.push(rest[start..index].trim());
+                break;
+            }
+            _ => {}
+        }
+        index += rest[index..].chars().next().map_or(1, char::len_utf8);
+    }
+    // The first item names the row; each other is one of the table's columns, quoted.
+    items
+        .into_iter()
+        .skip(1)
+        .map(|item| {
+            item.strip_prefix('"')?
+                .strip_suffix('"')
+                .map(|name| name.replace("\"\"", "\""))
+        })
+        .collect()
 }
 
 /// The names of SQLite's triggers on `table`, as written.
@@ -967,6 +1014,46 @@ mod tests {
             postgres_create(&simple, &simple.declared[0], "ix", "\"reports\""),
             "CREATE INDEX IF NOT EXISTS \"ix\" ON \"reports\" USING gin \
              (to_tsvector('simple'::regconfig, \"words\")) WHERE \"scope\" IS NULL"
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn the_columns_of_a_text_or_bounds_index_read_back_from_its_insert_trigger() {
+        #[derive(guatiao::ToValue, guatiao::FromValue, guatiao::Schema)]
+        struct Numbered {
+            n: i64,
+            #[map(rename = "odd \"name\", (with) FROM")]
+            odd: String,
+        }
+        let numbered = Table::new::<Numbered>("numbered")
+            .key(&["n"])
+            .text_index("odd \"name\", (with) FROM", TextSearch::Simple)
+            .checked()
+            .expect("declared")
+            .clone();
+        let cases = [
+            (reports(), 0, vec!["words"]),
+            (reports(), 1, vec!["x0", "x1", "y0", "y1"]),
+            (numbered, 0, vec!["odd \"name\", (with) FROM"]),
+        ];
+        for (def, at, expected) in cases {
+            let declared = &def.declared[at];
+            let name = virtual_name(&def, declared).unwrap();
+            let head = format!("CREATE TRIGGER {}", quote(&format!("{name}_i")));
+            let trigger = sqlite_create(&def, declared)
+                .into_iter()
+                .find(|statement| statement.starts_with(&head))
+                .expect("an insert trigger");
+            assert_eq!(
+                sqlite_indexed(&trigger, &name),
+                Some(expected.iter().map(|column| column.to_string()).collect()),
+                "{trigger}"
+            );
+        }
+        assert_eq!(
+            sqlite_indexed("CREATE TRIGGER x AFTER INSERT ON t BEGIN END", "v"),
+            None
         );
     }
 

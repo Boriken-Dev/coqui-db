@@ -283,6 +283,34 @@ impl<A: coqui_db::records::Cell, B: coqui_db::records::Cell> coqui_db::records::
 impl<A: coqui_db::records::Cell> coqui_db::records::Cells for (A)
 pub fn coqui_db::records::floor_microseconds(guatiao::value::time::timestamp::Timestamp) -> guatiao::value::time::timestamp::Timestamp
 pub mod coqui_db::testing
+#[non_exhaustive] pub enum coqui_db::testing::Alone<'a>
+pub coqui_db::testing::Alone::File(&'a str)
+pub coqui_db::testing::Alone::Memory
+#[non_exhaustive] pub enum coqui_db::testing::IndexKind
+pub coqui_db::testing::IndexKind::Bounds
+pub coqui_db::testing::IndexKind::Hash
+pub coqui_db::testing::IndexKind::Plain
+pub coqui_db::testing::IndexKind::Text
+pub coqui_db::testing::IndexKind::Unique
+#[non_exhaustive] pub struct coqui_db::testing::ColumnLayout
+pub coqui_db::testing::ColumnLayout::kind: core::option::Option<coqui_db::records::ColumnKind>
+pub coqui_db::testing::ColumnLayout::name: alloc::string::String
+pub coqui_db::testing::ColumnLayout::nullable: bool
+#[non_exhaustive] pub struct coqui_db::testing::IndexLayout
+pub coqui_db::testing::IndexLayout::columns: alloc::vec::Vec<alloc::string::String>
+pub coqui_db::testing::IndexLayout::kind: coqui_db::testing::IndexKind
+#[non_exhaustive] pub struct coqui_db::testing::Layout
+pub coqui_db::testing::Layout::tables: alloc::collections::btree::map::BTreeMap<alloc::string::String, coqui_db::testing::TableLayout>
+pub struct coqui_db::testing::Scratch
+impl coqui_db::testing::Scratch
+pub fn coqui_db::testing::Scratch::location(&self) -> coqui_db::location::Location
+pub fn coqui_db::testing::Scratch::new(&str, coqui_db::testing::Alone<'_>) -> coqui_db::Result<Self>
+impl core::ops::drop::Drop for coqui_db::testing::Scratch
+pub fn coqui_db::testing::Scratch::drop(&mut self)
+#[non_exhaustive] pub struct coqui_db::testing::TableLayout
+pub coqui_db::testing::TableLayout::columns: alloc::vec::Vec<coqui_db::testing::ColumnLayout>
+pub coqui_db::testing::TableLayout::indexes: alloc::vec::Vec<coqui_db::testing::IndexLayout>
+pub coqui_db::testing::TableLayout::key: alloc::vec::Vec<alloc::string::String>
 pub struct coqui_db::testing::TestSchema
 impl coqui_db::testing::TestSchema
 pub fn coqui_db::testing::TestSchema::create(&str) -> coqui_db::Result<Self>
@@ -291,6 +319,8 @@ pub fn coqui_db::testing::TestSchema::name(&self) -> &str
 impl core::ops::drop::Drop for coqui_db::testing::TestSchema
 pub fn coqui_db::testing::TestSchema::drop(&mut self)
 pub fn coqui_db::testing::admin(&coqui_db::location::Location, &str) -> coqui_db::Result<()>
+pub fn coqui_db::testing::layout(&coqui_db::Database) -> coqui_db::Result<coqui_db::testing::Layout>
+pub fn coqui_db::testing::rows(&coqui_db::Database, &str, &[&str]) -> coqui_db::Result<alloc::vec::Vec<coqui_db::Row>>
 pub mod coqui_db::tls
 pub use coqui_db::tls::rustls
 #[non_exhaustive] pub enum coqui_db::tls::Roots

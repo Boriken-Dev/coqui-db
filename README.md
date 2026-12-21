@@ -43,7 +43,7 @@ cargo add coqui-db --features sqlite,postgres
 | `sqlite` | `Database`, its transactions, `Leases`, `Claims` and `listen` (unsupported) on SQLite, through `rusqlite` (bundled; needs a C compiler) | SQLite databases |
 | `postgres` | `Database` on PostgreSQL with `Listener`, through `tokio-postgres`, `tokio-rustls`, `rustls` (ring), `rustls-native-certs` and `tokio` | PostgreSQL databases |
 | `databases` | `sqlite` and `postgres`: every database this release supports | a program that picks its database by location at run time |
-| `testing` | `testing::TestSchema` and `testing::admin`; implies `postgres` | tests on a PostgreSQL server |
+| `testing` | `testing::TestSchema`, `testing::admin`, `testing::Scratch` and `testing::rows`, with `records` `testing::layout`; implies `postgres` | tests on a PostgreSQL server or none |
 | `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` | settings read from a document |
 | `records` | `records`: tables of typed records whose columns come from a guatiao schema, on a store over SQLite or PostgreSQL; implies `guatiao` | records without SQL text |
 

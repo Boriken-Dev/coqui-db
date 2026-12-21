@@ -1381,7 +1381,7 @@ fn assigns(tx: &mut Transaction<'_>, table: &str, column: &str) -> Result<bool> 
 
 /// Whether the SQLite table `table` declares the `Timestamp` column `column` with the range
 /// check this crate gives one, which tells microseconds from an earlier layout's nanoseconds.
-pub(super) fn keeps_microseconds(
+pub(crate) fn keeps_microseconds(
     tx: &mut Transaction<'_>,
     table: &str,
     column: &str,

@@ -44,6 +44,11 @@ mod sql;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod store;
 
+#[cfg(feature = "testing")]
+pub(crate) use derived::sqlite_indexed;
+#[cfg(feature = "testing")]
+pub(crate) use sql::keeps_microseconds;
+
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use cell::{Cell, Cells};
 pub use expr::Expr;

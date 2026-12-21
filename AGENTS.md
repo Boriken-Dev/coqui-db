@@ -10,7 +10,7 @@ package and is self-contained. Development documentation lives with the source a
 | `sqlite` | `Database` and its transactions on SQLite (`rusqlite`, bundled; needs a C compiler) | no |
 | `postgres` | `Database` on PostgreSQL (`tokio-postgres`, `tokio-rustls`, `rustls` with ring, `rustls-native-certs`, `tokio`), and the `tls` module | no |
 | `databases` | every database this release supports: `sqlite` and `postgres`, so a program enables `records` and `databases` and picks one by its location at run time | no |
-| `testing` | `testing::TestSchema` and `testing::admin`; implies `postgres` (`uuid`) | no |
+| `testing` | `testing::TestSchema`, `testing::admin`, `testing::Scratch` and `testing::rows`, and with `records` `testing::layout`; implies `postgres` (`uuid`) | no |
 | `guatiao` | guatiao's `ToValue`, `FromValue` and `Schema` derives on `Settings` (`guatiao`) | no |
 | `records` | the `records` module: tables of records whose columns come from a guatiao schema; implies `guatiao`. `Store`, `RecordTx` and `Stored` need `sqlite` or `postgres` too | no |
 
@@ -1229,11 +1229,52 @@ impl TestSchema {
     pub fn location(&self) -> Location;                  // the server's, with the schema first on the search path
 }                                                         // Drop drops the schema with CASCADE
 pub fn admin(location: &Location, sql: &str) -> Result<()>;  // statements on a connection of their own
+
+#[non_exhaustive] pub enum Alone<'a> { Memory, File(&'a str) }   // Debug, Clone, Copy, PartialEq, Eq
+pub struct Scratch;   // Debug
+impl Scratch {
+    pub fn new(variable: &str, alone: Alone<'_>) -> Result<Scratch>;   // the server `variable` names, else `alone`
+    pub fn location(&self) -> Location;
+}                     // Drop drops the schema, or removes the folder of the file and its side files
+pub fn rows(db: &Database, table: &str, columns: &[&str]) -> Result<Vec<Row>>;   // in key order
+
+// with `records`:
+pub fn layout(db: &Database) -> Result<Layout>;
+#[non_exhaustive] pub struct Layout { pub tables: BTreeMap<String, TableLayout> }   // Debug, Clone, PartialEq, Eq, Default
+#[non_exhaustive] pub struct TableLayout { pub columns: Vec<ColumnLayout>, pub key: Vec<String>, pub indexes: Vec<IndexLayout> }
+#[non_exhaustive] pub struct ColumnLayout { pub name: String, pub kind: Option<records::ColumnKind>, pub nullable: bool }
+#[non_exhaustive] pub struct IndexLayout { pub kind: IndexKind, pub columns: Vec<String> }   // Ord, Hash
+#[non_exhaustive] pub enum IndexKind { Plain, Unique, Text, Bounds, Hash }   // Copy, Ord, Hash
 ```
+
+`Scratch::new(variable, alone)` is a test's database with no backend named: a `TestSchema` on the
+server the environment variable `variable` names when it is set and not empty, else `Alone::Memory`
+(`Location::memory()`: shared by the handles open at once, gone with the last) or `Alone::File(name)`
+(`Location::file` of `name` alone in a temporary folder made for it, so a test may drop its handles
+and open the database again). Dropping it drops the schema or removes the folder, the file's `-wal`,
+`-shm` and `-journal` included: drop the handles first. A file name that is empty, `.`, `..` or
+holds a path separator is `Usage`.
+
+`layout(db)` reads the catalog: each table (PostgreSQL's current schema) but the crate's own
+(`coqui_db_*`, SQLite's virtual tables of text and bounds indexes among them) and SQLite's
+(`sqlite_*`), with its columns sorted by name (name, the `ColumnKind` its type stands for or `None`,
+nullable), its primary key's columns in order, and its other indexes sorted by kind then columns,
+each as often as it is held and never by name. A store brought up by steps and one made fresh of the
+same declarations answer equal layouts on the same kind of database; an index made by hand shows.
+Kinds by type: an integer is `Int` (a `Bool` and a `TimeSpec`'s two parts on SQLite too) unless
+SQLite's range CHECK makes it a `Timestamp`, PostgreSQL's `bool` `Bool`, `timestamptz` `Timestamp`;
+a nested field is `Bytes`. A text index is of its column and a bounds index of its four, in `Bounds`
+order, on both stores; SQLite keeps a hash index as a B-tree, which reads as `Plain`. A partial index
+reads as the index of its columns.
+
+`rows(db, table, columns)` answers `columns` of every row of `table`, sorted by its primary key (by
+`columns` when it has none). On PostgreSQL a type with no `Value` form reads as its text and a
+`real` as a double. No column, an unknown table or column is `Usage`.
 
 ## Environment variables
 
-The crate reads none. The test suite reads `COQUI_SQL_TEST_POSTGRES_URL` (a plaintext server whose
+The crate reads none of its own; `testing::Scratch::new` reads the one its caller names. The test
+suite reads `COQUI_SQL_TEST_POSTGRES_URL` (a plaintext server whose
 user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only server, with
 `sslrootcert=` naming its CA); `tools/test-postgres.sh` starts both in containers, using
 `COQUI_SQL_ENGINE` (podman by default, or docker).

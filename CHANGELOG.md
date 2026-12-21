@@ -196,6 +196,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`sqlite` and `postgres`), so a program picks one by its location at run time.
 - Records: `RecordSchemaBuilder::oldest(v)`, the oldest version a schema brings a store up from: a
   store kept below `v` is refused (`Unsupported`, naming both versions) before any step runs.
+- Test support (`testing`) with no backend named: `Scratch::new(variable, alone)` is a schema of its
+  own on the server an environment variable names, else a database in memory or a file in a
+  temporary folder (`Alone`), removed when dropped; `rows(db, table, columns)` answers a table's
+  rows in key order; and with `records`, `layout(db)` answers each table's columns (name, kind,
+  nullable), key and indexes (kind and columns), its own tables left out, equal for a store
+  brought up by steps and one made fresh.
 
 ### Changed
 
