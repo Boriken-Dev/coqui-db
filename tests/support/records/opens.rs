@@ -523,6 +523,52 @@ pub fn a_retire_has_every_other_schema_checked(maker: &dyn Maker) {
     assert_eq!(asked(maker, &apart), 1);
 }
 
+/// A counter of another version refuses the store's writers and an open does not see it: the
+/// check names it, and an open that looks repairs it.
+pub fn a_check_names_a_counter_of_another_version(maker: &dyn Maker) {
+    let schema = many("tallied", 1, 2);
+    asked(maker, &schema);
+    let table = entries("tallied_1");
+    let store = maker.store(&schema).unwrap();
+    for version in [2, 0] {
+        run(
+            maker,
+            &format!("UPDATE coqui_db_revisions SET version = {version} WHERE tbl = 'tallied_1'"),
+        );
+        let written = store.write(|tx| tx.put(&table, &entry("a", 1)));
+        if version == 2 {
+            assert_eq!(written.unwrap_err().kind(), ErrorKind::SchemaNewer);
+        }
+        assert_eq!(asked(maker, &schema), 1, "an open does not see it");
+        let found = store.check().unwrap_err();
+        assert_eq!(found.kind(), ErrorKind::SchemaLacking, "{found}");
+        assert!(
+            found.to_string().contains(&format!(
+                "the counter of table tallied_1 is of version {version}"
+            )),
+            "{found}"
+        );
+        assert!(!found.to_string().contains("tallied_0"), "{found}");
+        without_digests(maker);
+        maker
+            .read_only_store(&schema)
+            .expect("a reader takes no counter");
+        assert!(asked(maker, &schema) > 1);
+        store.check().expect("an open that looks repairs it");
+        store
+            .write(|tx| tx.put(&table, &entry("a", version)))
+            .unwrap();
+    }
+    // One an earlier build added carries none, and the schema's own version stands for it.
+    run(
+        maker,
+        "UPDATE coqui_db_revisions SET version = NULL WHERE tbl = 'tallied_1'",
+    );
+    store.check().unwrap();
+    run(maker, "ALTER TABLE coqui_db_revisions DROP COLUMN version");
+    store.check().unwrap();
+}
+
 /// While another connection holds the write lock openers take turns on, an open with nothing to
 /// do succeeds, and one with something to do ends at its own limit.
 pub fn a_held_lock_stops_only_an_open_that_has_something_to_do(maker: &dyn Maker) {

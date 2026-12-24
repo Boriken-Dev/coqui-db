@@ -172,14 +172,15 @@ impl Store {
     /// snapshot, takes no lock, and makes and changes nothing, the digests included.
     ///
     /// It finds what an open of a database already at its version does not look for: a table
-    /// changed by hand, an index that was dropped, a dump that was not restored whole.
+    /// changed by hand, an index that was dropped, a counter of another version than the schema's
+    /// (whose table's writers may be refused), a dump that was not restored whole.
     ///
     /// # Errors
     ///
     /// `SchemaLacking`, naming each thing the first schema at fault lacks or keeps otherwise than
     /// declared; `SchemaNewer` once a newer build has brought one to its version.
     pub fn check(&self) -> Result<()> {
-        sql::check(&self.database, &self.schemas)
+        sql::check(&self.database, &self.schemas, sql::Counters::AtVersion)
     }
 
     /// Drops every table the record schema `name` owns, with its rows, and removes its version

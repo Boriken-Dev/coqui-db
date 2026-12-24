@@ -331,10 +331,19 @@ pub(crate) fn bring_up(database: &Database, schema: &RecordSchema) -> Result<()>
         return Ok(());
     }
     if database.settings().read_only {
-        check(database, core::slice::from_ref(schema))
+        check(database, core::slice::from_ref(schema), Counters::Owned)
     } else {
         migrate(database, schema)
     }
+}
+
+/// What a check asks of the tables' counters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Counters {
+    /// That each is the schema's: all that reading the tables needs.
+    Owned,
+    /// That each is of the schema's version too, by which the writers of its table are judged.
+    AtVersion,
 }
 
 /// Checks everything `schemas` declare against the database, in one read transaction and with no
@@ -344,10 +353,11 @@ pub(crate) fn bring_up(database: &Database, schema: &RecordSchema) -> Result<()>
 /// otherwise.
 ///
 /// [`Store::check`]: super::Store::check
-pub(crate) fn check(database: &Database, schemas: &[RecordSchema]) -> Result<()> {
+pub(crate) fn check(database: &Database, schemas: &[RecordSchema], asked: Counters) -> Result<()> {
     database.read(|tx| {
         let names = Names::read(tx)?;
-        let tables: Vec<&str> = schemas.iter().flat_map(RecordSchema::tables).collect();
+        let mut tables: Vec<&str> = schemas.iter().flat_map(RecordSchema::tables).collect();
+        tables.push(REVISIONS);
         let held = Held::read(tx, names, &tables)?;
         let bookkeeping = held.names.tables.has(VERSION_TABLE) && held.names.tables.has(REVISIONS);
         let counters = if bookkeeping {
@@ -355,10 +365,58 @@ pub(crate) fn check(database: &Database, schemas: &[RecordSchema]) -> Result<()>
         } else {
             Vec::new()
         };
-        schemas
-            .iter()
-            .try_for_each(|schema| check_schema(tx, schema, &held, bookkeeping, &counters))
+        // A database an earlier build kept may have no versions there.
+        let versioned = held
+            .columns(REVISIONS)
+            .is_some_and(|columns| columns.contains_key("version"));
+        for schema in schemas {
+            check_schema(tx, schema, &held, bookkeeping, &counters)?;
+            if asked == Counters::AtVersion && versioned {
+                check_counters(tx, schema)?;
+            }
+        }
+        Ok(())
     })
+}
+
+/// Refuses a counter of the schema that carries another version than its own, which an open that
+/// looks would set. One that carries none is no fault: the version kept of the schema stands for
+/// it.
+fn check_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    let faults = tx
+        .query_once(
+            &format!(
+                "SELECT tbl, version FROM {REVISIONS} \
+                 WHERE owner = $1 AND version <> $2 ORDER BY tbl"
+            ),
+            &[
+                Value::from(schema.name.as_str()),
+                Value::Int(schema.version),
+            ],
+        )?
+        .iter()
+        .map(|row| {
+            Ok(format!(
+                "the counter of table {} is of version {}",
+                row.text(0)?,
+                row.int(1)?
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if faults.is_empty() {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::SchemaLacking,
+        format!(
+            "the records of schema {} are at version {}, and not every counter is: {}; one of a \
+             later version refuses the table's writers, and an open that checks the schema whole \
+             sets each",
+            schema.name,
+            schema.version,
+            faults.join("; ")
+        ),
+    ))
 }
 
 /// Checks `schema` against what the database holds of it, as [`check`] does: `bookkeeping` says

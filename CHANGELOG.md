@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it whole), and a `Schema` reads its version, names, columns and seed counts in one statement. An
   opener with nothing to do no longer waits for, or times out behind, one that is making tables.
 - `Store::check`, the whole check of every schema a store has opened or attached, on demand: an open
-  that finds its digest does not look for what was changed by hand since.
+  that finds its digest does not look for what was changed by hand since. It names a counter of another
+  version than its schema's too.
 - The whole check of a record schema reads the catalog in the same few statements for any number of
   tables, and a read-only open that finds a declared unique under another name, or a declared object
   missing, says so as `SchemaLacking`.

@@ -972,11 +972,12 @@ digest, so an attached one asks its own question, and a new or changed one costs
 - Not in it, as an open at the schema's version does not look at them: the steps, `oldest`, `existing`,
   `require_hold`, a field's default.
 - **What an open does not notice**: what was changed since by hand or by SQL (a column dropped, an index
-  missing, a counter's row deleted), and a declared object of SQL dropped by hand, which is then not made
+  missing, a counter's row deleted or its version changed), and a declared object of SQL dropped by hand, which is then not made
   again. **`Store::check`** finds it: the full check of every schema the store has opened or attached, in
   one read transaction with no lock, on a read-only store too; `SchemaLacking` names what is missing or
-  otherwise (a declared unique held under another name included), and nothing is made, changed or
-  written. To have the next open go the full way instead, and make again what an open makes, clear the
+  otherwise (a declared unique held under another name, and a counter of another version than the
+  schema's, which may refuse its table's writers, included), and nothing is made, changed or written.
+  To have the next open go the full way instead, and make again what an open makes, clear the
   digest: `UPDATE coqui_db_schema SET digest = NULL WHERE name = '…'`.
 - A read-only open takes the digest and never writes one; with none it checks whole each time.
 - On PostgreSQL the digest names the table that keeps it (its OID), so one that a dump brought along
@@ -987,8 +988,13 @@ digest, so an attached one asks its own question, and a new or changed one costs
   does not hold once such a build runs a step (it raises the version, which the digest covers) or retires
   the schema (the digest goes with the row). What such a build can change unseen, at the same version: the
   name of a unique constraint, where it declares one of the same columns under another name; and an index,
-  view or trigger of another schema that a step of its own names in `replacing` or `dropping`. This
-  build's such steps clear the digest of every other schema.
+  view or trigger of another schema that a step of its own names in `replacing` or `dropping`, or
+  that is over a table it retires. This build's such steps, and its `retire`, clear the digest of every
+  other schema. So programs that share a database move to this build together; one left behind is safe
+  to run, and `Store::check` says whether it changed any of these.
+- An opener at version V does not wait for an upgrade to V+1 that is running: it opens on V, as a process
+  that opened a second earlier has, and once the upgrade commits its writes are refused (`SchemaNewer`)
+  by the version the counters carry.
 - A role that may read `coqui_db_schema` and not write it opens the store and keeps no digest. Adding the
   column to a store of an earlier build waits at most 0.5 s for its readers, else the open succeeds
   without it and the next one tries again.
