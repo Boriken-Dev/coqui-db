@@ -260,70 +260,9 @@ on_each_dialect!(
 
 #[cfg(feature = "testing")]
 mod without_the_right_to_create {
+    use super::support::Role;
     use super::*;
-    use coqui_db::Location;
     use coqui_db::testing;
-
-    /// A role that may read and write the test schema but not create in it, dropped with this.
-    struct Role {
-        name: String,
-        server: String,
-        schema: String,
-    }
-
-    impl Role {
-        fn new(server: &str, schema: &str) -> Self {
-            let name = format!("coqui_db_ro_{}", &schema[schema.len() - 12..]);
-            testing::admin(
-                &Location::parse(server).unwrap(),
-                &format!(
-                    "CREATE ROLE {name} LOGIN PASSWORD 'ro-pass'; \
-                     GRANT USAGE ON SCHEMA {schema} TO {name}"
-                ),
-            )
-            .unwrap();
-            Self {
-                name,
-                server: server.to_owned(),
-                schema: schema.to_owned(),
-            }
-        }
-
-        fn grant_on_tables(&self) {
-            testing::admin(
-                &Location::parse(&self.server).unwrap(),
-                &format!(
-                    "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}",
-                    self.schema, self.name
-                ),
-            )
-            .unwrap();
-        }
-
-        fn location(&self) -> Location {
-            let (scheme, rest) = self.server.split_once("://").unwrap();
-            let (_, host) = rest.split_once('@').unwrap();
-            let (host, query) = host.split_once('?').unwrap_or((host, ""));
-            let separator = if query.is_empty() { "" } else { "&" };
-            Location::parse(&format!(
-                "{scheme}://{}:ro-pass@{host}?{query}{separator}options=-c%20search_path%3D{}",
-                self.name, self.schema
-            ))
-            .unwrap()
-        }
-    }
-
-    impl Drop for Role {
-        fn drop(&mut self) {
-            let _ = testing::admin(
-                &Location::parse(&self.server).unwrap(),
-                &format!(
-                    "DROP OWNED BY {name}; DROP ROLE IF EXISTS {name}",
-                    name = self.name
-                ),
-            );
-        }
-    }
 
     #[test]
     #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
@@ -340,7 +279,7 @@ mod without_the_right_to_create {
             .open()
             .unwrap();
         let role = Role::new(&server, &name);
-        role.grant_on_tables();
+        role.grant("SELECT, INSERT, UPDATE, DELETE");
 
         // Nothing is missing, so nothing is run, and a role without CREATE is not refused.
         let database = Database::builder(role.location())

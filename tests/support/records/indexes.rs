@@ -1955,6 +1955,7 @@ pub fn a_missing_index_is_lacking_and_a_retired_table_leaves_nothing(maker: &dyn
         _ => format!("DROP TRIGGER \"{dropped}\""),
     };
     database.write(|tx| tx.batch(&statement)).unwrap();
+    without_digests(maker);
     let lacking = maker.store(&schema_of(1, &[&table])).unwrap_err();
     assert_eq!(lacking.kind(), ErrorKind::SchemaLacking, "{lacking}");
     assert!(

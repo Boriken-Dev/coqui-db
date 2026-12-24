@@ -6,7 +6,9 @@
 //! and never as a step.
 
 use super::derived;
-use super::sql::{Catalog, OBJECTS, REVISIONS, VERSION_TABLE, counters, lock, names, quote, spelled};
+use super::sql::{
+    Catalog, OBJECTS, REVISIONS, VERSION_TABLE, counters, lock, names, quote, spelled,
+};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};

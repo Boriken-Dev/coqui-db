@@ -30,6 +30,8 @@ mod cell;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod copy;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod current;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod derived;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod exec;

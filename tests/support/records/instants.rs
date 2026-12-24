@@ -987,6 +987,7 @@ fn old_table(
             Ok::<_, Error>(())
         })
         .unwrap();
+    without_digests(maker);
 }
 
 /// The name of the table `table` declares.

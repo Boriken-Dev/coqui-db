@@ -16,6 +16,7 @@ mod history;
 mod index_steps;
 mod indexes;
 mod instants;
+mod opens;
 mod queries;
 mod read_only;
 mod revisions;
@@ -32,6 +33,8 @@ pub use index_steps::*;
 pub use indexes::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use instants::*;
+#[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
+pub use opens::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use queries::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
@@ -73,6 +76,16 @@ fn schema_of<T>(version: i64, tables: &[&Table<T>]) -> RecordSchema {
         })
         .build()
         .expect("the record schema builds")
+}
+
+/// Leaves the version table with no digest, so the next open of each schema checks it whole:
+/// what a test does once it has changed a table by hand.
+fn without_digests(maker: &dyn Maker) {
+    maker
+        .database()
+        .unwrap()
+        .write(|tx| tx.batch("UPDATE coqui_db_schema SET digest = NULL"))
+        .unwrap();
 }
 
 fn text(value: &str) -> Value {

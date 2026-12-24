@@ -68,6 +68,9 @@ cargo add coqui-db --features sqlite,postgres
   step that cannot convert a row refuses the upgrade, naming the table and the field, and keeps
   every row. Several named schemas share one database, each with its own version, and
   `existing` adopts the tables of a database made without the store, so its steps can convert them.
+  An open that made or checked a schema whole keeps a digest of it beside its version, and the next
+  open of the same declarations reads the two in one statement and ends there, with no lock; what was
+  changed by hand since is found by `Store::check`, which looks at every table and writes nothing.
   A store attaches further schemas
   and writes their tables and its own in one transaction, beside SQL of its own (`RecordTx::sql`);
   `retire` drops a schema's tables on purpose, refusing any that hold rows unless told.

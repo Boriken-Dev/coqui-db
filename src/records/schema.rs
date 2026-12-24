@@ -328,6 +328,24 @@ impl Step {
         }
     }
 
+    /// Whether the step names things of the database to drop, whoever made them.
+    pub(crate) fn drops_by_name(&self) -> bool {
+        match &self.0 {
+            StepKind::AddIndex(_, _, names)
+            | StepKind::AddUnique(_, _, names)
+            | StepKind::AddDeclared {
+                replacing: names, ..
+            }
+            | StepKind::Copy {
+                dropping: names, ..
+            } => !names.is_empty(),
+            StepKind::AddTable(_)
+            | StepKind::AddColumn(..)
+            | StepKind::DropIndex(..)
+            | StepKind::Refused(_) => false,
+        }
+    }
+
     /// The table the step changes.
     pub(crate) fn table(&self) -> &str {
         match &self.0 {

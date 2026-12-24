@@ -27,6 +27,21 @@ macro_rules! on_each_store {
 }
 
 on_each_store!(
+    an_open_with_everything_in_place_asks_one_question,
+    a_whole_check_costs_the_same_for_any_number_of_tables,
+    each_schema_of_a_store_keeps_a_digest_of_its_own,
+    a_changed_declaration_at_the_same_version_is_checked_and_refused,
+    two_declarations_of_one_version_are_each_checked_after_the_other,
+    a_changed_declaration_with_its_step_opens_and_is_then_one_question,
+    a_newer_version_is_refused_by_the_one_question,
+    a_store_of_an_earlier_build_is_checked_whole_once,
+    a_digest_an_earlier_build_left_behind_vouches_for_nothing,
+    a_read_only_open_takes_the_digest_and_never_writes_one,
+    a_table_changed_by_hand_is_found_by_the_check_and_not_by_an_open,
+    a_check_finds_a_unique_under_another_name_and_a_missing_object,
+    a_step_that_drops_by_name_has_every_other_schema_checked,
+    a_held_lock_stops_only_an_open_that_has_something_to_do,
+    an_open_that_waited_for_another_looks_again,
     a_copy_drops_every_index_its_from_declares,
     a_copy_still_refuses_an_index_made_by_hand,
     a_unique_held_on_other_columns_under_a_declared_name_is_refused,

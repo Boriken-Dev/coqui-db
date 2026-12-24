@@ -9,9 +9,10 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::fmt::Write as _;
 
 use super::copy;
+use super::current;
 use super::derived;
 use super::held::{Columns, Held, HeldUnique, Names, StoredColumn};
-pub(super) use super::held::{columns, held_uniques};
+pub(super) use super::held::{columns, columns_of, held_uniques};
 use super::instant::MICROS;
 pub(crate) use super::render::{REVISIONS, VERSION_TABLE, quote, written};
 use super::render::{key_columns, part_place};
@@ -81,7 +82,7 @@ impl Sql for Transaction<'_> {
 
 /// What `dialect` calls a column of `kind`. PostgreSQL text compares by its bytes (`"C"`), as
 /// SQLite's does, so a filter and an order answer the same on both.
-fn sql_type(kind: ColumnKind, dialect: Dialect) -> &'static str {
+pub(super) fn sql_type(kind: ColumnKind, dialect: Dialect) -> &'static str {
     let postgres = dialect == Dialect::Postgres;
     match kind {
         ColumnKind::Int if postgres => "BIGINT",
@@ -232,6 +233,24 @@ pub(super) fn create_indexes(
     Ok(())
 }
 
+/// The statement that makes `index` of `def`.
+pub(super) fn index_statement(def: &Def, index: &Index, dialect: Dialect) -> String {
+    let columns: Vec<String> = def
+        .stored_columns(&index.columns)
+        .iter()
+        .map(|name| quote(name))
+        .collect();
+    let only = index.only.as_ref().map_or_else(String::new, |only| {
+        format!(" WHERE {}", written(def, only, dialect))
+    });
+    format!(
+        "CREATE INDEX IF NOT EXISTS {} ON {} ({}){only}",
+        quote(&index_name(def, index)),
+        quote(&def.name),
+        columns.join(", ")
+    )
+}
+
 /// Makes `index` of `def` unless its name is among those `present`.
 fn create_index(
     tx: &mut Transaction<'_>,
@@ -239,24 +258,10 @@ fn create_index(
     index: &Index,
     present: &BTreeSet<String>,
 ) -> Result<()> {
-    let name = index_name(def, index);
-    if present.contains(&name.to_ascii_lowercase()) {
+    if present.contains(&index_name(def, index)) {
         return Ok(());
     }
-    let columns: Vec<String> = def
-        .stored_columns(&index.columns)
-        .iter()
-        .map(|name| quote(name))
-        .collect();
-    let only = index.only.as_ref().map_or_else(String::new, |only| {
-        format!(" WHERE {}", written(def, only, tx.dialect()))
-    });
-    tx.batch(&format!(
-        "CREATE INDEX IF NOT EXISTS {} ON {} ({}){only}",
-        quote(&name),
-        quote(&def.name),
-        columns.join(", ")
-    ))
+    tx.batch(&index_statement(def, index, tx.dialect()))
 }
 
 /// Runs `statement`, whose parameters are all given, on `tx`: what a step runs. Answers its rows
@@ -318,61 +323,110 @@ pub(crate) fn migrate(database: &Database, schema: &RecordSchema) -> Result<()> 
     }
 }
 
-/// Brings `database` up to `schema`: [`migrate`], or [`check`] when it was opened read-only.
+/// Brings `database` up to `schema`. One that already is, as the build that last checked it whole
+/// said, is asked one question and no more; otherwise [`migrate`], or [`check`] when it was
+/// opened read-only.
 pub(crate) fn bring_up(database: &Database, schema: &RecordSchema) -> Result<()> {
+    if current::is_current(database, schema)? {
+        return Ok(());
+    }
     if database.settings().read_only {
-        check(database, schema)
+        check(database, core::slice::from_ref(schema))
     } else {
         migrate(database, schema)
     }
 }
 
-/// What a read-only open does in place of [`migrate`]: it makes and changes nothing, and answers
-/// `SchemaLacking` for whatever a writer would have to make or step, `SchemaNewer` for records
-/// of a newer version, and what [`check_present`] finds otherwise.
-pub(crate) fn check(database: &Database, schema: &RecordSchema) -> Result<()> {
+/// Checks everything `schemas` declare against the database, in one read transaction and with no
+/// lock: what a read-only open does in place of [`migrate`], and [`Store::check`] on demand. It
+/// makes and changes nothing, and answers `SchemaLacking` for whatever a writer would have to
+/// make or step, `SchemaNewer` for records of a newer version, and what [`check_present`] finds
+/// otherwise.
+///
+/// [`Store::check`]: super::Store::check
+pub(crate) fn check(database: &Database, schemas: &[RecordSchema]) -> Result<()> {
     database.read(|tx| {
-        let lacking = |what: String| {
-            Error::new(
-                ErrorKind::SchemaLacking,
-                format!(
-                    "the records of schema {} are not as version {} declares them, and a database \
-                     opened read-only makes and changes nothing: {what}",
-                    schema.name, schema.version
-                ),
-            )
-        };
         let names = Names::read(tx)?;
-        if !names.tables.has(VERSION_TABLE) || !names.tables.has(REVISIONS) {
-            return Err(lacking("the database holds no record schema".to_owned()));
-        }
-        let Some(stored) = stored_version(tx, &schema.name)? else {
-            return Err(lacking("the schema has never been opened here".to_owned()));
+        let tables: Vec<&str> = schemas.iter().flat_map(RecordSchema::tables).collect();
+        let held = Held::read(tx, names, &tables)?;
+        let bookkeeping = held.names.tables.has(VERSION_TABLE) && held.names.tables.has(REVISIONS);
+        let counters = if bookkeeping {
+            counters(tx)?
+        } else {
+            Vec::new()
         };
-        if stored > schema.version {
-            return Err(newer(schema, stored));
-        }
-        if stored < schema.version {
-            return Err(lacking(format!(
-                "they are at version {stored}, and a writer has to run the steps above it"
-            )));
-        }
-        let counters = counters(tx)?;
-        for def in &schema.tables {
-            if owner_among(&counters, &def.name) != Some(schema.name.as_str()) {
-                return Err(lacking(format!(
-                    "table {} has no counter of this schema",
-                    def.name
-                )));
-            }
-        }
-        let held = Held::read(tx, names, &schema.tables().collect::<Vec<_>>())?;
-        check_present(schema, tx.dialect(), &held)
+        schemas
+            .iter()
+            .try_for_each(|schema| check_schema(tx, schema, &held, bookkeeping, &counters))
     })
 }
 
+/// Checks `schema` against what the database holds of it, as [`check`] does: `bookkeeping` says
+/// whether it holds the tables that keep the versions and the `counters`.
+fn check_schema(
+    tx: &mut Transaction<'_>,
+    schema: &RecordSchema,
+    held: &Held,
+    bookkeeping: bool,
+    counters: &[(String, String)],
+) -> Result<()> {
+    let lacking = |what: String| {
+        Error::new(
+            ErrorKind::SchemaLacking,
+            format!(
+                "the records of schema {} are not as version {} declares them, and a check \
+                     or a read-only open makes and changes nothing: {what}",
+                schema.name, schema.version
+            ),
+        )
+    };
+    if !bookkeeping {
+        return Err(lacking("the database holds no record schema".to_owned()));
+    }
+    let Some(stored) = stored_version(tx, &schema.name)? else {
+        return Err(lacking("the schema has never been opened here".to_owned()));
+    };
+    if stored > schema.version {
+        return Err(newer(schema, stored));
+    }
+    if stored < schema.version {
+        return Err(lacking(format!(
+            "they are at version {stored}, and a writer has to run the steps above it"
+        )));
+    }
+    for def in &schema.tables {
+        if owner_among(counters, &def.name) != Some(schema.name.as_str()) {
+            return Err(lacking(format!(
+                "table {} has no counter of this schema",
+                def.name
+            )));
+        }
+    }
+    check_present(schema, tx.dialect(), held)?;
+    let statements = schema.objects.of(tx.dialect());
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let made = objects_made(tx, schema, &held.names)?;
+    let faults: Vec<String> = statements
+        .iter()
+        .filter_map(|statement| {
+            let name = &statement.creates;
+            match object_spelled(&held.names, name) {
+                None => Some(format!("{name}, which the database lacks")),
+                Some(_) => match object_made(&made, name, &statement_digest(&statement.text)) {
+                    ObjectMade::AsDeclared => None,
+                    ObjectMade::Otherwise => Some(object_changed(name)),
+                    ObjectMade::Elsewhere => Some(object_foreign(name)),
+                },
+            }
+        })
+        .collect();
+    refuse_objects(schema, &faults)
+}
+
 /// The refusal of records kept at version `stored`, above the one `schema` knows.
-fn newer(schema: &RecordSchema, stored: i64) -> Error {
+pub(super) fn newer(schema: &RecordSchema, stored: i64) -> Error {
     Error::new(
         ErrorKind::SchemaNewer,
         format!(
@@ -414,13 +468,22 @@ impl Migration<'_, '_> {
         // Two openers upgrade once: the second waits, then finds the work done.
         lock(tx)?;
         let found = Names::read(tx)?;
-        let kept = add_bookkeeping(tx, &found)?;
+        let bookkeeping = columns_of(tx, &[VERSION_TABLE, REVISIONS])?;
+        // The database may keep no digest of its schemas yet: an earlier build made the table.
+        let digests = bookkeeping
+            .get(VERSION_TABLE)
+            .map(|columns| columns.contains_key(current::DIGEST));
+        if digests == Some(true) && current::is_current_in(tx, schema)? {
+            return Ok(());
+        }
+        let digests = digests != Some(false);
+        let kept = add_bookkeeping(tx, &found, bookkeeping.get(REVISIONS))?;
         derived::refuse_unsupported(tx, &schema.tables)?;
         let (stored, adopted) = match stored_version(tx, &schema.name)? {
             Some(version) => (version, false),
             None => match adopted_at(schema, &found) {
                 Some(version) => (version, true),
-                None => return make_new(tx, schema, &found),
+                None => return make_new(tx, schema, &found, digests),
             },
         };
         if stored > schema.version {
@@ -481,18 +544,20 @@ impl Migration<'_, '_> {
         } else {
             found
         };
-        settle(tx, schema, found, moved)
+        settle(tx, schema, found, moved, digests)
     }
 }
 
 /// The end of every open that found or made the schema's tables, whose names are `names`: gives
 /// each its counter, takes what stands for a declared unique, refuses what is not as declared,
-/// and makes the objects declared in SQL.
+/// makes the objects declared in SQL, and last keeps the digest that says all of it is so.
+/// `digests` says whether the version table has the column for it.
 fn settle(
     tx: &mut Transaction<'_>,
     schema: &RecordSchema,
     names: Names,
     moved: bool,
+    digests: bool,
 ) -> Result<()> {
     refuse_case_twins(schema, &names)?;
     settle_counters(tx, schema)?;
@@ -503,7 +568,8 @@ fn settle(
         }
     }
     check_present(schema, tx.dialect(), &held)?;
-    make_objects(tx, schema, &held.names, moved)
+    make_objects(tx, schema, &held.names, moved)?;
+    current::keep(tx, schema, digests)
 }
 
 /// Sets the version of the schema's counters to the one this open brings it to: every one
@@ -547,6 +613,79 @@ fn refuse_case_twins(schema: &RecordSchema, names: &Names) -> Result<()> {
     Ok(())
 }
 
+/// The digest of each object the schema made, by its name.
+fn objects_made(
+    tx: &mut Transaction<'_>,
+    schema: &RecordSchema,
+    names: &Names,
+) -> Result<BTreeMap<String, String>> {
+    if !names.tables.has(OBJECTS) {
+        return Ok(BTreeMap::new());
+    }
+    tx.query_once(
+        &format!("SELECT name, digest FROM {OBJECTS} WHERE schema_name = $1"),
+        &[Value::from(schema.name.as_str())],
+    )?
+    .iter()
+    .map(|row| Ok((row.text(0)?, row.text(1)?)))
+    .collect()
+}
+
+/// The index or view `name` as the database spells it, if it holds one.
+fn object_spelled<'n>(names: &'n Names, name: &str) -> Option<&'n str> {
+    names
+        .indexes
+        .spelled(name)
+        .or_else(|| names.views.spelled(name))
+}
+
+/// Who made an object the database holds under a declared name.
+enum ObjectMade {
+    AsDeclared,
+    /// The schema, of another statement.
+    Otherwise,
+    /// Not the schema.
+    Elsewhere,
+}
+
+fn object_made(made: &BTreeMap<String, String>, name: &str, digest: &str) -> ObjectMade {
+    match made.get(name) {
+        None => ObjectMade::Elsewhere,
+        Some(kept) if kept == digest => ObjectMade::AsDeclared,
+        Some(_) => ObjectMade::Otherwise,
+    }
+}
+
+fn object_foreign(name: &str) -> String {
+    format!(
+        "{name}, which the database holds and the schema did not make (drop it, or let a copy's \
+         dropping name it)"
+    )
+}
+
+fn object_changed(name: &str) -> String {
+    format!(
+        "{name} as declared, which differs from the one made at this version (a changed object \
+         needs a new version)"
+    )
+}
+
+/// `SchemaLacking` naming each of `faults`, when there is any.
+fn refuse_objects(schema: &RecordSchema, faults: &[String]) -> Result<()> {
+    if faults.is_empty() {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::SchemaLacking,
+        format!(
+            "the records do not hold the objects version {} of the schema {} declares: {}",
+            schema.version,
+            schema.name,
+            faults.join("; ")
+        ),
+    ))
+}
+
 /// Makes the indexes and views the schema declares: each one the database lacks, and, when this
 /// open moved the schema's version (`moved`), each whose statement changed since the schema made
 /// it. A changed one at the version that made it, and a name the database holds that the schema
@@ -562,28 +701,13 @@ fn make_objects(
         return Ok(());
     }
     if !names.tables.has(OBJECTS) {
-        tx.batch(&format!(
-            "CREATE TABLE {OBJECTS} (schema_name TEXT NOT NULL, name TEXT NOT NULL, \
-             digest TEXT NOT NULL, PRIMARY KEY (schema_name, name))"
-        ))?;
+        tx.batch(&objects_table())?;
     }
-    let made: BTreeMap<String, String> = tx
-        .query(
-            &format!("SELECT name, digest FROM {OBJECTS} WHERE schema_name = $1"),
-            &[Value::from(schema.name.as_str())],
-        )?
-        .iter()
-        .map(|row| Ok((row.text(0)?, row.text(1)?)))
-        .collect::<Result<_>>()?;
-    let held = |name: &str| {
-        names
-            .indexes
-            .spelled(name)
-            .or_else(|| names.views.spelled(name))
-    };
+    let made = objects_made(tx, schema, names)?;
+    let held = |name: &str| object_spelled(names, name);
     let digests: Vec<String> = statements
         .iter()
-        .map(|statement| digest(&statement.text))
+        .map(|statement| statement_digest(&statement.text))
         .collect();
     let mut lacking = Vec::new();
     let mut changed = Vec::new();
@@ -592,30 +716,14 @@ fn make_objects(
         if held(name).is_none() {
             continue;
         }
-        match made.get(name) {
-            None => lacking.push(format!(
-                "{name}, which the database holds and the schema did not make (drop it, or let \
-                 a copy's dropping name it)"
-            )),
-            Some(digest) if *digest == digests[position] => {}
-            Some(_) if moved => changed.push(position),
-            Some(_) => lacking.push(format!(
-                "{name} as declared, which differs from the one made at this version (a changed \
-                 object needs a new version)"
-            )),
+        match object_made(&made, name, &digests[position]) {
+            ObjectMade::AsDeclared => {}
+            ObjectMade::Elsewhere => lacking.push(object_foreign(name)),
+            ObjectMade::Otherwise if moved => changed.push(position),
+            ObjectMade::Otherwise => lacking.push(object_changed(name)),
         }
     }
-    if !lacking.is_empty() {
-        return Err(Error::new(
-            ErrorKind::SchemaLacking,
-            format!(
-                "the records do not hold the objects version {} of the schema {} declares: {}",
-                schema.version,
-                schema.name,
-                lacking.join("; ")
-            ),
-        ));
-    }
+    refuse_objects(schema, &lacking)?;
     // A declared view may read one declared before it: from the first changed view on, every
     // view goes, the last first, and each is made again.
     let first_view = changed
@@ -665,7 +773,7 @@ fn make_objects(
 }
 
 /// A digest of an object's statement, its spacing outside strings and quoted names aside.
-fn digest(statement: &str) -> String {
+pub(super) fn statement_digest(statement: &str) -> String {
     let mut text = String::with_capacity(statement.len());
     let mut index = 0;
     let mut space = false;
@@ -696,27 +804,53 @@ fn digest(statement: &str) -> String {
     made_name("", &[&text])
 }
 
+/// The statement that makes the table of each schema's version, and the digest an open compares.
+pub(super) fn version_table(dialect: Dialect) -> String {
+    format!(
+        "CREATE TABLE {VERSION_TABLE} (name TEXT PRIMARY KEY, version {} NOT NULL, {} TEXT)",
+        int_type(dialect),
+        current::DIGEST
+    )
+}
+
+/// The statement that makes the table of each table's counter.
+pub(super) fn revisions_table(dialect: Dialect) -> String {
+    let int = int_type(dialect);
+    format!(
+        "CREATE TABLE {REVISIONS} (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, \
+         revision {int} NOT NULL, version {int})"
+    )
+}
+
+/// The statement that makes the table of the digests of objects declared in SQL.
+pub(super) fn objects_table() -> String {
+    format!(
+        "CREATE TABLE {OBJECTS} (schema_name TEXT NOT NULL, name TEXT NOT NULL, \
+         digest TEXT NOT NULL, PRIMARY KEY (schema_name, name))"
+    )
+}
+
 /// Makes the tables that keep each schema's version and each table's revision, where missing.
 /// A counter carries the version of its schema, which the writers of the table check; a
 /// database an earlier build kept gains the column, filled from each schema's kept version.
-/// Answers whether they were there already, as they are made.
-fn add_bookkeeping(tx: &mut Transaction<'_>, names: &Names) -> Result<bool> {
-    let int = int_type(tx.dialect());
+/// `revisions` is the columns of the counters' table, if it is there. Answers whether both were
+/// there already, the counters with their version.
+fn add_bookkeeping(
+    tx: &mut Transaction<'_>,
+    names: &Names,
+    revisions: Option<&Columns>,
+) -> Result<bool> {
     let mut kept = true;
     if !names.tables.has(VERSION_TABLE) {
         kept = false;
-        tx.batch(&format!(
-            "CREATE TABLE {VERSION_TABLE} (name TEXT PRIMARY KEY, version {int} NOT NULL)"
-        ))?;
+        tx.batch(&version_table(tx.dialect()))?;
     }
     if !names.tables.has(REVISIONS) {
         kept = false;
-        tx.batch(&format!(
-            "CREATE TABLE {REVISIONS} (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, \
-             revision {int} NOT NULL, version {int})"
-        ))?;
-    } else if !columns(tx, REVISIONS)?.contains_key("version") {
+        tx.batch(&revisions_table(tx.dialect()))?;
+    } else if revisions.is_none_or(|columns| !columns.contains_key("version")) {
         kept = false;
+        let int = int_type(tx.dialect());
         tx.batch(&format!("ALTER TABLE {REVISIONS} ADD COLUMN version {int}"))?;
         tx.execute(
             &format!(
@@ -761,7 +895,12 @@ fn record(tx: &mut Transaction<'_>, name: &str, version: i64) -> Result<()> {
     .map(|_| ())
 }
 
-fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema, names: &Names) -> Result<()> {
+fn make_new(
+    tx: &mut Transaction<'_>,
+    schema: &RecordSchema,
+    names: &Names,
+    digests: bool,
+) -> Result<()> {
     let dialect = tx.dialect();
     refuse_case_twins(schema, names)?;
     // A table already there under a declared name was made by someone else: it is checked
@@ -776,7 +915,7 @@ fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema, names: &Names) -> R
     }
     record(tx, &schema.name, schema.version)?;
     let names = Names::read(tx)?;
-    settle(tx, schema, names, true)
+    settle(tx, schema, names, true, digests)
 }
 
 /// Makes the indexes and unique constraints naming the revision that the declared tables of an
@@ -943,7 +1082,7 @@ pub(super) fn spelled(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<Vec
 }
 
 /// The stored types a column of `kind` reads and writes as this crate needs.
-fn accepted(kind: ColumnKind, dialect: Dialect) -> &'static [&'static str] {
+pub(super) fn accepted(kind: ColumnKind, dialect: Dialect) -> &'static [&'static str] {
     let postgres = dialect == Dialect::Postgres;
     match kind {
         ColumnKind::Int if postgres => &["int8", "int4", "int2"],
@@ -1106,7 +1245,11 @@ fn take_unique(
 }
 
 /// The statement that makes `unique` on `def`'s table.
-fn unique_statement(def: &Def, unique: &super::table::Unique, dialect: Dialect) -> String {
+pub(super) fn unique_statement(
+    def: &Def,
+    unique: &super::table::Unique,
+    dialect: Dialect,
+) -> String {
     let columns: Vec<String> = def
         .stored_columns(&unique.columns)
         .iter()
@@ -1183,6 +1326,10 @@ fn run_step(
         .ok_or_else(|| Error::usage(format!("no table {}", step.table())))?;
     let dialect = tx.dialect();
     refuse_others(tx, schema, step)?;
+    if step.drops_by_name() {
+        // What goes by its name may be another schema's, whose next open then looks.
+        current::forget_others(tx, &schema.name)?;
+    }
     match &step.0 {
         StepKind::AddTable(_) => {
             if !names(tx, &Catalog::Tables)?.contains(&def.name.to_ascii_lowercase()) {
@@ -1449,9 +1596,7 @@ fn instant_unlike(
     }
     let microseconds = match dialect {
         Dialect::Postgres => stored.kind.starts_with("timestamptz"),
-        _ => {
-            stored.kind == "INTEGER" && held.names.statement(table).contains(&micros_check(name))
-        }
+        _ => stored.kind == "INTEGER" && held.names.statement(table).contains(&micros_check(name)),
     };
     if !microseconds && !stored.kind.starts_with("timestamptz") {
         let what = if stored.kind == "INTEGER" {

@@ -215,6 +215,7 @@ pub fn coqui_db::records::Step::fmt(&self, &mut core::fmt::Formatter<'_>) -> cor
 pub struct coqui_db::records::Store
 impl coqui_db::records::Store
 pub fn coqui_db::records::Store::attach(&mut self, &coqui_db::records::RecordSchema) -> coqui_db::Result<()>
+pub fn coqui_db::records::Store::check(&self) -> coqui_db::Result<()>
 pub fn coqui_db::records::Store::database(&self) -> core::option::Option<&coqui_db::Database>
 pub fn coqui_db::records::Store::listen(&self, &[&str]) -> coqui_db::Result<coqui_db::Listener>
 pub fn coqui_db::records::Store::listens(&self) -> bool

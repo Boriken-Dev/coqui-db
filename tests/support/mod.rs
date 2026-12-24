@@ -54,6 +54,71 @@ pub fn postgres() -> Fixture {
     }
 }
 
+/// A role that may use the test schema and not create in it, dropped with this.
+#[cfg(feature = "testing")]
+pub struct Role {
+    pub name: String,
+    server: String,
+    schema: String,
+}
+
+#[cfg(feature = "testing")]
+impl Role {
+    pub fn new(server: &str, schema: &str) -> Self {
+        let name = format!("coqui_db_ro_{}", &schema[schema.len() - 12..]);
+        coqui_db::testing::admin(
+            &Location::parse(server).unwrap(),
+            &format!(
+                "CREATE ROLE {name} LOGIN PASSWORD 'ro-pass'; \
+                 GRANT USAGE ON SCHEMA {schema} TO {name}"
+            ),
+        )
+        .unwrap();
+        Self {
+            name,
+            server: server.to_owned(),
+            schema: schema.to_owned(),
+        }
+    }
+
+    /// Gives it `rights` on every table the schema holds now.
+    pub fn grant(&self, rights: &str) {
+        coqui_db::testing::admin(
+            &Location::parse(&self.server).unwrap(),
+            &format!(
+                "GRANT {rights} ON ALL TABLES IN SCHEMA {} TO {}",
+                self.schema, self.name
+            ),
+        )
+        .unwrap();
+    }
+
+    pub fn location(&self) -> Location {
+        let (scheme, rest) = self.server.split_once("://").unwrap();
+        let (_, host) = rest.split_once('@').unwrap();
+        let (host, query) = host.split_once('?').unwrap_or((host, ""));
+        let separator = if query.is_empty() { "" } else { "&" };
+        Location::parse(&format!(
+            "{scheme}://{}:ro-pass@{host}?{query}{separator}options=-c%20search_path%3D{}",
+            self.name, self.schema
+        ))
+        .unwrap()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Drop for Role {
+    fn drop(&mut self) {
+        let _ = coqui_db::testing::admin(
+            &Location::parse(&self.server).unwrap(),
+            &format!(
+                "DROP OWNED BY {name}; DROP ROLE IF EXISTS {name}",
+                name = self.name
+            ),
+        );
+    }
+}
+
 /// Runs `$body` with `$fixture` bound to a fresh database, once for each dialect: a test of the
 /// name on SQLite, and an ignored one on PostgreSQL that fails when its server is not set.
 #[macro_export]

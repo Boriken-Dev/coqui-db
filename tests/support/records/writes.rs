@@ -1903,11 +1903,16 @@ pub fn counters_carry_their_schema_version_and_an_older_database_gains_it(maker:
     };
     assert_eq!(counter_versions(maker, "kept"), at(1));
     drop(store);
-    // A database an earlier build kept: its counters carry no version.
+    // A database an earlier build kept: its counters carry no version, its schemas no digest.
     maker
         .database()
         .unwrap()
-        .write(|tx| tx.batch("ALTER TABLE coqui_db_revisions DROP COLUMN version"))
+        .write(|tx| {
+            tx.batch(
+                "ALTER TABLE coqui_db_revisions DROP COLUMN version; \
+                 ALTER TABLE coqui_db_schema DROP COLUMN digest",
+            )
+        })
         .unwrap();
     let old = maker
         .store(&v1)

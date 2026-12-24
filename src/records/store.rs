@@ -92,8 +92,13 @@ impl Store {
     /// database the schema has never opened is made as the schema declares and runs no step,
     /// unless it holds a table [`existing`](super::RecordSchemaBuilder::existing) names: then it
     /// starts at that version. An older one runs each step above its stored version. All of it
-    /// is one write transaction: a refused step leaves the database as it was. Nothing is
-    /// written when nothing is missing.
+    /// is one write transaction: a refused step leaves the database as it was.
+    ///
+    /// The transaction ends by keeping, beside the schema's version, a digest of what was made
+    /// and checked. An open that would write the same version and digest asks one question, takes
+    /// no lock and ends there, so it does not notice what was changed by hand since: that is
+    /// [`check`](Self::check). A changed declaration, and a build of this crate that makes
+    /// something differently, have another digest and are checked whole.
     ///
     /// # Errors
     ///
@@ -159,6 +164,22 @@ impl Store {
             None => self.schemas.push(schema.clone()),
         }
         Ok(())
+    }
+
+    /// Checks the database whole against every schema the store has opened or attached: each
+    /// table, column, index, unique constraint and object they declare, as an open does that
+    /// finds no digest of its schema (see [`with_database`](Self::with_database)). It reads one
+    /// snapshot, takes no lock, and makes and changes nothing, the digests included.
+    ///
+    /// It finds what an open of a database already at its version does not look for: a table
+    /// changed by hand, an index that was dropped, a dump that was not restored whole.
+    ///
+    /// # Errors
+    ///
+    /// `SchemaLacking`, naming each thing the first schema at fault lacks or keeps otherwise than
+    /// declared; `SchemaNewer` once a newer build has brought one to its version.
+    pub fn check(&self) -> Result<()> {
+        sql::check(&self.database, &self.schemas)
     }
 
     /// Drops every table the record schema `name` owns, with its rows, and removes its version

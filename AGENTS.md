@@ -533,6 +533,7 @@ impl Store {
     pub fn open(location: Location, schema: &RecordSchema, settings: Settings) -> Result<Store>;
     pub fn with_database(database: Database, schema: &RecordSchema) -> Result<Store>;
     pub fn attach(&mut self, schema: &RecordSchema) -> Result<()>;   // another schema's tables, in the same transactions
+    pub fn check(&self) -> Result<()>;       // the whole check an open may skip, of every schema opened or attached; writes nothing
     pub fn retire(&self, name: &str, rows: Retire) -> Result<Vec<Retired>>;   // drops a schema's tables and bookkeeping
     pub fn database(&self) -> Option<&Database>;
     pub fn schema(&self) -> &RecordSchema;   // the one opened with, at its current version
@@ -608,8 +609,8 @@ On SQL: `Int` is `INTEGER`/`BIGINT`, the instant kinds are as below, `Real`
 `REAL`/`DOUBLE PRECISION`, `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
 `Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
-revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version,
-by its name), `coqui_db_revisions` (a counter per table, the schema that owns the table, and the version of
+revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version
+and digest, by its name: "One question", below), `coqui_db_revisions` (a counter per table, the schema that owns the table, and the version of
 that schema the counter carries) and, once a
 schema declares `objects`, `coqui_db_objects` (a digest of each declared index and view): a
 table, field or key column whose name starts with `coqui_db_` is refused, and a field may be called
@@ -939,12 +940,53 @@ space before the quote. A nested column is `Usage`; a mistake in the query itsel
 database's error.
 
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
-(serialized by an advisory lock on PostgreSQL). One database holds several schemas side by side, each
+(serialized by an advisory lock on PostgreSQL), unless it already is ("One question", below). One
+database holds several schemas side by side, each
 with its own version under its name; a table belongs to the schema that made or adopted it, and
 another schema declaring it is `Usage`. Table names compare without letter case wherever the store
 compares them (owners, steps, copies, `retire`), as SQLite compares them, on both databases: a
 declared table, or a copy's `from`, whose name differs only by case from a table in the database is
 `Usage` and changes nothing.
+
+**One question.** An open that made or checked a schema's tables whole ends by keeping a digest beside
+the schema's version, in the same transaction. The next `open`, `with_database` or `attach` of the
+schema reads the two in one statement, outside any transaction and with no lock, and ends there when
+they are what this build would write: one round trip on PostgreSQL, whatever the number of tables and
+whoever holds the lock. A newer version is `SchemaNewer` there. Anything else (no digest, another one,
+an older version, a question that fails) goes the full way: the lock, the same question again (another
+process may have just done the work), then the steps and the check of every table, in a number of
+statements that does not grow with the tables when there is nothing to make. Each schema keeps its own
+digest, so an attached one asks its own question, and a new or changed one costs only its own check.
+
+- The digest is FNV-1a of 128 bits, the same on every platform, over the schema's name and version and,
+  for the database's dialect, every statement the store makes its tables, columns, indexes, unique
+  constraints, SQLite virtual tables and triggers, declared `objects` and own bookkeeping with, the types
+  it accepts for each column, and each table's counter and owner. So a declaration changed without a new
+  version, and a build of this crate that makes or checks something differently, are checked whole. Two
+  builds that differ so at one version, opening in turn, each check whole.
+- Not in it, as an open at the schema's version does not look at them: the steps, `oldest`, `existing`,
+  `require_hold`, a field's default.
+- **What an open does not notice**: what was changed since by hand or by SQL (a column dropped, an index
+  missing, a counter's row deleted), and a declared object of SQL dropped by hand, which is then not made
+  again. **`Store::check`** finds it: the full check of every schema the store has opened or attached, in
+  one read transaction with no lock, on a read-only store too; `SchemaLacking` names what is missing or
+  otherwise (a declared unique held under another name included), and nothing is made, changed or
+  written. To have the next open go the full way instead, and make again what an open makes, clear the
+  digest: `UPDATE coqui_db_schema SET digest = NULL WHERE name = '…'`.
+- A read-only open takes the digest and never writes one; with none it checks whole each time.
+- On PostgreSQL the digest names the table that keeps it (its OID), so one that a dump brought along
+  vouches for nothing: the first open of a restored database checks it whole. A SQLite file copied is
+  the same database.
+- **Beside builds of commit 02411b6 and before**, which know no digest: a store they made gets the full
+  check once, then its digest. They open and write a store that has one, and leave it as it was. It
+  does not hold once such a build runs a step (it raises the version, which the digest covers) or retires
+  the schema (the digest goes with the row). What such a build can change unseen, at the same version: the
+  name of a unique constraint, where it declares one of the same columns under another name; and an index,
+  view or trigger of another schema that a step of its own names in `replacing` or `dropping`. This
+  build's such steps clear the digest of every other schema.
+- A role that may read `coqui_db_schema` and not write it opens the store and keeps no digest. Adding the
+  column to a store of an earlier build waits at most 0.5 s for its readers, else the open succeeds
+  without it and the next one tries again.
 
 `attach` brings another schema up to date on the store's database as `with_database` does, and makes
 its tables usable from the store's transactions, so one `write` changes tables of several schemas
@@ -1168,8 +1210,10 @@ Limits:
 - A table an earlier build made (commit 0f0649b and before) keeps what it got then: a revision
   column with no default and, when a copy made it in place on PostgreSQL, a primary key named
   `coqui_db_copy_<hash>_pkey`. Nothing alters or renames it; a later copy of the table makes it new.
-- An opener waiting for another's upgrade waits within `lock_timeout` and `statement_timeout`
-  (15 s by default), then fails `TimedOut`.
+- An opener that has something to make, step or check whole waits for another's upgrade within
+  `lock_timeout` and `statement_timeout` (the shorter; 15 s by default; `busy_timeout`, 30 s, on
+  SQLite), then fails `TimedOut`: a healthy opener still ends so when the making takes longer, as
+  many tables from far away do. One with nothing to do waits for nobody.
 - A write that ends in `Conflict` may still move the table's counter, so a reader of changes takes
   the counter, not the highest row revision, as its cursor.
 - Table names: declare a name as the database spells it; one that differs from it only by letter

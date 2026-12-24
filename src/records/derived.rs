@@ -19,7 +19,7 @@ use crate::error::{Error, ErrorKind, Result};
 #[cfg(feature = "testing")]
 use crate::lex::{Brackets, Skipped, skip};
 use crate::transaction::Transaction;
-use crate::value::Value;
+use crate::value::{Row, Value};
 
 /// The alias of a mapping table inside a statement: a table's name never starts so.
 const MAPPED: &str = "coqui_db_m";
@@ -234,6 +234,19 @@ fn shape(def: &Def, declared: &Declared, name: &str) -> Option<Shape> {
             })
         }
         Declared::Hash(_) => None,
+    }
+}
+
+/// The statements that make `declared` of `def`, on `dialect`.
+pub(super) fn statements(def: &Def, declared: &Declared, dialect: Dialect) -> Vec<String> {
+    match dialect {
+        Dialect::Postgres => vec![postgres_create(
+            def,
+            declared,
+            &index_name(def, declared),
+            &quote(&def.name),
+        )],
+        _ => sqlite_create(def, declared),
     }
 }
 
@@ -500,21 +513,13 @@ fn make(tx: &mut Transaction<'_>, def: &Def, declared: &Declared) -> Result<()> 
     if !is_missing(def, declared, tx.dialect(), &held) {
         return Ok(());
     }
-    match tx.dialect() {
-        Dialect::Postgres => tx.batch(&postgres_create(
-            def,
-            declared,
-            &index_name(def, declared),
-            &quote(&def.name),
-        )),
-        _ => {
-            drop_parts(tx, def, declared)?;
-            for statement in sqlite_create(def, declared) {
-                tx.batch(&statement)?;
-            }
-            Ok(())
-        }
+    if tx.dialect() == Dialect::Sqlite {
+        drop_parts(tx, def, declared)?;
     }
+    for statement in statements(def, declared, tx.dialect()) {
+        tx.batch(&statement)?;
+    }
+    Ok(())
 }
 
 /// Drops SQLite's virtual table, mapping table and triggers of `declared`, where present.
@@ -841,49 +846,67 @@ pub(crate) fn index_names(def: &Def) -> Vec<String> {
         .collect()
 }
 
-/// Refuses, before anything is made, a SQLite library that cannot keep what the tables
-/// declare: FTS5 and a delete from a contentless FTS5 table (3.43) for a text index, the R*Tree
-/// for a bounds index.
+/// What a query of SQLite selects to learn what [`Library`] holds.
+pub(super) const LIBRARY: &str = "sqlite_compileoption_used('ENABLE_FTS5'), \
+     sqlite_compileoption_used('ENABLE_RTREE'), sqlite_version()";
+
+/// What the SQLite library of this process can keep.
+pub(super) struct Library {
+    fts5: bool,
+    rtree: bool,
+    version: String,
+}
+
+impl Library {
+    /// What [`LIBRARY`] answered, from the column `at` of `row` on.
+    pub(super) fn read(row: &Row, at: usize) -> Result<Self> {
+        Ok(Self {
+            fts5: row.int(at)? != 0,
+            rtree: row.int(at + 1)? != 0,
+            version: row.text(at + 2)?,
+        })
+    }
+
+    /// What it lacks of what `defs` declare: FTS5 and a delete from a contentless FTS5 table
+    /// (3.43) for a text index, the R*Tree for a bounds index.
+    pub(super) fn lacks(&self, defs: &[Def]) -> Vec<String> {
+        let text = defs
+            .iter()
+            .flat_map(|def| &def.declared)
+            .any(|declared| matches!(declared, Declared::Text { .. }));
+        let bounds = defs.iter().any(|def| def.bounds().is_some());
+        let mut parts = self
+            .version
+            .split('.')
+            .map(|part| part.parse::<i64>().unwrap_or(0));
+        let held = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        let mut lacking = Vec::new();
+        if text && !self.fts5 {
+            lacking.push("FTS5, which a text index needs".to_owned());
+        }
+        if text && held < SQLITE_LEAST {
+            lacking.push(format!(
+                "version {}.{} or later, which a text index needs (this is {})",
+                SQLITE_LEAST.0, SQLITE_LEAST.1, self.version
+            ));
+        }
+        if bounds && !self.rtree {
+            lacking.push("the R*Tree, which a bounds index needs".to_owned());
+        }
+        lacking
+    }
+}
+
+/// Refuses, before anything is made, a SQLite library that cannot keep what the tables declare.
 pub(crate) fn refuse_unsupported(tx: &mut Transaction<'_>, defs: &[Def]) -> Result<()> {
     if tx.dialect() != Dialect::Sqlite {
         return Ok(());
     }
-    let text = defs
-        .iter()
-        .flat_map(|def| &def.declared)
-        .any(|declared| matches!(declared, Declared::Text { .. }));
-    let bounds = defs.iter().any(|def| def.bounds().is_some());
-    if !text && !bounds {
-        return Ok(());
-    }
-    let options: Vec<String> = tx
-        .query("SELECT compile_options FROM pragma_compile_options", &[])?
-        .iter()
-        .map(|row| row.text(0))
-        .collect::<Result<_>>()?;
-    let has = |option: &str| options.iter().any(|held| held == option);
-    let version = tx
-        .query_opt("SELECT sqlite_version()", &[])?
-        .map(|row| row.text(0))
-        .transpose()?
-        .unwrap_or_default();
-    let mut parts = version
-        .split('.')
-        .map(|part| part.parse::<i64>().unwrap_or(0));
-    let held = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    let mut lacking = Vec::new();
-    if text && !has("ENABLE_FTS5") {
-        lacking.push("FTS5, which a text index needs".to_owned());
-    }
-    if text && held < SQLITE_LEAST {
-        lacking.push(format!(
-            "version {}.{} or later, which a text index needs (this is {version})",
-            SQLITE_LEAST.0, SQLITE_LEAST.1
-        ));
-    }
-    if bounds && !has("ENABLE_RTREE") {
-        lacking.push("the R*Tree, which a bounds index needs".to_owned());
-    }
+    let rows = tx.query_once(&format!("SELECT {LIBRARY}"), &[])?;
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::invalid_data("SQLite did not say what it is"))?;
+    let lacking = Library::read(row, 0)?.lacks(defs);
     if lacking.is_empty() {
         return Ok(());
     }
