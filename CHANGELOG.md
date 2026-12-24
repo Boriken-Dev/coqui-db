@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `Store::check`, the whole check of every schema a store has opened or attached, on demand: an open
   that finds its digest does not look for what was changed by hand since. It names a counter of another
   version than its schema's too.
+- A digest that cannot be kept (a role that may not write it, a table others are reading) is logged at
+  `warn`, with what it costs and why: the open succeeds, and so does every later one, checking whole.
 - The whole check of a record schema reads the catalog in the same few statements for any number of
   tables, and a read-only open that finds a declared unique under another name, or a declared object
   missing, says so as `SchemaLacking`.

@@ -19,7 +19,7 @@ driver: it reads a `Location`, a `Schema`'s text, a `Row` and the `Lease` rule. 
 `DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`, `Isolation`, `Stats`, `Leases`,
 `Claims`, `Listener`, `Event` and `Notification` exist with `sqlite` or `postgres`; only `postgres`
 listens. The crate holds no `unsafe` (`#![forbid(unsafe_code)]`), no `static` and no logger;
-with a driver it emits `tracing` events at `debug`.
+with a driver it emits `tracing` events at `debug`, and one at `warn` (Records, "One question").
 
 The root re-exports `Database`, `DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`,
 `Isolation`, `Stats`, `Answer`, `Lease`, `Leases`, `Claims`, `Listener`, `Event`, `Notification`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
@@ -997,7 +997,8 @@ digest, so an attached one asks its own question, and a new or changed one costs
   by the version the counters carry.
 - A role that may read `coqui_db_schema` and not write it opens the store and keeps no digest. Adding the
   column to a store of an earlier build waits at most 0.5 s for its readers, else the open succeeds
-  without it and the next one tries again.
+  without it and the next one tries again. Either is logged at `warn`, with the schema, what it costs
+  (every open checks all of its tables under the lock) and the failure that says why.
 
 `attach` brings another schema up to date on the store's database as `with_database` does, and makes
 its tables usable from the store's transactions, so one `write` changes tables of several schemas
@@ -1259,7 +1260,8 @@ impl Settings { pub fn non_defaults(&self) -> Vec<NonDefault>; }
 
 `non_defaults()` (also on the builder and the database) lists each setting that differs, as
 `{setting, value, default}`; a password shows as `String(***)`, and the builder's and database's add
-`sslmode` when it is `require` or `disable`. Nothing is logged above `debug`. With `guatiao`,
+`sslmode` when it is `require` or `disable`. None of it is
+logged above `debug`. With `guatiao`,
 `password` is not a key of the settings (guatiao has its own secret type): set it through the
 builder.
 

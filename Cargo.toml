@@ -60,6 +60,9 @@ rcgen = "0.14"
 # A Database is used and dropped on both kinds of Tokio runtime.
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
+# What a database logs, read back.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

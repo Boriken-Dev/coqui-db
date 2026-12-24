@@ -242,10 +242,11 @@ pub(super) fn keep(tx: &mut Transaction<'_>, schema: &RecordSchema, column: bool
                 "ROLLBACK TO SAVEPOINT {SAVEPOINT}; RELEASE SAVEPOINT {SAVEPOINT}"
             ))?;
             tx.undone(true);
-            tracing::debug!(
+            tracing::warn!(
                 schema = %schema.name,
                 %failure,
-                "the digest of a record schema is not kept: its next open checks it whole"
+                "the digest of a record schema could not be kept, so every open of it checks all \
+                 of its tables under the lock, until one keeps it"
             );
             Ok(())
         }
