@@ -28,8 +28,9 @@ cargo add coqui-db --features sqlite,postgres
   and `Database::read_lone` sends one statement with no transaction around it. A transaction is
   never retried for the caller.
 - **Schemas.** A `Schema` holds the tables, indexes and views for each dialect. Opening makes what is
-  missing under an advisory lock, so two openers at once make it once, and runs nothing when nothing
-  is missing, so a role without the right to create opens a finished database.
+  missing under an advisory lock, so two openers at once make it once. A database that has everything
+  is asked one question and no lock is taken, so a role without the right to create opens it, and an
+  open waits for nobody.
 - **Values.** `Value` is `Null`, `Int`, `Real`, `Text` or `Bytes`. PostgreSQL binds a parameter it
   infers as `BOOL`, `INT2`, `INT4`, `INT8`, `FLOAT8`, `TEXT`, `VARCHAR` or `BYTEA`; one it infers as
   `box`, `jsonb`, `timestamptz` or `float4` fails at bind time, so cast in the SQL (`$1::text::jsonb`,

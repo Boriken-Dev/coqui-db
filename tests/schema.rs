@@ -5,8 +5,9 @@
 mod support;
 
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
-use coqui_db::{Database, ErrorKind, Schema, Text};
+use coqui_db::{Database, Dialect, ErrorKind, Schema, Text};
 
 fn schema_of(version: i64, objects: &str) -> Schema {
     Schema::builder("vt", version)
@@ -257,6 +258,134 @@ on_each_dialect!(
         assert_eq!(names(&open()), ["a", "b"], "one row is fewer than two");
     }
 );
+
+/// A schema with a table, an index, a view and a seed of two rows, whose count is asked by
+/// `count_query`.
+fn seeded(version: i64, count_query: &str) -> Schema {
+    Schema::builder("vt", version)
+        .objects(
+            Text::new()
+                .sqlite(format!(
+                    "{SEEDED} CREATE VIEW IF NOT EXISTS seen AS SELECT name FROM seeds"
+                ))
+                .postgres(format!(
+                    "{SEEDED} CREATE OR REPLACE VIEW seen AS SELECT name FROM seeds"
+                )),
+        )
+        .seed(
+            Text::new()
+                .shared("INSERT INTO seeds (name) VALUES ('a'), ('b') ON CONFLICT DO NOTHING"),
+            count_query,
+            2,
+        )
+        .build()
+        .unwrap()
+}
+
+const SEEDED: &str = "CREATE TABLE IF NOT EXISTS vt (version INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS Seeds (name TEXT PRIMARY KEY, n INTEGER);
+     CREATE INDEX IF NOT EXISTS seeds_n ON seeds (n);";
+const COUNT: &str = "SELECT count(*) FROM seeds -- all of them";
+
+/// Opens `schema` at the fixture's place and answers the statements and transactions it took.
+fn asked(fixture: &support::Fixture, schema: Schema) -> coqui_db::Result<(u64, u64)> {
+    let stats = Database::builder(fixture.location.clone())
+        .schema(schema)
+        .open()?
+        .stats();
+    Ok((stats.statements, stats.transactions))
+}
+
+on_each_dialect!(
+    an_open_with_everything_in_place_asks_one_question,
+    |fixture| {
+        assert!(asked(&fixture, seeded(1, COUNT)).unwrap().0 > 1);
+        assert_eq!(asked(&fixture, seeded(1, COUNT)).unwrap(), (1, 0));
+        // A query that cannot stand inside another is asked by itself.
+        let alone = seeded(1, "SELECT count(*) FROM seeds;");
+        assert_eq!(asked(&fixture, alone).unwrap().1, 2);
+        // A database of a newer version is refused as ever.
+        assert!(asked(&fixture, seeded(2, COUNT)).unwrap().0 > 1);
+        assert_eq!(asked(&fixture, seeded(2, COUNT)).unwrap(), (1, 0));
+        let refused = asked(&fixture, seeded(1, COUNT)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::SchemaNewer);
+        assert_eq!(
+            refused.to_string(),
+            "the database schema is version 2; this build knows versions up to 1"
+        );
+    }
+);
+
+on_each_dialect!(
+    what_an_open_would_do_is_seen_by_its_one_question,
+    |fixture| {
+        asked(&fixture, seeded(1, COUNT)).unwrap();
+        let by_hand = |statement: &str| {
+            Database::builder(fixture.location.clone())
+                .open()
+                .unwrap()
+                .write(|tx| tx.batch(statement))
+                .unwrap();
+        };
+        for gone in [
+            "DROP INDEX seeds_n",
+            "DROP VIEW seen",
+            "DELETE FROM seeds WHERE name = 'a'",
+            "DROP VIEW seen; DROP TABLE seeds",
+            "DELETE FROM vt",
+        ] {
+            by_hand(gone);
+            assert!(asked(&fixture, seeded(1, COUNT)).unwrap().0 > 1, "{gone}");
+            assert_eq!(asked(&fixture, seeded(1, COUNT)).unwrap(), (1, 0), "{gone}");
+        }
+        by_hand("ALTER TABLE seeds RENAME COLUMN n TO m");
+        let refused = asked(&fixture, seeded(1, COUNT)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+        assert!(refused.to_string().contains("table seeds lacks column n"));
+    }
+);
+
+on_each_dialect!(
+    an_open_with_nothing_to_do_does_not_wait_for_another,
+    |fixture| {
+        let schema = seeded(1, COUNT);
+        let holder = Database::builder(fixture.location.clone())
+            .schema(schema.clone())
+            .open()
+            .unwrap();
+        let limited = |schema: Schema| {
+            Database::builder(fixture.location.clone())
+                .lock_timeout(Duration::from_millis(300))
+                .busy_timeout(Duration::from_millis(300))
+                .schema(schema)
+                .open()
+        };
+        holder
+            .write(|tx| {
+                if tx.dialect() == Dialect::Postgres {
+                    // The lock of every schema whose version table is `vt`, taken by opening in here.
+                    tx.query(
+                        "SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))::text",
+                        &[lock_key("vt").into()],
+                    )?;
+                }
+                limited(schema).expect("an open with nothing to do takes no lock");
+                let refused = limited(seeded(2, COUNT)).unwrap_err();
+                assert_eq!(refused.kind(), ErrorKind::TimedOut, "{refused}");
+                Ok::<_, coqui_db::Error>(())
+            })
+            .unwrap();
+    }
+);
+
+/// The key a schema whose version table is `name` locks on when it is given none: FNV-1a of 32
+/// bits, folded to 31.
+fn lock_key(name: &str) -> i64 {
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    i64::from(hash & 0x7fff_ffff)
+}
 
 #[cfg(feature = "testing")]
 mod without_the_right_to_create {

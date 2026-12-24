@@ -268,8 +268,13 @@ and `CREATE OR REPLACE VIEW`; anything else is `InvalidData`. A `;` inside a str
 dollar-quoted body or a comment does not split a statement. A seed is `INSERT` statements. The
 version table is made when the objects do not make it (a `version BIGINT` column).
 
-Opening runs two write transactions, each under `pg_advisory_xact_lock(lock_key,
-hashtext(current_schema()))` on PostgreSQL:
+Opening first asks one question, outside any transaction and with no lock: the stored version, the
+names and columns the database holds of what the schema makes, and each seed's count. When the version
+is the schema's, nothing is missing and no seed is short, the open ends there, whatever another
+connection holds; a newer version is `SchemaNewer` there. It looks at all the full way looks at, so
+nothing goes unnoticed. Otherwise (or when a `count_query` cannot stand in parentheses inside another
+query, as one ending in `;`) it runs two write transactions, each under
+`pg_advisory_xact_lock(lock_key, hashtext(current_schema()))` on PostgreSQL:
 
 1. Read the stored version and refuse a newer one (`SchemaNewer`) before anything is made; make the
    missing tables; run each seed whose `count_query` answers fewer than `fewer_than`; run the steps

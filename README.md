@@ -18,8 +18,8 @@ a schema brings its own database up to date. See the
 - **Fixed isolation** — a write reads what the last writer committed and a read sees one snapshot,
   whatever the server's default.
 - **A schema that migrates itself** — it makes what is missing, refuses what it cannot make, and
-  two openers at once make it once. Each dialect may have its own DDL (full-text and spatial
-  indexes differ).
+  two openers at once make it once. A database that already has it all is asked one question, with no
+  lock. Each dialect may have its own DDL (full-text and spatial indexes differ).
 - **Reconnects** — a connection the server closed is replaced at its next use; a server that cannot
   be reached for now is told apart from a location that never could work.
 - **Settings as data** — every setting has a default, is described field by field, and

@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- An open of a record store that already is as declared asks one question, takes no lock and ends there,
-  whatever the number of tables: the store keeps a digest of each schema beside its version
+- An open of a database that already is as declared asks one question, takes no lock and ends there,
+  whatever the number of tables: a record store keeps a digest of each schema beside its version
   (`coqui_db_schema.digest`, a new column, filled by the first open of an existing store, which checks
-  it whole). An opener with nothing to do no longer waits for, or times out behind, one that is making
-  tables.
+  it whole), and a `Schema` reads its version, names, columns and seed counts in one statement. An
+  opener with nothing to do no longer waits for, or times out behind, one that is making tables.
 - `Store::check`, the whole check of every schema a store has opened or attached, on demand: an open
   that finds its digest does not look for what was changed by hand since.
 - The whole check of a record schema reads the catalog in the same few statements for any number of
