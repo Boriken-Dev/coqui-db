@@ -6,7 +6,7 @@
 //! and never as a step.
 
 use super::derived;
-use super::sql::{Catalog, OBJECTS, REVISIONS, VERSION_TABLE, counters, names, quote, spelled};
+use super::sql::{Catalog, OBJECTS, REVISIONS, VERSION_TABLE, counters, lock, names, quote, spelled};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
@@ -35,13 +35,8 @@ pub struct Retired {
 /// Drops the tables the schema `name` owns, its version and its counters, in one transaction.
 pub(super) fn retire(database: &Database, name: &str, rows: Retire) -> Result<Vec<Retired>> {
     database.write(|tx| {
-        if tx.dialect() == Dialect::Postgres {
-            // The lock an opener takes to upgrade: no schema is upgraded while one is retired.
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('coqui_db_schema'), hashtext(current_schema()))",
-                &[],
-            )?;
-        }
+        // No schema is upgraded while one is retired.
+        lock(tx)?;
         let tables = names(tx, &Catalog::Tables)?;
         if !tables.contains(VERSION_TABLE) || !tables.contains(REVISIONS) {
             return Ok(Vec::new());

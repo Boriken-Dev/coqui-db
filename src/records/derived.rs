@@ -9,9 +9,8 @@
 //! table (FTS5, R*Tree) beside the table, its rows named by the key when that is one whole
 //! number and otherwise by a mapping table of the key, kept in step by three triggers.
 
-use alloc::collections::BTreeSet;
-
 use super::filter::named_columns;
+use super::held::{Names, Spelled};
 use super::render::{key_columns, quote, written};
 use super::sql::{Catalog, OBJECTS, columns, made_name, names, owner_of, part_type};
 use super::table::{Declared, Def, TextSearch, sql_columns};
@@ -456,32 +455,21 @@ pub(crate) fn sqlite_indexed(trigger: &str, name: &str) -> Option<Vec<String>> {
 }
 
 /// The names of SQLite's triggers on `table`, as written.
-fn sqlite_triggers(tx: &mut Transaction<'_>, table: Option<&str>) -> Result<Vec<String>> {
-    let rows = match table {
-        Some(table) => tx.query(
-            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = $1 \
-             COLLATE NOCASE",
-            &[Value::from(table)],
-        )?,
-        None => tx.query("SELECT name FROM sqlite_master WHERE type = 'trigger'", &[])?,
-    };
-    rows.iter().map(|row| row.text(0)).collect()
+fn sqlite_triggers(tx: &mut Transaction<'_>, table: &str) -> Result<Vec<String>> {
+    tx.query(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = $1 COLLATE NOCASE",
+        &[Value::from(table)],
+    )?
+    .iter()
+    .map(|row| row.text(0))
+    .collect()
 }
 
-/// What the database lacks of `declared` of `def`: nothing when it is all there.
-fn missing(
-    tx: &mut Transaction<'_>,
-    def: &Def,
-    declared: &Declared,
-    held: &Held,
-) -> Result<Vec<String>> {
-    let mut lacking = Vec::new();
-    let mut need = |name: String, set: &BTreeSet<String>| {
-        if !set.contains(&name.to_ascii_lowercase()) {
-            lacking.push(name);
-        }
-    };
-    match (tx.dialect(), virtual_name(def, declared)) {
+/// Whether the database lacks any part of `declared` of `def`.
+fn is_missing(def: &Def, declared: &Declared, dialect: Dialect, held: &Names) -> bool {
+    let mut lacking = false;
+    let mut need = |name: String, names: &Spelled| lacking |= !names.has(&name);
+    match (dialect, virtual_name(def, declared)) {
         (Dialect::Sqlite, Some(name)) => {
             for trigger in triggers_of(&name) {
                 need(trigger, &held.triggers);
@@ -493,51 +481,23 @@ fn missing(
         }
         _ => need(index_name(def, declared), &held.indexes),
     }
-    Ok(lacking)
+    lacking
 }
 
-/// The names a database holds, in lower case.
-struct Held {
-    tables: BTreeSet<String>,
-    indexes: BTreeSet<String>,
-    triggers: BTreeSet<String>,
-}
-
-impl Held {
-    fn read(tx: &mut Transaction<'_>) -> Result<Self> {
-        let triggers = if tx.dialect() == Dialect::Sqlite {
-            sqlite_triggers(tx, None)?
-                .iter()
-                .map(|name| name.to_ascii_lowercase())
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-        Ok(Self {
-            tables: names(tx, &Catalog::Tables)?,
-            indexes: names(tx, &Catalog::Indexes)?,
-            triggers,
-        })
-    }
-}
-
-/// Each declared index of `def` the database lacks, as an open names it.
-pub(crate) fn lacking(tx: &mut Transaction<'_>, def: &Def) -> Result<Vec<String>> {
-    let held = Held::read(tx)?;
-    let mut found = Vec::new();
-    for declared in &def.declared {
-        if !missing(tx, def, declared, &held)?.is_empty() {
-            found.push(format!("{} of table {}", declared.what(), def.name));
-        }
-    }
-    Ok(found)
+/// Each declared index of `def` that `held` lacks, as an open names it.
+pub(crate) fn lacking(def: &Def, dialect: Dialect, held: &Names) -> Vec<String> {
+    def.declared
+        .iter()
+        .filter(|declared| is_missing(def, declared, dialect, held))
+        .map(|declared| format!("{} of table {}", declared.what(), def.name))
+        .collect()
 }
 
 /// Makes `declared` of `def` from the rows there, unless the database holds it. Whatever of
 /// it is there but not whole (a virtual table whose triggers were dropped) is made again.
 fn make(tx: &mut Transaction<'_>, def: &Def, declared: &Declared) -> Result<()> {
-    let held = Held::read(tx)?;
-    if missing(tx, def, declared, &held)?.is_empty() {
+    let held = Names::read(tx)?;
+    if !is_missing(def, declared, tx.dialect(), &held) {
         return Ok(());
     }
     match tx.dialect() {
@@ -848,7 +808,7 @@ pub(crate) fn drop_of(tx: &mut Transaction<'_>, table: &str) -> Result<()> {
         return Ok(());
     }
     let mut found: Vec<String> = Vec::new();
-    for trigger in sqlite_triggers(tx, Some(table))? {
+    for trigger in sqlite_triggers(tx, table)? {
         let lower = trigger.to_ascii_lowercase();
         if (lower.starts_with("coqui_db_text_") || lower.starts_with("coqui_db_bounds_"))
             && lower.len() > 2

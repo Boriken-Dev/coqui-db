@@ -119,6 +119,22 @@ impl Tx<'_> {
         .collect()
     }
 
+    /// As [`query`](Self::query) with no statement prepared: one round trip in place of two.
+    pub(crate) fn query_once(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+        let typed: Vec<(&(dyn ToSql + Sync), Type)> = params
+            .iter()
+            .map(|value| (value as &(dyn ToSql + Sync), type_of(value)))
+            .collect();
+        match self {
+            Self::Transaction(tx) => block_on(tx.query_typed(sql, &typed)),
+            Self::Lone(client) => block_on(client.query_typed(sql, &typed)),
+        }
+        .map_err(error)?
+        .iter()
+        .map(row)
+        .collect()
+    }
+
     /// One query, with the names of its columns. The server refusing a write in the read-only
     /// transaction is `Usage`: the statement was not a read.
     pub(crate) fn answer(&self, sql: &str, params: &[Value]) -> Result<Answer> {
@@ -225,6 +241,16 @@ impl ToSql for Value {
     }
 
     tokio_postgres::types::to_sql_checked!();
+}
+
+/// The type a value is sent as when the server is not asked which it takes.
+fn type_of(value: &Value) -> Type {
+    match value {
+        Value::Null | Value::Text(_) => Type::TEXT,
+        Value::Int(_) => Type::INT8,
+        Value::Real(_) => Type::FLOAT8,
+        Value::Bytes(_) => Type::BYTEA,
+    }
 }
 
 /// The parameters of a statement, as the client takes them.

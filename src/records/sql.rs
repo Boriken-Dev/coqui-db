@@ -10,6 +10,8 @@ use core::fmt::Write as _;
 
 use super::copy;
 use super::derived;
+use super::held::{Columns, Held, HeldUnique, Names, StoredColumn};
+pub(super) use super::held::{columns, held_uniques};
 use super::instant::MICROS;
 pub(crate) use super::render::{REVISIONS, VERSION_TABLE, quote, written};
 use super::render::{key_columns, part_place};
@@ -340,43 +342,62 @@ pub(crate) fn check(database: &Database, schema: &RecordSchema) -> Result<()> {
                 ),
             )
         };
-        let tables = names(tx, &Catalog::Tables)?;
-        if !tables.contains(VERSION_TABLE) || !tables.contains(REVISIONS) {
+        let names = Names::read(tx)?;
+        if !names.tables.has(VERSION_TABLE) || !names.tables.has(REVISIONS) {
             return Err(lacking("the database holds no record schema".to_owned()));
         }
         let Some(stored) = stored_version(tx, &schema.name)? else {
             return Err(lacking("the schema has never been opened here".to_owned()));
         };
         if stored > schema.version {
-            return Err(Error::new(
-                ErrorKind::SchemaNewer,
-                format!(
-                    "the records of schema {} are at version {stored}; this build knows versions \
-                     up to {}",
-                    schema.name, schema.version
-                ),
-            ));
+            return Err(newer(schema, stored));
         }
         if stored < schema.version {
             return Err(lacking(format!(
                 "they are at version {stored}, and a writer has to run the steps above it"
             )));
         }
+        let counters = counters(tx)?;
         for def in &schema.tables {
-            if owner_of(tx, &def.name)?.as_deref() != Some(schema.name.as_str()) {
+            if owner_among(&counters, &def.name) != Some(schema.name.as_str()) {
                 return Err(lacking(format!(
                     "table {} has no counter of this schema",
                     def.name
                 )));
             }
         }
-        check_present(tx, schema)
+        let held = Held::read(tx, names, &schema.tables().collect::<Vec<_>>())?;
+        check_present(schema, tx.dialect(), &held)
     })
+}
+
+/// The refusal of records kept at version `stored`, above the one `schema` knows.
+fn newer(schema: &RecordSchema, stored: i64) -> Error {
+    Error::new(
+        ErrorKind::SchemaNewer,
+        format!(
+            "the records of schema {} are at version {stored}; this build knows versions up to {}",
+            schema.name, schema.version
+        ),
+    )
 }
 
 struct Migration<'a, 't> {
     tx: &'a mut Transaction<'t>,
     schema: &'a RecordSchema,
+}
+
+/// Takes the lock openers that make or change the tables of record schemas take turns on, to the
+/// end of the transaction: on SQLite the write transaction is it.
+pub(super) fn lock(tx: &mut Transaction<'_>) -> Result<()> {
+    if tx.dialect() == Dialect::Postgres {
+        tx.query_once(
+            "SELECT pg_advisory_xact_lock(hashtext('coqui_db_schema'), \
+             hashtext(current_schema())) IS NULL",
+            &[],
+        )?;
+    }
+    Ok(())
 }
 
 /// Names a catalog holds, in lower case.
@@ -385,39 +406,25 @@ pub(super) enum Catalog {
     Indexes,
     /// PostgreSQL's sequences; SQLite has none.
     Sequences,
-    /// Views, PostgreSQL's materialized ones included.
-    Views,
 }
 
 impl Migration<'_, '_> {
     fn run(self) -> Result<()> {
         let Self { tx, schema } = self;
-        let dialect = tx.dialect();
-        if dialect == Dialect::Postgres {
-            // Two openers upgrade once: the second waits, then finds the work done.
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('coqui_db_schema'), hashtext(current_schema()))",
-                &[],
-            )?;
-        }
-        add_bookkeeping(tx)?;
+        // Two openers upgrade once: the second waits, then finds the work done.
+        lock(tx)?;
+        let found = Names::read(tx)?;
+        let kept = add_bookkeeping(tx, &found)?;
         derived::refuse_unsupported(tx, &schema.tables)?;
         let (stored, adopted) = match stored_version(tx, &schema.name)? {
             Some(version) => (version, false),
-            None => match adopted_at(tx, schema)? {
+            None => match adopted_at(schema, &found) {
                 Some(version) => (version, true),
-                None => return make_new(tx, schema),
+                None => return make_new(tx, schema, &found),
             },
         };
         if stored > schema.version {
-            return Err(Error::new(
-                ErrorKind::SchemaNewer,
-                format!(
-                    "the records of schema {} are at version {stored}; this build knows versions \
-                     up to {}",
-                    schema.name, schema.version
-                ),
-            ));
+            return Err(newer(schema, stored));
         }
         if let Some(oldest) = schema.oldest
             && stored < oldest
@@ -467,12 +474,36 @@ impl Migration<'_, '_> {
                 }
             }
         }
-        refuse_case_twins(tx, schema)?;
-        add_counters(tx, schema)?;
-        stamp_counters(tx, schema, false)?;
-        check_present(tx, schema)?;
-        make_objects(tx, schema, adopted || stored < schema.version)
+        // Read again only once something was made or changed since.
+        let moved = adopted || stored < schema.version;
+        let found = if moved || !kept {
+            Names::read(tx)?
+        } else {
+            found
+        };
+        settle(tx, schema, found, moved)
     }
+}
+
+/// The end of every open that found or made the schema's tables, whose names are `names`: gives
+/// each its counter, takes what stands for a declared unique, refuses what is not as declared,
+/// and makes the objects declared in SQL.
+fn settle(
+    tx: &mut Transaction<'_>,
+    schema: &RecordSchema,
+    names: Names,
+    moved: bool,
+) -> Result<()> {
+    refuse_case_twins(schema, &names)?;
+    settle_counters(tx, schema)?;
+    let mut held = Held::read(tx, names, &schema.tables().collect::<Vec<_>>())?;
+    for def in &schema.tables {
+        for unique in &def.uniques {
+            take_unique(tx, def, unique, held.uniques_mut(&def.name))?;
+        }
+    }
+    check_present(schema, tx.dialect(), &held)?;
+    make_objects(tx, schema, &held.names, moved)
 }
 
 /// Sets the version of the schema's counters to the one this open brings it to: every one
@@ -507,9 +538,11 @@ fn stamp_counters(tx: &mut Transaction<'_>, schema: &RecordSchema, all: bool) ->
 
 /// Refuses a declared table whose name differs only by letter case from a table in the
 /// database, once the steps have run (a copy may change a name's case).
-fn refuse_case_twins(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+fn refuse_case_twins(schema: &RecordSchema, names: &Names) -> Result<()> {
     for def in &schema.tables {
-        refuse_case_twin(tx, &def.name)?;
+        if let Some(twin) = names.tables.twin(&def.name) {
+            return Err(case_twin(&def.name, twin));
+        }
     }
     Ok(())
 }
@@ -518,12 +551,17 @@ fn refuse_case_twins(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<
 /// open moved the schema's version (`moved`), each whose statement changed since the schema made
 /// it. A changed one at the version that made it, and a name the database holds that the schema
 /// did not make, are `SchemaLacking`: nothing is kept stale or skipped without a word.
-fn make_objects(tx: &mut Transaction<'_>, schema: &RecordSchema, moved: bool) -> Result<()> {
+fn make_objects(
+    tx: &mut Transaction<'_>,
+    schema: &RecordSchema,
+    names: &Names,
+    moved: bool,
+) -> Result<()> {
     let statements = schema.objects.of(tx.dialect());
     if statements.is_empty() {
         return Ok(());
     }
-    if !names(tx, &Catalog::Tables)?.contains(OBJECTS) {
+    if !names.tables.has(OBJECTS) {
         tx.batch(&format!(
             "CREATE TABLE {OBJECTS} (schema_name TEXT NOT NULL, name TEXT NOT NULL, \
              digest TEXT NOT NULL, PRIMARY KEY (schema_name, name))"
@@ -537,14 +575,11 @@ fn make_objects(tx: &mut Transaction<'_>, schema: &RecordSchema, moved: bool) ->
         .iter()
         .map(|row| Ok((row.text(0)?, row.text(1)?)))
         .collect::<Result<_>>()?;
-    let indexes = spelled(tx, &Catalog::Indexes)?;
-    let views = spelled(tx, &Catalog::Views)?;
     let held = |name: &str| {
-        indexes
-            .iter()
-            .chain(&views)
-            .find(|held| held.eq_ignore_ascii_case(name))
-            .cloned()
+        names
+            .indexes
+            .spelled(name)
+            .or_else(|| names.views.spelled(name))
     };
     let digests: Vec<String> = statements
         .iter()
@@ -606,7 +641,7 @@ fn make_objects(tx: &mut Transaction<'_>, schema: &RecordSchema, moved: bool) ->
                 Made::Index => "INDEX",
                 _ => "VIEW",
             };
-            tx.batch(&format!("DROP {kind} IF EXISTS {}", quote(&name)))?;
+            tx.batch(&format!("DROP {kind} IF EXISTS {}", quote(name)))?;
         }
     }
     for (position, statement) in statements.iter().enumerate() {
@@ -664,20 +699,24 @@ fn digest(statement: &str) -> String {
 /// Makes the tables that keep each schema's version and each table's revision, where missing.
 /// A counter carries the version of its schema, which the writers of the table check; a
 /// database an earlier build kept gains the column, filled from each schema's kept version.
-fn add_bookkeeping(tx: &mut Transaction<'_>) -> Result<()> {
+/// Answers whether they were there already, as they are made.
+fn add_bookkeeping(tx: &mut Transaction<'_>, names: &Names) -> Result<bool> {
     let int = int_type(tx.dialect());
-    let tables = names(tx, &Catalog::Tables)?;
-    if !tables.contains(VERSION_TABLE) {
+    let mut kept = true;
+    if !names.tables.has(VERSION_TABLE) {
+        kept = false;
         tx.batch(&format!(
             "CREATE TABLE {VERSION_TABLE} (name TEXT PRIMARY KEY, version {int} NOT NULL)"
         ))?;
     }
-    if !tables.contains(REVISIONS) {
+    if !names.tables.has(REVISIONS) {
+        kept = false;
         tx.batch(&format!(
             "CREATE TABLE {REVISIONS} (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, \
              revision {int} NOT NULL, version {int})"
         ))?;
     } else if !columns(tx, REVISIONS)?.contains_key("version") {
+        kept = false;
         tx.batch(&format!("ALTER TABLE {REVISIONS} ADD COLUMN version {int}"))?;
         tx.execute(
             &format!(
@@ -687,12 +726,12 @@ fn add_bookkeeping(tx: &mut Transaction<'_>) -> Result<()> {
             &[],
         )?;
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// The version the schema `name` was brought to, if any.
 fn stored_version(tx: &mut Transaction<'_>, name: &str) -> Result<Option<i64>> {
-    tx.query(
+    tx.query_once(
         &format!("SELECT version FROM {VERSION_TABLE} WHERE name = $1"),
         &[Value::from(name)],
     )?
@@ -703,15 +742,12 @@ fn stored_version(tx: &mut Transaction<'_>, name: &str) -> Result<Option<i64>> {
 
 /// The version a database the schema has never opened is at, when it holds a table the schema
 /// says an existing database holds.
-fn adopted_at(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<Option<i64>> {
-    let Some((version, known)) = &schema.existing else {
-        return Ok(None);
-    };
-    let tables = names(tx, &Catalog::Tables)?;
-    Ok(known
+fn adopted_at(schema: &RecordSchema, names: &Names) -> Option<i64> {
+    let (version, known) = schema.existing.as_ref()?;
+    known
         .iter()
-        .any(|table| tables.contains(&table.to_ascii_lowercase()))
-        .then_some(*version))
+        .any(|table| names.tables.has(table))
+        .then_some(*version)
 }
 
 fn record(tx: &mut Transaction<'_>, name: &str, version: i64) -> Result<()> {
@@ -725,26 +761,22 @@ fn record(tx: &mut Transaction<'_>, name: &str, version: i64) -> Result<()> {
     .map(|_| ())
 }
 
-fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+fn make_new(tx: &mut Transaction<'_>, schema: &RecordSchema, names: &Names) -> Result<()> {
     let dialect = tx.dialect();
-    refuse_case_twins(tx, schema)?;
-    let tables = names(tx, &Catalog::Tables)?;
-    let indexes = names(tx, &Catalog::Indexes)?;
+    refuse_case_twins(schema, names)?;
     // A table already there under a declared name was made by someone else: it is checked
     // below, never altered.
     for def in &schema.tables {
-        if !tables.contains(&def.name.to_ascii_lowercase()) {
+        if !names.tables.has(&def.name) {
             tx.batch(&create_table(def, &def.name, dialect))?;
-            create_indexes(tx, def, &indexes)?;
+            create_indexes(tx, def, names.indexes.lower())?;
             make_uniques(tx, def)?;
             derived::make_all(tx, def, false)?;
         }
     }
     record(tx, &schema.name, schema.version)?;
-    add_counters(tx, schema)?;
-    stamp_counters(tx, schema, false)?;
-    check_present(tx, schema)?;
-    make_objects(tx, schema, true)
+    let names = Names::read(tx)?;
+    settle(tx, schema, names, true)
 }
 
 /// Makes the indexes and unique constraints naming the revision that the declared tables of an
@@ -793,11 +825,28 @@ fn add_revision_columns(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Resu
     Ok(())
 }
 
-/// Gives each table its revision counter, owned by the schema, where it has none; refuses a
-/// table another schema owns.
-fn add_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+/// Gives each table its revision counter, owned by the schema, where it has none, and every
+/// counter of the schema its version; refuses a table another schema owns.
+fn settle_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
+    let mut stale = false;
+    let mut counted = Vec::new();
+    for row in tx.query_once(&format!("SELECT tbl, owner, version FROM {REVISIONS}"), &[])? {
+        let (table, owner) = (row.text(0)?, row.text(1)?);
+        stale |= owner == schema.name && row.opt_int(2)? != Some(schema.version);
+        counted.push((table, owner));
+    }
     for def in &schema.tables {
-        add_counter(tx, &def.name, &schema.name)?;
+        match owner_among(&counted, &def.name) {
+            Some(owner) if owner == schema.name => {}
+            Some(owner) => return Err(owned(&def.name, owner, &schema.name)),
+            None => {
+                stale = true;
+                insert_counter(tx, &def.name, &schema.name)?;
+            }
+        }
+    }
+    if stale {
+        stamp_counters(tx, schema, false)?;
     }
     Ok(())
 }
@@ -814,14 +863,24 @@ pub(super) fn counters(tx: &mut Transaction<'_>) -> Result<Vec<(String, String)>
 /// schema owns. Names compare without letter case, as SQLite compares them, on every database.
 pub(super) fn add_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) -> Result<()> {
     if let Some(other) = owner_of(tx, table)? {
-        if other != owner {
-            return Err(Error::usage(format!(
-                "table {table} belongs to the record schema {other}, and the schema {owner} \
-                 declares it too: a table belongs to one schema"
-            )));
-        }
-        return Ok(());
+        return if other == owner {
+            Ok(())
+        } else {
+            Err(owned(table, &other, owner))
+        };
     }
+    insert_counter(tx, table, owner)
+}
+
+/// The refusal of `table`, which the schema `other` owns, to the schema `owner`.
+fn owned(table: &str, other: &str, owner: &str) -> Error {
+    Error::usage(format!(
+        "table {table} belongs to the record schema {other}, and the schema {owner} declares it \
+         too: a table belongs to one schema"
+    ))
+}
+
+fn insert_counter(tx: &mut Transaction<'_>, table: &str, owner: &str) -> Result<()> {
     tx.execute(
         &format!(
             "INSERT INTO {REVISIONS} (tbl, owner, revision) VALUES ($1, $2, 0) \
@@ -846,12 +905,16 @@ pub(super) fn refuse_case_twin(tx: &mut Transaction<'_>, table: &str) -> Result<
         .into_iter()
         .find(|name| name.eq_ignore_ascii_case(table) && name != table)
     {
-        Some(twin) => Err(Error::usage(format!(
-            "table {table} differs only by letter case from table {twin} in the database: name \
-             a table one way"
-        ))),
+        Some(twin) => Err(case_twin(table, &twin)),
         None => Ok(()),
     }
+}
+
+fn case_twin(table: &str, twin: &str) -> Error {
+    Error::usage(format!(
+        "table {table} differs only by letter case from table {twin} in the database: name a \
+         table one way"
+    ))
 }
 
 /// The names a catalog holds, as the database spells them.
@@ -872,91 +935,11 @@ pub(super) fn spelled(tx: &mut Transaction<'_>, catalog: &Catalog) -> Result<Vec
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = current_schema() AND c.relkind = 'S'"
         }
-        (Dialect::Postgres, Catalog::Views) => {
-            "SELECT c.relname::text FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = current_schema() AND c.relkind IN ('v', 'm')"
-        }
-        (_, Catalog::Views) => "SELECT name FROM sqlite_master WHERE type = 'view'",
         (_, Catalog::Sequences) => "SELECT name FROM sqlite_master WHERE 0 = 1",
         (_, Catalog::Tables) => "SELECT name FROM sqlite_master WHERE type = 'table'",
         (_, Catalog::Indexes) => "SELECT name FROM sqlite_master WHERE type = 'index'",
     };
     tx.query(sql, &[])?.iter().map(|row| row.text(0)).collect()
-}
-
-/// A column as the database keeps it.
-pub(super) struct StoredColumn {
-    /// PostgreSQL's type name (`int8`, `text`, ...; `timestamptz` of microseconds, and
-    /// `timestamptz(n)` of fewer digits), or the SQLite type affinity (`INTEGER`, `TEXT`,
-    /// `BLOB`, `REAL`, `NUMERIC`).
-    pub(super) kind: String,
-    not_null: bool,
-    /// PostgreSQL's collation of a text column; empty otherwise.
-    collation: String,
-}
-
-/// The columns of the table `table`, by their names in lower case.
-pub(super) fn columns(
-    tx: &mut Transaction<'_>,
-    table: &str,
-) -> Result<BTreeMap<String, StoredColumn>> {
-    let postgres = tx.dialect() == Dialect::Postgres;
-    let sql = if postgres {
-        "SELECT a.attname::text, t.typname::text, a.attnotnull, \
-         COALESCE(co.collname::text, ''), a.atttypmod FROM pg_catalog.pg_attribute a \
-         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
-         LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation \
-         WHERE n.nspname = current_schema() AND c.relname::text = $1 \
-         AND a.attnum > 0 AND NOT a.attisdropped"
-    } else {
-        "SELECT name, type, \"notnull\", '', -1 FROM pragma_table_info($1)"
-    };
-    tx.query(sql, &[Value::from(table)])?
-        .iter()
-        .map(|row| {
-            let declared = row.text(1)?;
-            let modifier = row.int(4)?;
-            let column = StoredColumn {
-                kind: match declared.as_str() {
-                    // -1 is the type's own precision, six digits.
-                    "timestamptz" if postgres && !matches!(modifier, -1 | 6) => {
-                        format!("timestamptz({modifier})")
-                    }
-                    _ if postgres => declared,
-                    _ => sqlite_affinity(&declared).to_owned(),
-                },
-                not_null: row.int(2)? != 0,
-                collation: row.text(3)?,
-            };
-            Ok((row.text(0)?.to_ascii_lowercase(), column))
-        })
-        .collect()
-}
-
-/// The type affinity SQLite gives a column declared as `declared`
-/// (<https://sqlite.org/datatype3.html>, "Determination of Column Affinity").
-fn sqlite_affinity(declared: &str) -> &'static str {
-    let declared = declared.to_ascii_uppercase();
-    if declared.contains("INT") {
-        "INTEGER"
-    } else if ["CHAR", "CLOB", "TEXT"]
-        .iter()
-        .any(|t| declared.contains(t))
-    {
-        "TEXT"
-    } else if declared.is_empty() || declared.contains("BLOB") {
-        "BLOB"
-    } else if ["REAL", "FLOA", "DOUB"]
-        .iter()
-        .any(|t| declared.contains(t))
-    {
-        "REAL"
-    } else {
-        "NUMERIC"
-    }
 }
 
 /// The stored types a column of `kind` reads and writes as this crate needs.
@@ -1036,88 +1019,6 @@ fn unlike_typed(
     None
 }
 
-/// A unique constraint or unique index a table holds, of plain columns, on every row, checked
-/// at once and with empty values distinct: one a declared unique can be.
-pub(super) struct HeldUnique {
-    pub(super) name: String,
-    /// Its SQL columns, in order, in lower case.
-    pub(super) columns: Vec<String>,
-    /// PostgreSQL: a constraint, rather than an index alone.
-    constraint: bool,
-    /// SQLite: the index of a UNIQUE in the table's statement, which cannot be renamed or
-    /// dropped.
-    automatic: bool,
-}
-
-/// The unique constraints and unique indexes of `table` a declared unique can be, its key aside.
-pub(super) fn held_uniques(tx: &mut Transaction<'_>, table: &str) -> Result<Vec<HeldUnique>> {
-    if tx.dialect() == Dialect::Postgres {
-        // Column names joined by a control character, which no declared name holds.
-        return tx
-            .query(
-                "SELECT i.relname::text, EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con \
-                   WHERE con.conindid = x.indexrelid AND con.conrelid = x.indrelid \
-                   AND con.contype = 'u'), \
-                 (SELECT string_agg(a.attname::text, chr(31) ORDER BY k.o) \
-                   FROM unnest(x.indkey::int2[]) WITH ORDINALITY AS k(n, o) \
-                   JOIN pg_catalog.pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.n) \
-                 FROM pg_catalog.pg_index x \
-                 JOIN pg_catalog.pg_class t ON t.oid = x.indrelid \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
-                 JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid \
-                 WHERE n.nspname = current_schema() AND t.relname::text = $1 \
-                 AND x.indisunique AND NOT x.indisprimary AND x.indimmediate \
-                 AND x.indpred IS NULL AND x.indexprs IS NULL AND x.indnatts = x.indnkeyatts \
-                 AND NOT COALESCE((to_jsonb(x) ->> 'indnullsnotdistinct')::bool, false)",
-                &[Value::from(table)],
-            )?
-            .iter()
-            .map(|row| {
-                Ok(HeldUnique {
-                    name: row.text(0)?,
-                    constraint: row.int(1)? != 0,
-                    columns: row
-                        .opt_text(2)?
-                        .unwrap_or_default()
-                        .split('\u{1f}')
-                        .map(str::to_ascii_lowercase)
-                        .collect(),
-                    automatic: false,
-                })
-            })
-            .collect();
-    }
-    let mut held = Vec::new();
-    let listed = tx.query(
-        "SELECT name, origin FROM pragma_index_list($1) \
-         WHERE \"unique\" = 1 AND origin <> 'pk' AND partial = 0",
-        &[Value::from(table)],
-    )?;
-    for index in listed {
-        let name = index.text(0)?;
-        let columns: Option<Vec<String>> = tx
-            .query(
-                "SELECT name FROM pragma_index_info($1) ORDER BY seqno",
-                &[Value::from(name.as_str())],
-            )?
-            .iter()
-            .map(|column| match column.get(0) {
-                Some(Value::Text(name)) => Some(name.to_ascii_lowercase()),
-                _ => None,
-            })
-            .collect();
-        if let Some(columns) = columns {
-            held.push(HeldUnique {
-                automatic: index.text(1)? == "u",
-                name,
-                columns,
-                constraint: false,
-            });
-        }
-    }
-    Ok(held)
-}
-
 /// The SQL columns `unique` of `def` is on, in order, in lower case.
 pub(super) fn unique_sql_columns(def: &Def, unique: &super::table::Unique) -> Vec<String> {
     def.stored_columns(&unique.columns)
@@ -1127,45 +1028,57 @@ pub(super) fn unique_sql_columns(def: &Def, unique: &super::table::Unique) -> Ve
 }
 
 /// What a table holds of a declared unique.
-pub(super) enum Taken {
-    /// It, by its name, on its columns, or one on its columns taken and renamed.
+enum Taken {
+    /// It, by its name, on its columns.
     Same,
     /// One of its name on other columns.
     Differs,
+    /// One of its columns under another name, at this position of those the table holds.
+    Named(usize),
     /// Nothing of its name or its columns.
     Missing,
 }
 
-/// Finds the declared `unique` of `def` in the database: by its name, or else one of the same
-/// columns under another name, which is renamed to it. SQLite cannot rename the index of a
-/// UNIQUE in a table's statement: the declared index is made beside it.
-pub(super) fn take_unique(
-    tx: &mut Transaction<'_>,
-    def: &Def,
-    unique: &super::table::Unique,
-) -> Result<Taken> {
-    let held = held_uniques(tx, &def.name)?;
+/// Finds the declared `unique` of `def` among those its table holds: by its name, or else one
+/// of the same columns under another name.
+fn find_unique(def: &Def, unique: &super::table::Unique, held: &[HeldUnique]) -> Taken {
     let wanted = unique_sql_columns(def, unique);
     if let Some(found) = held
         .iter()
         .find(|held| held.name.eq_ignore_ascii_case(&unique.name))
     {
-        return Ok(if found.columns == wanted {
+        return if found.columns == wanted {
             Taken::Same
         } else {
             Taken::Differs
-        });
+        };
     }
     // One the table declares under its own name is that one's, never this one's.
-    let Some(found) = held.iter().find(|held| {
-        held.columns == wanted
-            && !def
-                .uniques
-                .iter()
-                .any(|other| other.name.eq_ignore_ascii_case(&held.name))
-    }) else {
-        return Ok(Taken::Missing);
+    held.iter()
+        .position(|held| {
+            held.columns == wanted
+                && !def
+                    .uniques
+                    .iter()
+                    .any(|other| other.name.eq_ignore_ascii_case(&held.name))
+        })
+        .map_or(Taken::Missing, Taken::Named)
+}
+
+/// Finds the declared `unique` of `def` as [`find_unique`] does, and renames one of the same
+/// columns under another name to it. SQLite cannot rename the index of a UNIQUE in a table's
+/// statement: the declared index is made beside it. `held` is then as the table is.
+fn take_unique(
+    tx: &mut Transaction<'_>,
+    def: &Def,
+    unique: &super::table::Unique,
+    held: &mut Vec<HeldUnique>,
+) -> Result<Taken> {
+    let at = match find_unique(def, unique, held) {
+        Taken::Named(at) => at,
+        found => return Ok(found),
     };
+    let found = held[at].clone();
     let (table, old, new) = (quote(&def.name), quote(&found.name), quote(&unique.name));
     match tx.dialect() {
         Dialect::Postgres if found.constraint => {
@@ -1181,6 +1094,14 @@ pub(super) fn take_unique(
             }
         }
     }
+    if !found.automatic {
+        held.remove(at);
+    }
+    held.push(HeldUnique {
+        name: unique.name.clone(),
+        automatic: false,
+        ..found
+    });
     Ok(Taken::Same)
 }
 
@@ -1215,11 +1136,11 @@ pub(super) fn make_unique(
     def: &Def,
     unique: &super::table::Unique,
 ) -> Result<()> {
-    match take_unique(tx, def, unique)? {
-        Taken::Same => return Ok(()),
-        // The open's check names it.
-        Taken::Differs => return Ok(()),
-        Taken::Missing => {}
+    let mut held = held_uniques(tx, &def.name)?;
+    match take_unique(tx, def, unique, &mut held)? {
+        // The open's check names one that differs.
+        Taken::Same | Taken::Differs => return Ok(()),
+        Taken::Named(_) | Taken::Missing => {}
     }
     let columns: Vec<String> = def
         .stored_columns(&unique.columns)
@@ -1354,10 +1275,15 @@ fn refuse_others(tx: &mut Transaction<'_>, schema: &RecordSchema, step: &Step) -
 
 /// The schema that owns `table`, its name compared without letter case, if one does.
 pub(super) fn owner_of(tx: &mut Transaction<'_>, table: &str) -> Result<Option<String>> {
-    Ok(counters(tx)?
-        .into_iter()
+    Ok(owner_among(&counters(tx)?, table).map(str::to_owned))
+}
+
+/// The schema that owns `table` among `counters`, its name compared without letter case.
+fn owner_among<'c>(counters: &'c [(String, String)], table: &str) -> Option<&'c str> {
+    counters
+        .iter()
         .find(|(counted, _)| counted.eq_ignore_ascii_case(table))
-        .map(|(_, owner)| owner))
+        .map(|(_, owner)| owner.as_str())
 }
 
 /// Adds column `index` of `def` (a time spec's two), the rows already there taking its default.
@@ -1427,26 +1353,6 @@ fn sqlite_literal(value: &Value) -> Result<String> {
     })
 }
 
-/// Whether the database assigns `column` of `table` as [`Table::assigned_key`] declares it: an
-/// identity or a column with a sequence of its own on PostgreSQL, AUTOINCREMENT on SQLite.
-///
-/// [`Table::assigned_key`]: super::Table::assigned_key
-fn assigns(tx: &mut Transaction<'_>, table: &str, column: &str) -> Result<bool> {
-    if tx.dialect() == Dialect::Postgres {
-        let row = tx.query_opt(
-            "SELECT pg_get_serial_sequence($1, $2) IS NOT NULL",
-            &[Value::from(quote(table)), Value::from(column)],
-        )?;
-        return Ok(row.map(|row| row.int(0)).transpose()?.unwrap_or(0) != 0);
-    }
-    let row = tx.query_opt(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = $1 COLLATE NOCASE",
-        &[Value::from(table)],
-    )?;
-    let text = row.map(|row| row.opt_text(0)).transpose()?.flatten();
-    Ok(text.is_some_and(|text| text.to_ascii_uppercase().contains("AUTOINCREMENT")))
-}
-
 /// Whether the SQLite table `table` declares the `Timestamp` column `column` with the range
 /// check this crate gives one, which tells microseconds from an earlier layout's nanoseconds.
 pub(crate) fn keeps_microseconds(
@@ -1462,20 +1368,40 @@ pub(crate) fn keeps_microseconds(
     Ok(text.is_some_and(|text| text.contains(&micros_check(column))))
 }
 
+/// The assigned key `column` of `def` when the database does not assign it as
+/// [`Table::assigned_key`] declares it: an identity or a column with a sequence of its own on
+/// PostgreSQL, AUTOINCREMENT on SQLite.
+///
+/// [`Table::assigned_key`]: super::Table::assigned_key
+fn unassigned<'d>(def: &'d Def, dialect: Dialect, held: &Held, have: &Columns) -> Option<&'d str> {
+    let name = def.columns[def.assigned()?].name();
+    // A column that is not there is named as lacking already.
+    let stored = have.get(&name.to_ascii_lowercase())?;
+    let assigns = match dialect {
+        Dialect::Postgres => stored.sequenced,
+        _ => held
+            .names
+            .statement(&def.name)
+            .to_ascii_uppercase()
+            .contains("AUTOINCREMENT"),
+    };
+    (!assigns).then_some(name)
+}
+
 /// Why the instant `column` of `def` (at `index`), as the database keeps it in the columns
 /// `have`, is not as declared, if it is not: an earlier layout, the other instant kind, another
 /// type or nullability.
 fn instant_unlike(
-    tx: &mut Transaction<'_>,
     def: &Def,
     index: usize,
-    have: &BTreeMap<String, StoredColumn>,
-) -> Result<Vec<String>> {
-    let dialect = tx.dialect();
+    dialect: Dialect,
+    held: &Held,
+    have: &Columns,
+) -> Vec<String> {
     let column = &def.columns[index];
     let (name, table) = (column.name(), def.name.as_str());
     let Some(stored) = have.get(&name.to_ascii_lowercase()) else {
-        return Ok(vec![format!("column {name} of table {table}")]);
+        return vec![format!("column {name} of table {table}")];
     };
     let nanoseconds = nanoseconds_column(name);
     let beside = have.get(&nanoseconds.to_ascii_lowercase());
@@ -1496,7 +1422,7 @@ fn instant_unlike(
     let key = def.is_key(index);
     if column.kind() == ColumnKind::TimeSpec {
         let Some(beside) = beside else {
-            return Ok(earlier(format!("in one column of {}", stored.kind)));
+            return earlier(format!("in one column of {}", stored.kind));
         };
         let mut found: Vec<String> =
             unlike(dialect, table, name, column.kind(), nullable, key, stored)
@@ -1516,16 +1442,16 @@ fn instant_unlike(
             key,
             beside,
         ));
-        return Ok(found);
+        return found;
     }
     if beside.is_some() {
-        return Ok(earlier(format!(
-            "as a TimeSpec, its nanoseconds in {nanoseconds}"
-        )));
+        return earlier(format!("as a TimeSpec, its nanoseconds in {nanoseconds}"));
     }
     let microseconds = match dialect {
         Dialect::Postgres => stored.kind.starts_with("timestamptz"),
-        _ => stored.kind == "INTEGER" && keeps_microseconds(tx, table, name)?,
+        _ => {
+            stored.kind == "INTEGER" && held.names.statement(table).contains(&micros_check(name))
+        }
     };
     if !microseconds && !stored.kind.starts_with("timestamptz") {
         let what = if stored.kind == "INTEGER" {
@@ -1535,42 +1461,30 @@ fn instant_unlike(
         } else {
             format!("in one column of {}", stored.kind)
         };
-        return Ok(earlier(what));
+        return earlier(what);
     }
-    Ok(
-        unlike(dialect, table, name, column.kind(), nullable, key, stored)
-            .into_iter()
-            .collect(),
-    )
-}
-
-/// Whether the SQLite table `table` is `STRICT`, so a column takes only values of its type.
-fn strict(tx: &mut Transaction<'_>, table: &str) -> Result<bool> {
-    let row = tx.query_opt(
-        "SELECT strict FROM pragma_table_list($1)",
-        &[Value::from(table)],
-    )?;
-    Ok(row.map(|row| row.int(0)).transpose()?.unwrap_or(0) != 0)
+    unlike(dialect, table, name, column.kind(), nullable, key, stored)
+        .into_iter()
+        .collect()
 }
 
 /// Refuses a database that lacks a table, column or index the schema declares, or keeps a
 /// column otherwise than declared: of another type, collation or nullability, or an instant in
 /// an earlier layout or as the other kind; on SQLite, a table holding an instant column must be
-/// `STRICT`.
-fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
-    let dialect = tx.dialect();
-    let tables = names(tx, &Catalog::Tables)?;
-    let indexes = names(tx, &Catalog::Indexes)?;
+/// `STRICT`. `held` is what the database holds of the schema's tables; nothing is asked of it.
+fn check_present(schema: &RecordSchema, dialect: Dialect, held: &Held) -> Result<()> {
     let mut lacking = Vec::new();
     for def in &schema.tables {
-        if !tables.contains(&def.name.to_ascii_lowercase()) {
+        let Some(have) = held
+            .columns(&def.name)
+            .filter(|_| held.names.tables.has(&def.name))
+        else {
             lacking.push(format!("table {}", def.name));
             continue;
-        }
-        let have = columns(tx, &def.name)?;
+        };
         for (index, column) in def.columns.iter().enumerate() {
             if is_instant(column.kind()) {
-                lacking.extend(instant_unlike(tx, def, index, &have)?);
+                lacking.extend(instant_unlike(def, index, dialect, held, have));
                 continue;
             }
             match have.get(&column.name().to_ascii_lowercase()) {
@@ -1592,7 +1506,7 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
             .filter(|column| is_instant(column.kind()))
             .map(Column::name)
             .collect();
-        if dialect == Dialect::Sqlite && !instants.is_empty() && !strict(tx, &def.name)? {
+        if dialect == Dialect::Sqlite && !instants.is_empty() && !held.is_strict(&def.name) {
             lacking.push(format!(
                 "table {} is not STRICT, which its instant columns ({}) need: SQL could write a \
                  real number there",
@@ -1600,18 +1514,15 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
                 instants.join(", ")
             ));
         }
-        if let Some(index) = def.assigned() {
-            let name = def.columns[index].name();
-            if have.contains_key(&name.to_ascii_lowercase()) && !assigns(tx, &def.name, name)? {
-                lacking.push(format!(
-                    "column {name} of table {} is not assigned by the database",
-                    def.name
-                ));
-            }
+        if let Some(name) = unassigned(def, dialect, held, have) {
+            lacking.push(format!(
+                "column {name} of table {} is not assigned by the database",
+                def.name
+            ));
         }
         for unique in &def.uniques {
             let wanted = unique_sql_columns(def, unique);
-            match take_unique(tx, def, unique)? {
+            match find_unique(def, unique, held.uniques(&def.name)) {
                 Taken::Same => {}
                 Taken::Differs => lacking.push(format!(
                     "unique constraint {} of table {} as declared, on {}: the database holds one \
@@ -1620,7 +1531,7 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
                     def.name,
                     wanted.join(", ")
                 )),
-                Taken::Missing => lacking.push(format!(
+                Taken::Named(_) | Taken::Missing => lacking.push(format!(
                     "unique constraint {} on {} of table {}",
                     unique.name,
                     wanted.join(", "),
@@ -1628,7 +1539,7 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
                 )),
             }
         }
-        lacking.extend(derived::lacking(tx, def)?);
+        lacking.extend(derived::lacking(def, dialect, &held.names));
         match have.get(REVISION) {
             None => lacking.push(format!("column {REVISION} of table {}", def.name)),
             Some(stored) => lacking.extend(unlike(
@@ -1642,7 +1553,7 @@ fn check_present(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> 
             )),
         }
         for index in &def.indexes {
-            if !indexes.contains(&index_name(def, index)) {
+            if !held.names.indexes.has(&index_name(def, index)) {
                 let names: Vec<&str> = index.columns.iter().map(String::as_str).collect();
                 let only = index.only.as_ref().map_or_else(String::new, |only| {
                     format!(" where {}", written(def, only, dialect))

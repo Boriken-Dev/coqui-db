@@ -34,6 +34,8 @@ mod derived;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod exec;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod held;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod render;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod retire;

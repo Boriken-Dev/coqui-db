@@ -220,6 +220,19 @@ impl Transaction<'_> {
         self.noted(result)
     }
 
+    /// As [`query`](Self::query), in one round trip on PostgreSQL: the statement is not prepared,
+    /// so each parameter is sent as the type its value has and the SQL must take it as that.
+    pub(crate) fn query_once(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
+        self.counted()?;
+        let result = match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(transaction) => crate::sqlite::query(transaction, sql, params),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(transaction) => transaction.query_once(sql, params),
+        };
+        self.noted(result)
+    }
+
     /// Runs one query and returns its first row, if it has one.
     ///
     /// # Errors
