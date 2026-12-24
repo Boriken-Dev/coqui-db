@@ -492,6 +492,37 @@ pub fn a_step_that_drops_by_name_has_every_other_schema_checked(maker: &dyn Make
     assert_eq!(asked(maker, &kept), 1);
 }
 
+/// A retire drops tables that another schema's objects may be over: that schema's next open looks
+/// for itself, and meets the index that went with the table.
+pub fn a_retire_has_every_other_schema_checked(maker: &dyn Maker) {
+    let gone = many("gone", 1, 1);
+    asked(maker, &gone);
+    #[expect(deprecated, reason = "objects are still made and checked")]
+    let over = RecordSchema::builder("over", 1)
+        .table(&Table::new::<Entry>("over").key(&["id"]))
+        .objects(Text::new().shared("CREATE INDEX IF NOT EXISTS over_gone ON gone_0 (words)"))
+        .build()
+        .unwrap();
+    asked(maker, &over);
+    let apart = many("apart", 1, 1);
+    let store = maker.store(&apart).unwrap();
+    // One that drops nothing leaves every digest as it is.
+    assert!(
+        store
+            .retire("unknown", Retire::EvenWithRows)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(asked(maker, &over), 1);
+    store.retire("gone", Retire::EvenWithRows).unwrap();
+    drop(store);
+    counted(maker, &over)
+        .0
+        .expect_err("the index went with the table, and cannot be made without it");
+    assert!(asked(maker, &apart) > 1);
+    assert_eq!(asked(maker, &apart), 1);
+}
+
 /// While another connection holds the write lock openers take turns on, an open with nothing to
 /// do succeeds, and one with something to do ends at its own limit.
 pub fn a_held_lock_stops_only_an_open_that_has_something_to_do(maker: &dyn Maker) {

@@ -40,6 +40,7 @@ on_each_store!(
     a_table_changed_by_hand_is_found_by_the_check_and_not_by_an_open,
     a_check_finds_a_unique_under_another_name_and_a_missing_object,
     a_step_that_drops_by_name_has_every_other_schema_checked,
+    a_retire_has_every_other_schema_checked,
     a_held_lock_stops_only_an_open_that_has_something_to_do,
     an_open_that_waited_for_another_looks_again,
     a_copy_drops_every_index_its_from_declares,
