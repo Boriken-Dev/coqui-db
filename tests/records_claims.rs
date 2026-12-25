@@ -1729,6 +1729,17 @@ fn lists_and_caps_take_what_one_query_takes(fixture: &Fixture, native: bool) {
         taken += wanted.len();
     }
     assert_eq!(taken, 6, "two for each of three groups, and no more");
+    let one = store
+        .write(|tx| split.explain(tx, "w", TTL, 1, &[]))
+        .unwrap();
+    assert!(one[0].starts_with("claim branches: 3"), "{one:?}");
+    let many = store
+        .write(|tx| split.explain(tx, "w", TTL, 3, &[]))
+        .unwrap();
+    assert!(
+        many[0].contains("a cap per value of queue") && many[0].contains("reads every ready row"),
+        "{many:?}"
+    );
 }
 on_each_dialect!(lists_with_caps, |fixture| {
     for native in [false, true] {

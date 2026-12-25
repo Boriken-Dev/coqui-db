@@ -53,6 +53,10 @@ enum Scope {
 impl Cap {
     /// At most `max` live claims for each value of `column`, an integer, text, bytes or boolean
     /// column. A row whose value is null belongs to no group: nothing caps it.
+    ///
+    /// A claim of more than one row under this cap ranks the ready rows within their groups, in one
+    /// query over every ready row: it does not read from the index and stop. A claim of one row does
+    /// (it leaves out the groups that are full); [`Claims::explain`](super::Claims::explain) says which.
     pub fn per(column: &str, max: u64) -> Self {
         Self {
             label: column.to_owned(),
@@ -543,7 +547,13 @@ impl<T> Claims<T> {
             },
         )?;
         let needed = combinations(&self.table.def, &prepared.candidate.0);
-        let first = if needed < 2 {
+        let grouped = prepared.checked.iter().find_map(|cap| cap.per.as_deref());
+        let first = if let (Some(column), true) = (grouped, limit > 1) {
+            format!(
+                "claim branches: none: a cap per value of {column} with more than one row reads every \
+                 ready row"
+            )
+        } else if needed < 2 {
             "claim branches: none (ready has no list of two or more distinct values)".to_owned()
         } else if needed <= branches
             && tx.joins_lists()
