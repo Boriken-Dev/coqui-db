@@ -355,7 +355,9 @@ pub fn redact(text: &str) -> String {
     }
     let at = rest.rfind('@');
     if let Some(at) = at
-        && rest.find(['/', '?', '#']).is_some_and(|delimiter| delimiter < at)
+        && rest
+            .find(['/', '?', '#'])
+            .is_some_and(|delimiter| delimiter < at)
     {
         return format!("{scheme}://***");
     }
@@ -364,8 +366,8 @@ pub fn redact(text: &str) -> String {
         None => (None, rest),
     };
     let mut shown = format!("{scheme}://");
-    match userinfo {
-        Some(userinfo) => match userinfo.split_once(':') {
+    if let Some(userinfo) = userinfo {
+        match userinfo.split_once(':') {
             Some((user, _)) => {
                 shown.push_str(user);
                 shown.push_str(":***@");
@@ -374,8 +376,7 @@ pub fn redact(text: &str) -> String {
                 shown.push_str(userinfo);
                 shown.push('@');
             }
-        },
-        None => {}
+        }
     }
     let (remainder, fragment) = match remainder.split_once('#') {
         Some((before, fragment)) => (before, Some(fragment)),

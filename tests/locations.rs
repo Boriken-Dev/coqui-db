@@ -174,20 +174,50 @@ const SPELLINGS: &[(&str, &str)] = &[
     ("postgres://u@h/db?application_name=a@b", "postgres://***"),
     ("POSTGRES://u:hunter2@h/db", "POSTGRES://u:***@h/db"),
     ("PostgreSQL://u:hunter2@h/db", "PostgreSQL://u:***@h/db"),
-    ("postgres://h/db?password=hunter2", "postgres://h/db?password=***"),
-    ("postgres://h/db?PASSWORD=hunter2", "postgres://h/db?PASSWORD=***"),
-    ("postgres://h/db?%70assword=hunter2", "postgres://h/db?password=***"),
-    ("postgres://h/db?pass%77ord=hunter2", "postgres://h/db?password=***"),
-    ("postgres://h/db?password=a=hunter2", "postgres://h/db?password=***"),
-    ("postgres://h/db?password=%zz", "postgres://h/db?password=***"),
+    (
+        "postgres://h/db?password=hunter2",
+        "postgres://h/db?password=***",
+    ),
+    (
+        "postgres://h/db?PASSWORD=hunter2",
+        "postgres://h/db?PASSWORD=***",
+    ),
+    (
+        "postgres://h/db?%70assword=hunter2",
+        "postgres://h/db?password=***",
+    ),
+    (
+        "postgres://h/db?pass%77ord=hunter2",
+        "postgres://h/db?password=***",
+    ),
+    (
+        "postgres://h/db?password=a=hunter2",
+        "postgres://h/db?password=***",
+    ),
+    (
+        "postgres://h/db?password=%zz",
+        "postgres://h/db?password=***",
+    ),
     ("postgres://h/db?%zz=hunter2", "postgres://h/db?***"),
     ("postgres://h/db?=hunter2", "postgres://h/db?***"),
     ("postgres://h/db?hunter2", "postgres://h/db?***"),
     ("postgres://h/db?password", "postgres://h/db?***"),
-    ("postgres://h/db?sslpassword=hunter2", "postgres://h/db?sslpassword=***"),
-    ("postgres://h/db?passfile=/x/hunter2", "postgres://h/db?passfile=***"),
-    ("postgres://h/db?sslkey=/x/hunter2", "postgres://h/db?sslkey=***"),
-    ("postgres://h/db?service=hunter2", "postgres://h/db?service=***"),
+    (
+        "postgres://h/db?sslpassword=hunter2",
+        "postgres://h/db?sslpassword=***",
+    ),
+    (
+        "postgres://h/db?passfile=/x/hunter2",
+        "postgres://h/db?passfile=***",
+    ),
+    (
+        "postgres://h/db?sslkey=/x/hunter2",
+        "postgres://h/db?sslkey=***",
+    ),
+    (
+        "postgres://h/db?service=hunter2",
+        "postgres://h/db?service=***",
+    ),
     (
         "postgres://h/db?options=-c%20password%3Dhunter2",
         "postgres://h/db?options=***",
@@ -209,7 +239,10 @@ const SPELLINGS: &[(&str, &str)] = &[
         "postgres:///db?host=/run/pg&port=1&user=u&dbname=d&password=***",
     ),
     ("postgres://h/db#hunter2", "postgres://h/db#***"),
-    ("postgres://u:hunter2@h/db?x=1#hunter2", "postgres://u:***@h/db?x=***#***"),
+    (
+        "postgres://u:hunter2@h/db?x=1#hunter2",
+        "postgres://u:***@h/db?x=***#***",
+    ),
 ];
 
 #[test]
@@ -241,7 +274,13 @@ fn only_the_parameters_known_to_be_harmless_are_shown() {
         let given = format!("postgres://h/db?{key}=v");
         assert_eq!(location::redact(&given), given);
     }
-    for key in ["options", "sslpassword", "sslcert", "krbsrvname", "anything"] {
+    for key in [
+        "options",
+        "sslpassword",
+        "sslcert",
+        "krbsrvname",
+        "anything",
+    ] {
         assert_eq!(
             location::redact(&format!("postgres://h/db?{key}=v")),
             format!("postgres://h/db?{key}=***")
@@ -271,8 +310,14 @@ fn a_rejected_location_never_quotes_its_secret() {
             })
             .err();
         if let Some(failure) = failure {
-            assert!(!failure.to_string().contains("hunter"), "{given}: {failure}");
-            assert!(!format!("{failure:?}").contains("hunter"), "{given}: {failure:?}");
+            assert!(
+                !failure.to_string().contains("hunter"),
+                "{given}: {failure}"
+            );
+            assert!(
+                !format!("{failure:?}").contains("hunter"),
+                "{given}: {failure:?}"
+            );
         }
     }
 }
