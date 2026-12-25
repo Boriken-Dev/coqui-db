@@ -272,6 +272,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Location redaction (`Location` `Display`, `Debug`, `redacted`, `location::redact`) showed any password a
+  parameter spelled otherwise than `password` carried (`sslpassword`, `%70assword`, `passfile`, `options`).
+  It now shows only what is known to be harmless: the values of a short list of parameters (`sslmode`,
+  `application_name`, `connect_timeout`, `host`, `port`, `dbname`, ...), compared on the decoded name;
+  every other value, a fragment, and a user info the URL cannot tell from its path are `***`. A refused
+  `sslmode` no longer quotes its value.
 - Records: an index (`index`, `index_where`) or a unique constraint may name `REVISION`, alone or
   with other columns, so a page ordered by revision past a cursor reads the index on both stores
   instead of scanning and sorting the table. It is made with the table, by `Step::add_index`, at

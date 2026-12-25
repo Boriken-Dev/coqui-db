@@ -52,8 +52,16 @@ directory of records, `Dialect::Files`, which runs no SQL: `Database` refuses it
 anything else, an empty SQLite or files path, an `sslmode` other than `verify-full` (the default), `require` or `disable`, and
 a malformed `%` escape in a parameter are `InvalidLocation`. A PostgreSQL URL's other parameters
 pass to the server (`options=-c search_path=…`); `sslmode` and `sslrootcert` (a PEM file, or
-`system`) are read here. `redact` hides a password in the user info and in a `password` parameter of
-any PostgreSQL URL and returns other text as it is.
+`system`) are read here. `redact` shows only what is known to be harmless of a PostgreSQL URL: the
+user and host, the path, and the values of `sslmode`, `sslrootcert`, `application_name`,
+`connect_timeout`, `dbname`, `host`, `hostaddr`, `port`, `user`, `keepalives`, `keepalives_idle`,
+`keepalives_interval`, `tcp_user_timeout`, `target_session_attrs`, `channel_binding` and
+`load_balance_hosts` (compared on the decoded name, without letter case). The password of the user
+info (`@`, `:` and `%` escapes in it included), every other parameter's value (`password`,
+`sslpassword`, `passfile`, `options`, ...) and a fragment are `***`; a pair with no `=` is `***`. A
+URL whose user info cannot be told from its path (a `/`, `?` or `#` before its last `@`) is shown as
+its scheme and `***`. It matches the scheme without letter case and returns other text as it is. No
+error message of this crate quotes a value of a location.
 
 A caller names a database without naming its kind through `file(path)` and `memory()`, so a
 location from configuration picks the database alone. `file` is `sqlite:` and the path
