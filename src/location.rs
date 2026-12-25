@@ -305,11 +305,11 @@ fn tls_mode(location: &str) -> Result<TlsMode> {
                 "verify-full" => TlsMode::VerifyFull,
                 "require" => TlsMode::Require,
                 "disable" => TlsMode::Disable,
-                other => {
-                    return Err(Error::invalid_location(format!(
-                        "sslmode {other:?} is not supported: use verify-full (the default), \
-                         require or disable"
-                    )));
+                _ => {
+                    return Err(Error::invalid_location(
+                        "the sslmode is not supported: use verify-full (the default), require or \
+                         disable",
+                    ));
                 }
             };
         }
@@ -317,37 +317,109 @@ fn tls_mode(location: &str) -> Result<TlsMode> {
     Ok(mode)
 }
 
-/// `text` with any password a PostgreSQL URL carries replaced by `***`, in the user info and in
-/// a `password` parameter, for messages and logs. Text that is not a PostgreSQL URL is returned
-/// as it is.
+/// The parameters of a PostgreSQL URL whose value is shown as written: each is known to hold no
+/// secret. Every other parameter (a `password`, an `sslpassword`, a `passfile`, an `sslkey`,
+/// `options`, which can carry anything, and any a later driver adds) is shown as `name=***`.
+const HARMLESS: &[&str] = &[
+    "application_name",
+    "channel_binding",
+    "connect_timeout",
+    "dbname",
+    "host",
+    "hostaddr",
+    "keepalives",
+    "keepalives_idle",
+    "keepalives_interval",
+    "load_balance_hosts",
+    "port",
+    "sslmode",
+    "sslrootcert",
+    "target_session_attrs",
+    "tcp_user_timeout",
+    "user",
+];
+
+/// `text` with everything of a PostgreSQL URL that is not known to be harmless replaced by `***`,
+/// for messages and logs: the password of the user info (however it is written, `@`, `:` and
+/// `%` escapes in it included), every query parameter but the few that hold no secret (compared
+/// on the decoded name, so `%70assword` is `password`), and a fragment. A URL whose user info
+/// cannot be told from its path, because a `/`, `?` or `#` comes before its last `@`, is shown as
+/// its scheme and `***`. Text that is not a PostgreSQL URL is returned as it is.
 #[must_use]
 pub fn redact(text: &str) -> String {
-    if !is_postgres(text) {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return text.to_owned();
+    };
+    if !(scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")) {
         return text.to_owned();
     }
-    let (scheme, rest) = text.split_once("://").unwrap_or(("", text));
-    let end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    let authority = match authority.rsplit_once('@') {
-        Some((userinfo, host)) => match userinfo.split_once(':') {
-            Some((user, _)) => format!("{user}:***@{host}"),
-            None => authority.to_owned(),
+    let at = rest.rfind('@');
+    if let Some(at) = at
+        && rest.find(['/', '?', '#']).is_some_and(|delimiter| delimiter < at)
+    {
+        return format!("{scheme}://***");
+    }
+    let (userinfo, remainder) = match at {
+        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+        None => (None, rest),
+    };
+    let mut shown = format!("{scheme}://");
+    match userinfo {
+        Some(userinfo) => match userinfo.split_once(':') {
+            Some((user, _)) => {
+                shown.push_str(user);
+                shown.push_str(":***@");
+            }
+            None => {
+                shown.push_str(userinfo);
+                shown.push('@');
+            }
         },
-        None => authority.to_owned(),
+        None => {}
+    }
+    let (remainder, fragment) = match remainder.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (remainder, None),
     };
-    let tail = match tail.split_once('?') {
-        Some((path, query)) => {
-            let query = query
-                .split('&')
-                .map(|pair| match pair.split_once('=') {
-                    Some(("password", _)) => "password=***".to_owned(),
-                    _ => pair.to_owned(),
-                })
-                .collect::<Vec<_>>()
-                .join("&");
-            format!("{path}?{query}")
-        }
-        None => tail.to_owned(),
+    let (path, query) = match remainder.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (remainder, None),
     };
-    format!("{scheme}://{authority}{tail}")
+    shown.push_str(path);
+    if let Some(query) = query {
+        shown.push('?');
+        let pairs: Vec<String> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(redact_pair)
+            .collect();
+        shown.push_str(&pairs.join("&"));
+    }
+    if fragment.is_some_and(|fragment| !fragment.is_empty()) {
+        shown.push_str("#***");
+    }
+    shown
+}
+
+/// One `key=value` pair of a query, its value hidden unless its decoded key is harmless.
+fn redact_pair(pair: &str) -> String {
+    let Some((written_key, _)) = pair.split_once('=') else {
+        return "***".to_owned();
+    };
+    let Ok(key) = decode(written_key) else {
+        return "***".to_owned();
+    };
+    if HARMLESS.iter().any(|known| key.eq_ignore_ascii_case(known)) {
+        return pair.to_owned();
+    }
+    let a_name = !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    if a_name {
+        format!("{key}=***")
+    } else {
+        "***".to_owned()
+    }
 }
