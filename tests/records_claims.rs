@@ -1703,6 +1703,39 @@ on_each_dialect!(renew_then_hold, |fixture| {
     }
 });
 
+/// With a cap kept on the claims, a claim over lists takes what the same claim read as one query
+/// takes, one row at a time while the groups fill.
+fn lists_and_caps_take_what_one_query_takes(fixture: &Fixture, native: bool) {
+    let store = open(fixture, native);
+    let rows: Vec<Job> = (1..=30)
+        .map(|id| job(id, ["a", "b", "c", "d"][(id % 4) as usize]))
+        .collect();
+    seed(&store, native, &rows);
+    let split = Claims::new(&table(native), "holder", "until")
+        .unwrap()
+        .ready(Filter::in_list("queue", ["a", "b", "c"]))
+        .order(Order::asc("id"))
+        .group("queue", 2);
+    let whole = split.clone().branch_limit(1);
+    let mut taken = 0;
+    for round in 0..10 {
+        let one = store.write(|tx| whole.claim(tx, "w", TTL, 1)).unwrap();
+        let wanted = ids(&one);
+        let keys: Vec<[Value; 1]> = wanted.iter().map(|id| key(*id)).collect();
+        let refs: Vec<&[Value]> = keys.iter().map(|k| k.as_slice()).collect();
+        store.write(|tx| whole.release(tx, "w", &refs)).unwrap();
+        let many = store.write(|tx| split.claim(tx, "w", TTL, 1)).unwrap();
+        assert_eq!(ids(&many), wanted, "round {round}");
+        taken += wanted.len();
+    }
+    assert_eq!(taken, 6, "two for each of three groups, and no more");
+}
+on_each_dialect!(lists_with_caps, |fixture| {
+    for native in [false, true] {
+        lists_and_caps_take_what_one_query_takes(&fixture, native);
+    }
+});
+
 /// The values of a column among the rows a claim could take now, bounded, in order.
 fn lanes_are_the_values_of_the_rows_a_claim_could_take(fixture: &Fixture, native: bool) {
     let store = open(fixture, native);

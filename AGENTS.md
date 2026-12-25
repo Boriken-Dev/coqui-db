@@ -1149,12 +1149,18 @@ pub struct LeaseRecord { pub name: String, pub holder: String, pub expires: Time
   given twice is one branch, `1` beside `1.0` and two values of an instant column are not split at all (they
   may be one value). SQLite takes at most 500 terms in a compound SELECT, so on SQLite more than 500 branches
   read as one query whatever `branch_limit` says (`explain` and the warning say so, for `lanes` too). The
-  database plans every branch: `needs x 2 states` branches measured on 64,000 rows (mostly done), a claim of 10
-  rows / an empty claim, Windows, a loaded machine, so read the ratios: PostgreSQL 20 branches 10 / 5-7 ms, 64
-  branches 41-60 / 24-47 ms, 128 branches 65-91 / 60-71 ms (planning is nearly all of it); SQLite 20 branches
-  8 / 2-3 ms, 64 branches 12-22 / 8-9 ms, 128 branches 18 / 18 ms. Count the branches a claim needs
-  (`explain`) before raising `branch_limit`; on PostgreSQL the cost is the planning of each branch, so a few
-  dozen branches is the sweet spot.
+  database plans every branch of a union, so on SQLite the cost grows with the number of branches; on PostgreSQL a
+  claim with lists is one join over the lists (`(VALUES ...)` of each list, cross joined, then a `LATERAL`
+  probe of the index per combination stopped at the limit, the best kept; text and integer columns), planned once
+  whatever the lengths, so `branch_limit` there bounds the index probes of a claim and not the planning. Measured
+  on a busy laptop (Windows, shared PostgreSQL, 64,000 rows, mostly done, the planning of a claim and an empty
+  claim, `needs x 2 states` branches): as a union of branches 20 branches planning 6-8 ms, empty claim 5-7 ms; 64
+  branches 39-56 ms, 24-47 ms; 128 branches 57-76 ms, 60-71 ms; as a join 20 branches 5.4-5.8 ms, 4.3 ms; 64
+  branches 3.8-4.8 ms, 4.2-4.7 ms; 128 branches 4.6-4.9 ms, 4.9-12 ms; 500 branches 10-14 ms, 7-9 ms. SQLite, as
+  branches: 20 branches 2-3 ms planning, 128 branches 21 ms. `explain`'s first line says which shape a claim has.
+  `Claims::lanes` stays a union of recursive branches. Statements are sent unnamed (`query_typed`): nothing is
+  prepared or kept, so every execution is parsed and planned; a named statement kept per connection with an
+  array parameter would let a generic plan be reused, and was not needed for 128 values in under 10 ms.
 - **The lanes present.** `Claims::lanes(tx, "lane", max)` answers (`Lanes { values, more }`) the distinct
   values of a text column among the rows a claim could take now, by jumping from value to value in the
   index (a recursive `min(lane) > last` per branch), so its cost follows the number of values asked

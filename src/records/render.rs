@@ -615,13 +615,20 @@ pub(crate) fn claim(def: &Def, claim: &ClaimSql<'_>, dialect: Dialect) -> Statem
     let assignments = assignments(def, claim.set, dialect, &mut params);
     let by_group = |caps: &[CapSql<'_>]| caps.iter().any(|cap| cap.per.is_some());
     let fast = claim.limit == 1 || !by_group(claim.caps);
-    let alternatives = if fast {
+    let lists = if fast && dialect == Dialect::Postgres {
+        lateral(def, &claim.candidate.0, claim.branches)
+    } else {
+        None
+    };
+    let alternatives = if fast && lists.is_none() {
         split(def, &claim.candidate.0, claim.branches)
     } else {
         None
     };
     let candidate = if alternatives.is_some() {
         String::new()
+    } else if let Some(lateral) = &lists {
+        condition(def, &lateral.rest, dialect, &mut params)
     } else {
         condition(def, &claim.candidate.0, dialect, &mut params)
     };
@@ -667,12 +674,55 @@ pub(crate) fn claim(def: &Def, claim: &ClaimSql<'_>, dialect: Dialect) -> Statem
             };
             limit = format!("{greatest}(0, {least}({}))", room.join(", "));
         }
-        let inner = match &alternatives {
-            None => format!(
+        let inner = match (&alternatives, &lists) {
+            (None, Some(lateral)) => {
+                // One join over the lists, planned once whatever their length: each combination is
+                // one probe of the index, ordered and stopped at the limit.
+                let carried: Vec<String> = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(at, term)| format!("{} AS coqui_o{at}", term.sql))
+                    .collect();
+                let carried = carried.join(", ");
+                let aliased: Vec<Sorted> = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(at, term)| Sorted {
+                        sql: format!("coqui_o{at}"),
+                        descending: term.descending,
+                        empty_first: term.empty_first,
+                    })
+                    .collect();
+                let outer = order_by(&aliased);
+                let mut sources = String::new();
+                let mut equal = String::new();
+                for (at, (column, kind, values)) in lateral.lists.iter().enumerate() {
+                    let cast = if *kind == ColumnKind::Int {
+                        "bigint"
+                    } else {
+                        "text"
+                    };
+                    let rows: Vec<String> = values
+                        .iter()
+                        .map(|value| format!("({}::{cast})", push(&mut params, value.clone())))
+                        .collect();
+                    sources.push_str(&format!(
+                        "(VALUES {}) AS coqui_v{at}(c) CROSS JOIN ",
+                        rows.join(", ")
+                    ));
+                    equal.push_str(&format!(" AND {} = coqui_v{at}.c", quote(column)));
+                }
+                format!(
+                    "SELECT {key} FROM (SELECT coqui_b.* FROM {sources}LATERAL (SELECT {key}, \
+                     {carried} FROM {table} AS p WHERE {candidate}{equal}{leave_out} ORDER BY {by} \
+                     LIMIT {limit}) AS coqui_b) AS coqui_u ORDER BY {outer} LIMIT {limit}"
+                )
+            }
+            (None, None) => format!(
                 "SELECT {key} FROM {table} AS p WHERE {candidate}{leave_out} ORDER BY {by} \
                  LIMIT {limit}"
             ),
-            Some(nodes) => {
+            (Some(nodes), _) => {
                 // One ordered branch per combination, each stopped at the limit (an index on
                 // the branch's columns then the order serves it), the best of them kept.
                 let aliased: Vec<Sorted> = terms
@@ -764,6 +814,63 @@ pub(crate) fn claim(def: &Def, claim: &ClaimSql<'_>, dialect: Dialect) -> Statem
         format!("{updated} RETURNING {select}, {}", keys.join(", "))
     };
     Statement::rows(sql, params)
+}
+
+/// A filter read as one join over the lists of its `In` conditions: PostgreSQL plans it once whatever
+/// the lists' lengths, where a union of branches is planned branch by branch.
+struct Lateral {
+    /// Each list: its column, the column's kind and its distinct values.
+    lists: Vec<(String, ColumnKind, Vec<Value>)>,
+    /// The filter without those conditions.
+    rest: Node,
+}
+
+/// The lists of `node`'s top-level `In` conditions of two or more distinct values of a text or
+/// integer column, when their combinations are between 2 and `limit`.
+fn lateral(def: &Def, node: &Node, limit: usize) -> Option<Lateral> {
+    fn take(
+        def: &Def,
+        node: &Node,
+        lists: &mut Vec<(String, ColumnKind, Vec<Value>)>,
+    ) -> Option<Node> {
+        match node {
+            Node::And(a, b) => Some(Node::And(
+                Box::new(take(def, a, lists)?),
+                Box::new(take(def, b, lists)?),
+            )),
+            Node::In(column, values) => match distinct(def, column, values) {
+                Some(each) if each.len() >= 2 => {
+                    let kind = def.columns[def.position(column)?].kind;
+                    if !matches!(kind, ColumnKind::Text | ColumnKind::Int)
+                        || each.iter().any(|value| {
+                            !matches!(
+                                (kind, value),
+                                (ColumnKind::Text, Value::Text(_))
+                                    | (ColumnKind::Int, Value::Int(_))
+                            )
+                        })
+                    {
+                        return None;
+                    }
+                    lists.push((column.clone(), kind, each.into_iter().cloned().collect()));
+                    Some(Node::All)
+                }
+                _ => Some(node.clone()),
+            },
+            _ => Some(node.clone()),
+        }
+    }
+    if !(2..=limit).contains(&combinations(def, node)) {
+        return None;
+    }
+    let mut lists = Vec::new();
+    let rest = take(def, node, &mut lists)?;
+    (!lists.is_empty()).then_some(Lateral { lists, rest })
+}
+
+/// Whether a claim of `node` is read as one join over its lists.
+pub(crate) fn joins_lists(def: &Def, node: &Node, limit: usize) -> bool {
+    lateral(def, node, limit).is_some()
 }
 
 /// How many alternatives the `In` conditions of two or more values of `node` stand for together (1

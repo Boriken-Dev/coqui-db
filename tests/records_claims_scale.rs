@@ -496,7 +496,7 @@ fn many_branches(fixture: &support::Fixture, label: &str, needs: i64) {
         .unwrap()
         .write(|tx| tx.execute("ANALYZE", &[]).map(|_| ()))
         .unwrap();
-    for served in [10usize, 32, 64] {
+    for (pass, served) in [10usize, 32, 64, 64, 64, 250].into_iter().enumerate() {
         let lanes: Vec<String> = (0..served).map(|n| format!("need{n:02}")).collect();
         let list: Vec<&str> = lanes.iter().map(String::as_str).collect();
         let ready = Filter::in_list("state", ["queued", "running"])
@@ -505,7 +505,7 @@ fn many_branches(fixture: &support::Fixture, label: &str, needs: i64) {
             .unwrap()
             .ready(ready)
             .order(Order::desc("priority").then_asc("id"))
-            .branch_limit(128);
+            .branch_limit(1000);
         let branches = served * 2;
         let started = Instant::now();
         for _ in 0..20 {
@@ -541,7 +541,7 @@ fn many_branches(fixture: &support::Fixture, label: &str, needs: i64) {
                 )),
             )
             .order(Order::desc("priority").then_asc("id"))
-            .branch_limit(128);
+            .branch_limit(1000);
         let started = Instant::now();
         for _ in 0..40 {
             let got = store
@@ -551,7 +551,7 @@ fn many_branches(fixture: &support::Fixture, label: &str, needs: i64) {
         }
         let empty = started.elapsed() / 40;
         println!(
-            "{label} {needs} needs in the table, {branches} branches: planning {planned:?}, \
+            "{label} {needs} needs in the table, {branches} branches (pass {pass}): planning {planned:?}, \
              claim of {} rows {ten:?}, empty claim {empty:?}",
             taken / 40
         );

@@ -16,7 +16,7 @@ use guatiao::value::visit::FromWalk;
 use super::expr::Expr;
 use super::filter::Filter;
 use super::order::Order;
-use super::render::combinations;
+use super::render::{combinations, joins_lists};
 use super::store::{RecordTx, Stored};
 use super::table::{ColumnKind, Table, is_instant};
 use crate::error::{Error, Result};
@@ -299,12 +299,15 @@ impl<T> Claims<T> {
         self
     }
 
-    /// How many branches a claim may split into: a `ready` with `In` conditions (a list of states, a
-    /// list of lanes) is read as one ordered branch per combination of their values, each taken
-    /// from an index in the claim's order and stopped at the limit, and the best of them kept.
-    /// More combinations than `max` read as one query (correct, and it reads every ready row to
-    /// sort them): `explain` says so in its first line and the log says it once, with the number
-    /// needed. The default is 16; 1 turns the split off.
+    /// How many combinations of the values of its lists a claim reads one by one: a `ready` with `In`
+    /// conditions (a list of states, a list of lanes) is read for each combination of their values,
+    /// each from an index in the claim's order stopped at the limit, and the best of them kept. On
+    /// PostgreSQL the combinations are one join over the lists, planned once whatever their number, so
+    /// what the limit bounds there is the index probes of a claim; on SQLite they are one branch of a
+    /// union each, planned one by one, and at most 500 (what a statement holds). More combinations
+    /// than `max` read as one query (correct, and it reads every ready row to sort them): `explain`
+    /// says so in its first line, which also says which shape a claim has, and the log says it once,
+    /// with the number needed. The default is 16; 1 turns the split off.
     pub fn branch_limit(mut self, max: usize) -> Self {
         self.branches = max.max(1);
         self
@@ -542,6 +545,13 @@ impl<T> Claims<T> {
         let needed = combinations(&self.table.def, &prepared.candidate.0);
         let first = if needed < 2 {
             "claim branches: none (ready has no list of two or more distinct values)".to_owned()
+        } else if needed <= branches
+            && tx.joins_lists()
+            && joins_lists(&self.table.def, &prepared.candidate.0, branches)
+        {
+            format!(
+                "claim branches: {needed} combinations of the lists in ready, read as one join planned once"
+            )
         } else if needed <= branches {
             format!(
                 "claim branches: {needed} (one ordered branch per combination of the lists in ready)"

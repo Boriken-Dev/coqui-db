@@ -1186,6 +1186,11 @@ impl<'a> RecordTx<'a> {
 
     /// The most branches of one statement the database takes: SQLite's default limit on the terms of
     /// a compound SELECT is 500.
+    /// Whether claims over lists are read as one join (PostgreSQL) rather than a union of branches.
+    pub(super) fn joins_lists(&self) -> bool {
+        self.exec.dialect() == Dialect::Postgres
+    }
+
     pub(super) fn branch_ceiling(&self) -> usize {
         match self.exec.dialect() {
             Dialect::Sqlite => 500,
