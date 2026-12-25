@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `guatiao` (feature `guatiao`, so `records`) at db837c57; the kinds' own changes (a kind that grew, the wire compared at the handshake) touch no API of this crate.
+
 ### Added
 
 - An open of a database that already is as declared asks one question, takes no lock and ends there,
