@@ -1184,6 +1184,15 @@ impl<'a> RecordTx<'a> {
             .collect()
     }
 
+    /// The most branches of one statement the database takes: SQLite's default limit on the terms of
+    /// a compound SELECT is 500.
+    pub(super) fn branch_ceiling(&self) -> usize {
+        match self.exec.dialect() {
+            Dialect::Sqlite => 500,
+            _ => usize::MAX,
+        }
+    }
+
     /// The distinct values of text column `column` among the rows `candidate` answers: at most
     /// `max`, in order.
     pub(super) fn claim_lanes<T>(

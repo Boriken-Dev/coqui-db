@@ -459,3 +459,120 @@ fn long_queue_on_sqlite() {
 fn long_queue_on_postgres() {
     long_queues(&support::postgres(), "postgres");
 }
+
+/// A claim over many branches (`needs` served lanes, each of two states): an empty claim and a
+/// claim of ten rows, and the time the database takes to plan the claim alone (`explain` plans
+/// and does not run it), on 64,000 rows of which a few hundred are queued.
+fn many_branches(fixture: &support::Fixture, label: &str, needs: i64) {
+    let name = format!("needs_{needs}");
+    let table = long_table(&name, Indexes::Lane);
+    let schema = RecordSchema::builder(&name, 1)
+        .table(&table)
+        .build()
+        .unwrap();
+    let store = Store::open(fixture.location.clone(), &schema, Settings::default()).unwrap();
+    for chunk in (1..=64_000i64).collect::<Vec<_>>().chunks(10_000) {
+        store
+            .write(|tx| {
+                for id in chunk {
+                    // Most are done; 100 queued of the first need, 200 queued of one nobody serves.
+                    let (state, lane) = if *id <= 100 {
+                        ("queued", format!("need{:02}", 0))
+                    } else if *id <= 300 {
+                        ("queued", "other".to_owned())
+                    } else {
+                        ("done", format!("need{:02}", id % needs))
+                    };
+                    let mut row = item(*id, state);
+                    row.lane = Some(lane);
+                    tx.insert(&table, &row)?;
+                }
+                Ok::<_, coqui_db::Error>(())
+            })
+            .unwrap();
+    }
+    store
+        .database()
+        .unwrap()
+        .write(|tx| tx.execute("ANALYZE", &[]).map(|_| ()))
+        .unwrap();
+    for served in [10usize, 32, 64] {
+        let lanes: Vec<String> = (0..served).map(|n| format!("need{n:02}")).collect();
+        let list: Vec<&str> = lanes.iter().map(String::as_str).collect();
+        let ready = Filter::in_list("state", ["queued", "running"])
+            .and(Filter::in_list("lane", list.iter().copied()));
+        let claims = Claims::new(&table, "holder", "lease_until")
+            .unwrap()
+            .ready(ready)
+            .order(Order::desc("priority").then_asc("id"))
+            .branch_limit(128);
+        let branches = served * 2;
+        let started = Instant::now();
+        for _ in 0..20 {
+            store
+                .write(|tx| claims.explain(tx, "me", Duration::from_secs(30), 10, &[]))
+                .unwrap();
+        }
+        let planned = started.elapsed() / 20;
+        // The ten rows are claimed from the first need and let go again; the empty claim names
+        // lanes that hold no queued row, so it is the same claim on the queue of "other" lanes.
+        let started = Instant::now();
+        let mut taken = 0;
+        for _ in 0..40 {
+            let got = store
+                .write(|tx| claims.claim(tx, "w", Duration::from_secs(60), 10))
+                .unwrap();
+            taken += got.rows.len();
+            let keys: Vec<[coqui_db::Value; 1]> = got
+                .rows
+                .iter()
+                .map(|row| [coqui_db::Value::from(row.row.id)])
+                .collect();
+            let refs: Vec<&[coqui_db::Value]> = keys.iter().map(|key| &key[..]).collect();
+            store.write(|tx| claims.release(tx, "w", &refs)).unwrap();
+        }
+        let ten = started.elapsed() / 40;
+        let off = Claims::new(&table, "holder", "lease_until")
+            .unwrap()
+            .ready(
+                Filter::in_list("state", ["queued", "running"]).and(Filter::in_list(
+                    "lane",
+                    ["zz1", "zz2"].into_iter().chain(list[2..].iter().copied()),
+                )),
+            )
+            .order(Order::desc("priority").then_asc("id"))
+            .branch_limit(128);
+        let started = Instant::now();
+        for _ in 0..40 {
+            let got = store
+                .write(|tx| off.claim(tx, "w", Duration::from_secs(60), 10))
+                .unwrap();
+            assert!(got.rows.is_empty());
+        }
+        let empty = started.elapsed() / 40;
+        println!(
+            "{label} {needs} needs in the table, {branches} branches: planning {planned:?}, \
+             claim of {} rows {ten:?}, empty claim {empty:?}",
+            taken / 40
+        );
+    }
+}
+
+#[test]
+#[ignore = "prints numbers; run with --nocapture"]
+fn many_branches_on_sqlite() {
+    let fixture = support::sqlite();
+    for needs in [11, 60] {
+        many_branches(&fixture, "sqlite", needs);
+    }
+}
+
+#[cfg(feature = "testing")]
+#[test]
+#[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL; prints numbers"]
+fn many_branches_on_postgres() {
+    let fixture = support::postgres();
+    for needs in [11, 60] {
+        many_branches(&fixture, "postgres", needs);
+    }
+}

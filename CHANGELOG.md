@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`Claims::branch_limit`, default 16); `Table::index_ordered(columns, descending)` declares the index a
   branch reads in the claim's order and directions, and `Claims::lanes` answers the distinct values of a
   text column among the rows a claim could take by jumping from value to value in that index.
+  A value named twice in a list is one branch (a list the database might read as one value, as `1` and
+  `1.0` or two spellings of an instant, is not split); SQLite never gets more than its 500 terms of a
+  compound SELECT, so more branches read as one query; `Claims::explain` says when a claim is not split and
+  the log says so once, with the number needed.
 - An open of a database that already is as declared asks one question, takes no lock and ends there,
   whatever the number of tables: a record store keeps a digest of each schema beside its version
   (`coqui_db_schema.digest`, a new column, filled by the first open of an existing store, which checks

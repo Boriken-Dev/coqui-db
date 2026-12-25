@@ -29,6 +29,11 @@ use crate::value::Value;
 /// values of however many columns that takes, and holds for every row of the call that gets it
 /// (the caller knows it applies to the rows it claims). A claim takes at most what is left of
 /// each cap, counted in the statement that takes the rows.
+///
+/// A claim is live while its end has not passed, whatever the row's state: a finished row that
+/// keeps its holder counts against the caps until its end passes. Ways round it: a total cap's
+/// [`except`](Self::except) names the finished rows, or the finishing write sets the end to now
+/// (or empties the holder, as `update_held` with `release` does).
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub struct Cap {
@@ -314,18 +319,24 @@ impl<T> Claims<T> {
     /// Says in the log, once for these claims and the clones of them, that `candidate` has more
     /// combinations of `In` lists than the branch limit allows, so every claim reads the ready rows
     /// of the table whole.
-    fn warn_when_unsplit(&self, candidate: &Filter) {
-        let needed = combinations(&candidate.0);
-        if needed > self.branches && !self.warned.swap(true, Ordering::Relaxed) {
+    fn warn_when_unsplit(&self, candidate: &Filter, limit: usize) {
+        let needed = combinations(&self.table.def, &candidate.0);
+        if needed > limit && !self.warned.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 table = %self.table.name(),
                 needed,
-                branch_limit = self.branches,
+                branch_limit = limit,
                 "the ready rows of these claims have more combinations of lists than the branch \
-                 limit, so each claim reads one query over every ready row: raise branch_limit to \
+                 limit (the one set, or the most the database takes in one statement), so each claim reads one query over every ready row: raise branch_limit to \
                  the number needed, or name fewer values"
             );
         }
+    }
+
+    /// The most branches a claim of these claims in `tx` splits into: the limit set, and no more
+    /// than the database takes in one statement.
+    fn effective_branches(&self, tx: &RecordTx<'_>) -> usize {
+        self.branches.min(tx.branch_ceiling())
     }
 
     /// Rows with a holder, lapsed or not.
@@ -429,6 +440,7 @@ struct Prepared {
 impl<T> Claims<T> {
     fn prepare(
         &self,
+        limit: usize,
         holder: &str,
         ttl: Duration,
         named: Option<Filter>,
@@ -440,7 +452,7 @@ impl<T> Claims<T> {
         if let Some(named) = named {
             candidate = candidate.and(named);
         }
-        self.warn_when_unsplit(&candidate);
+        self.warn_when_unsplit(&candidate, limit);
         let mut checked = Vec::new();
         let mut counting = Vec::new();
         for cap in self.caps.iter().chain(extra) {
@@ -508,7 +520,8 @@ impl<T> Claims<T> {
         limit: usize,
         caps: &[Cap],
     ) -> Result<Vec<String>> {
-        let prepared = self.prepare(holder, ttl, None, caps)?;
+        let branches = self.effective_branches(tx);
+        let prepared = self.prepare(branches, holder, ttl, None, caps)?;
         let set: Vec<(&str, Expr)> = prepared
             .set
             .iter()
@@ -523,21 +536,21 @@ impl<T> Claims<T> {
                 limit: limit.max(1),
                 set: &set,
                 caps: &prepared.checked,
-                branches: self.branches,
+                branches,
             },
         )?;
-        let needed = combinations(&prepared.candidate.0);
+        let needed = combinations(&self.table.def, &prepared.candidate.0);
         let first = if needed < 2 {
-            "claim branches: none (ready has no list of two or more values)".to_owned()
-        } else if needed <= self.branches {
+            "claim branches: none (ready has no list of two or more distinct values)".to_owned()
+        } else if needed <= branches {
             format!(
                 "claim branches: {needed} (one ordered branch per combination of the lists in ready)"
             )
         } else {
             format!(
                 "claim branches: none: ready has {needed} combinations of lists, more than \
-                 branch_limit {}; read as one query over every ready row",
-                self.branches
+                 the {branches} branches allowed (branch_limit, and at most what the database takes); \
+                 read as one query over every ready row"
             )
         };
         lines.insert(0, first);
@@ -551,19 +564,22 @@ impl<T> Claims<T> {
     /// It jumps from value to value in an index that begins with the columns the `ready`'s lists
     /// and then `column` (a recursive `min(column) > last` per branch, see
     /// [`branch_limit`](Self::branch_limit)), so its cost follows the values it answers, not the
-    /// rows. A row whose `column` is empty has no value. Works in a read transaction.
+    /// rows. A row whose `column` is NULL has no value; the empty text is a value like any other. Works in a read
+    /// transaction.
     ///
     /// # Errors
     ///
     /// `Usage` for a column that is not a text column of the table.
     pub fn lanes(&self, tx: &mut RecordTx<'_>, column: &str, max: usize) -> Result<Lanes> {
         let candidate = self.ready.clone().and(self.claimable());
+        let limit = self.effective_branches(tx);
+        self.warn_when_unsplit(&candidate, limit);
         let mut values = tx.claim_lanes(
             &self.table,
             &candidate,
             column,
             max.saturating_add(1),
-            self.branches,
+            limit,
         )?;
         let more = values.len() > max;
         values.truncate(max);
@@ -634,13 +650,14 @@ impl<T: FromWalk> Claims<T> {
         named: Option<Filter>,
         extra: &[Cap],
     ) -> Result<Claimed<T>> {
+        let branches = self.effective_branches(tx);
         let Prepared {
             candidate,
             live,
             checked,
             counting,
             set,
-        } = self.prepare(holder, ttl, named, extra)?;
+        } = self.prepare(branches, holder, ttl, named, extra)?;
         if limit == 0 {
             return Ok(Claimed {
                 rows: Vec::new(),
@@ -661,7 +678,7 @@ impl<T: FromWalk> Claims<T> {
                 limit,
                 set: &set,
                 caps: &checked,
-                branches: self.branches,
+                branches,
             },
         )?;
         if !self.explaining || checked.is_empty() || rows.len() >= limit {
@@ -808,6 +825,10 @@ impl<T> Claims<T> {
     /// its result with no write after a lapse. With `release` the same statement also empties the
     /// holder and the end and sets the [`on_release`](Self::on_release) columns. Answers whether
     /// the row was held and written.
+    ///
+    /// Without `release`, a finished row keeps its holder and so stays a live claim, counted by every
+    /// [`Cap`] whatever its state, until its end passes. Pass `release`, or give a total cap an
+    /// [`except`](Cap::except) that answers the finished rows.
     ///
     /// # Errors
     ///

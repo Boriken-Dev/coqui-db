@@ -1073,6 +1073,8 @@ pub struct LeaseRecord { pub name: String, pub holder: String, pub expires: Time
 - **Finishing.** `update_held(tx, holder, key, set, release)` is the write that must not outlive the
   claim: the key, the holder and "end not before now" are in the one `UPDATE`, so a claimant whose claim
   lapsed writes nothing and learns it from the `false`.
+  A finished row that keeps its holder (no `release`) stays a live claim, for every cap, until its end
+  passes, whatever its state: pass `release`, or give a total cap an `except` that answers finished rows.
 - **Fencing.** A lease's `term` goes up with each new holder (a renewal keeps it). `Leases::fence(tx,
   name, holder, term)` is true when `holder` holds the live lease at that term, and locks that lease's
   row for share until the transaction ends (PostgreSQL `FOR SHARE`; SQLite's write transaction holds
@@ -1143,11 +1145,22 @@ pub struct LeaseRecord { pub name: String, pub holder: String, pub expires: Time
     the first claim to the middle to the end; with the lane in `ready` and not in the index, 9 to 15 ms.
   - `Claims::lanes` over the 50,000 rows: 2.9 ms for 10 values and 15 ms for 500 on PostgreSQL (4 s for the 500
     when the claim is read as one query).
+- **Many branches.** A list of values is read once for each value that the database tells apart: a name
+  given twice is one branch, `1` beside `1.0` and two values of an instant column are not split at all (they
+  may be one value). SQLite takes at most 500 terms in a compound SELECT, so on SQLite more than 500 branches
+  read as one query whatever `branch_limit` says (`explain` and the warning say so, for `lanes` too). The
+  database plans every branch: `needs x 2 states` branches measured on 64,000 rows (mostly done), a claim of 10
+  rows / an empty claim, Windows, a loaded machine, so read the ratios: PostgreSQL 20 branches 10 / 5-7 ms, 64
+  branches 41-60 / 24-47 ms, 128 branches 65-91 / 60-71 ms (planning is nearly all of it); SQLite 20 branches
+  8 / 2-3 ms, 64 branches 12-22 / 8-9 ms, 128 branches 18 / 18 ms. Count the branches a claim needs
+  (`explain`) before raising `branch_limit`; on PostgreSQL the cost is the planning of each branch, so a few
+  dozen branches is the sweet spot.
 - **The lanes present.** `Claims::lanes(tx, "lane", max)` answers (`Lanes { values, more }`) the distinct
   values of a text column among the rows a claim could take now, by jumping from value to value in the
   index (a recursive `min(lane) > last` per branch), so its cost follows the number of values asked
   for, not the rows. It uses the claim's own `ready` and "not live": a row that `ready` leaves out
-  because it starts later has no lane in the answer. It works in a read transaction.
+  because it starts later has no lane in the answer. A NULL lane is no value; the empty text is a value
+  like any other, in a list and in the answer. It works in a read transaction.
 - **Leases.** `Leases` is the one `Lease::next` rule over a `Table<LeaseRecord>` of the store
   (`name` the key, `holder`, `expires` a `Timestamp`, `term`): `acquire` takes or keeps, `renew` only
   keeps what `holder` holds (`None` for a lapsed lease nobody took, which `acquire` would give it

@@ -1521,7 +1521,8 @@ fn a_split_claim_takes_what_one_query_takes(fixture: &Fixture, native: bool) {
         "{split_plan:?}"
     );
     assert!(
-        whole_plan[0].contains("6 combinations") && whole_plan[0].contains("branch_limit 1"),
+        whole_plan[0].contains("6 combinations")
+            && whole_plan[0].contains("the 1 branches allowed"),
         "{whole_plan:?}"
     );
     let mut taken = 0;
@@ -1554,6 +1555,151 @@ fn a_split_claim_takes_what_one_query_takes(fixture: &Fixture, native: bool) {
 on_each_dialect!(split_claim_order, |fixture| {
     for native in [false, true] {
         a_split_claim_takes_what_one_query_takes(&fixture, native);
+    }
+});
+
+/// A value named twice in a list is one value: the claim takes as many rows as there are, in the
+/// unsplit order, and `lanes` bounds the distinct values, not the branches.
+fn a_value_named_twice_is_one_value(fixture: &Fixture, native: bool) {
+    let store = open(fixture, native);
+    let rows: Vec<Job> = (1..=100)
+        .map(|id| job(id, ["a", "b", "c"][(id % 3) as usize]))
+        .collect();
+    seed(&store, native, &rows);
+    let named = |lanes: [&'static str; 4]| {
+        Claims::new(&table(native), "holder", "until")
+            .unwrap()
+            .ready(Filter::in_list("queue", lanes))
+            .order(Order::asc("id"))
+    };
+    let twice = named(["a", "a", "b", "b"]);
+    let whole = twice.clone().branch_limit(1);
+    let plan = store
+        .write(|tx| twice.explain(tx, "w", TTL, 10, &[]))
+        .unwrap();
+    assert!(plan[0].starts_with("claim branches: 2"), "{plan:?}");
+    let wanted = ids(&store.write(|tx| whole.claim(tx, "w", TTL, 10)).unwrap());
+    assert_eq!(wanted.len(), 10);
+    let keys: Vec<[Value; 1]> = wanted.iter().map(|id| key(*id)).collect();
+    let refs: Vec<&[Value]> = keys.iter().map(|k| k.as_slice()).collect();
+    store.write(|tx| whole.release(tx, "w", &refs)).unwrap();
+    let taken = store.write(|tx| twice.claim(tx, "w", TTL, 10)).unwrap();
+    assert_eq!(ids(&taken), wanted, "ten rows, in the unsplit order");
+    store.write(|tx| whole.release(tx, "w", &refs)).unwrap();
+    let one = named(["a", "a", "a", "a"]);
+    let plan = store
+        .write(|tx| one.explain(tx, "w", TTL, 10, &[]))
+        .unwrap();
+    assert!(plan[0].starts_with("claim branches: none"), "{plan:?}");
+    let lanes = |max: usize| store.read(|tx| twice.lanes(tx, "queue", max)).unwrap();
+    assert_eq!(lanes(1).values, ["a"]);
+    assert!(lanes(1).more);
+    assert_eq!(lanes(2).values, ["a", "b"]);
+    assert!(!lanes(2).more);
+}
+on_each_dialect!(duplicate_list_values, |fixture| {
+    for native in [false, true] {
+        a_value_named_twice_is_one_value(&fixture, native);
+    }
+});
+
+/// The empty text is a value of a list and a lane like any other; NULL is none.
+fn the_empty_text_is_an_ordinary_value(fixture: &Fixture, native: bool) {
+    let store = open(fixture, native);
+    let rows: Vec<Job> = [(1, ""), (2, "a"), (3, ""), (4, "b")]
+        .into_iter()
+        .map(|(id, queue)| job(id, queue))
+        .collect();
+    seed(&store, native, &rows);
+    let claims = Claims::new(&table(native), "holder", "until")
+        .unwrap()
+        .ready(Filter::in_list("queue", ["", "a"]))
+        .order(Order::asc("id"));
+    let lanes = store.read(|tx| claims.lanes(tx, "queue", 5)).unwrap();
+    assert_eq!(lanes.values, ["", "a"]);
+    assert!(!lanes.more);
+    let taken = store.write(|tx| claims.claim(tx, "w", TTL, 10)).unwrap();
+    assert_eq!(ids(&taken), [1, 2, 3]);
+}
+on_each_dialect!(empty_text_value, |fixture| {
+    for native in [false, true] {
+        the_empty_text_is_an_ordinary_value(&fixture, native);
+    }
+});
+
+/// More combinations than a statement can hold (SQLite takes 500 terms) read as one query, with
+/// any branch limit, and answer the same.
+fn more_combinations_than_a_statement_holds_still_claim(fixture: &Fixture, native: bool) {
+    let store = open(fixture, native);
+    let rows: Vec<Job> = (1..=30)
+        .map(|id| {
+            job(
+                id,
+                ["lane-3", "lane-250", "lane-499", "lane-500"][(id % 4) as usize],
+            )
+        })
+        .collect();
+    seed(&store, native, &rows);
+    let names: Vec<String> = (0..=500).map(|n| format!("lane-{n}")).collect();
+    let claims = Claims::new(&table(native), "holder", "until")
+        .unwrap()
+        .ready(Filter::in_list("queue", names))
+        .order(Order::asc("id"))
+        .branch_limit(1000);
+    let lanes = store.read(|tx| claims.lanes(tx, "queue", 10)).unwrap();
+    assert_eq!(lanes.values, ["lane-250", "lane-3", "lane-499", "lane-500"]);
+    let taken = store.write(|tx| claims.claim(tx, "w", TTL, 7)).unwrap();
+    assert_eq!(ids(&taken), [1, 2, 3, 4, 5, 6, 7]);
+}
+on_each_dialect!(five_hundred_and_one_combinations, |fixture| {
+    for native in [false, true] {
+        more_combinations_than_a_statement_holds_still_claim(&fixture, native);
+    }
+});
+
+/// After a claim lapsed: its holder's `renew` makes it live again and `update_held` writes; once
+/// another holder has taken it over, both say no.
+fn renew_then_update_held_after_a_lapse(fixture: &Fixture, native: bool) {
+    let store = open(fixture, native);
+    seed(&store, native, &[job(1, "a"), job(2, "a")]);
+    let claims = claims(native);
+    store
+        .write(|tx| claims.claim(tx, "w", Duration::from_secs(1), 2))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1400));
+    let (renewed, written) = store
+        .write(|tx| {
+            let renewed = claims.renew(tx, "w", &[&key(1)], TTL)?;
+            let written =
+                claims.update_held(tx, "w", &key(1), &[("op", Expr::value("done"))], false)?;
+            Ok::<_, coqui_db::Error>((renewed, written))
+        })
+        .unwrap();
+    assert_eq!((renewed, written), (1, true), "nobody took it");
+    let row = store
+        .read(|tx| tx.get(&table(native), &key(2)))
+        .unwrap()
+        .unwrap()
+        .row;
+    let (holder, until) = (row.holder.unwrap(), Value::from(row.until.unwrap()));
+    assert!(
+        store
+            .write(|tx| claims.take_over(tx, "heir", &key(2), &holder, until.clone(), TTL))
+            .unwrap()
+    );
+    let (renewed, written) = store
+        .write(|tx| {
+            let renewed = claims.renew(tx, &holder, &[&key(2)], TTL)?;
+            let written =
+                claims.update_held(tx, &holder, &key(2), &[("op", Expr::value("done"))], false)?;
+            Ok::<_, coqui_db::Error>((renewed, written))
+        })
+        .unwrap();
+    assert_eq!((renewed, written), (0, false), "somebody took it");
+}
+on_each_dialect!(renew_then_hold, |fixture| {
+    for native in [false, true] {
+        renew_then_update_held_after_a_lapse(&fixture, native);
     }
 });
 

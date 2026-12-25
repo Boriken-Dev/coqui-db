@@ -616,7 +616,7 @@ pub(crate) fn claim(def: &Def, claim: &ClaimSql<'_>, dialect: Dialect) -> Statem
     let by_group = |caps: &[CapSql<'_>]| caps.iter().any(|cap| cap.per.is_some());
     let fast = claim.limit == 1 || !by_group(claim.caps);
     let alternatives = if fast {
-        split(&claim.candidate.0, claim.branches)
+        split(def, &claim.candidate.0, claim.branches)
     } else {
         None
     };
@@ -768,21 +768,49 @@ pub(crate) fn claim(def: &Def, claim: &ClaimSql<'_>, dialect: Dialect) -> Statem
 
 /// How many alternatives the `In` conditions of two or more values of `node` stand for together (1
 /// when it has none).
-pub(crate) fn combinations(node: &Node) -> usize {
+pub(crate) fn combinations(def: &Def, node: &Node) -> usize {
     match node {
-        Node::And(a, b) => combinations(a).saturating_mul(combinations(b)),
-        Node::In(_, values) if values.len() >= 2 => values.len(),
+        Node::And(a, b) => combinations(def, a).saturating_mul(combinations(def, b)),
+        Node::In(column, values) => match distinct(def, column, values) {
+            Some(each) if each.len() >= 2 => each.len(),
+            _ => 1,
+        },
         _ => 1,
     }
 }
 
+/// The values of an `In` list the database tells apart, each once, or `None` when it might not:
+/// an integer beside a number (`1` and `1.0` are one value), and two values of an instant column
+/// (spellings of one instant, `Z` and `+00:00`, are one). A list that is `None` is not split.
+fn distinct<'a>(def: &Def, column: &str, values: &'a [Value]) -> Option<Vec<&'a Value>> {
+    let mut each: Vec<&Value> = Vec::new();
+    for value in values {
+        if !each.contains(&value) {
+            each.push(value);
+        }
+    }
+    let numbers = |wanted: fn(&Value) -> bool| each.iter().any(|value| wanted(value));
+    if numbers(|value| matches!(value, Value::Int(_)))
+        && numbers(|value| matches!(value, Value::Real(_)))
+    {
+        return None;
+    }
+    let instants = def.position(column).is_some_and(|at| {
+        matches!(
+            def.columns[at].kind,
+            ColumnKind::Timestamp | ColumnKind::TimeSpec
+        )
+    });
+    (!(instants && each.len() >= 2)).then_some(each)
+}
+
 /// The filter as the alternatives its `In` conditions of two or more values stand for, one with
 /// each value of each (their combinations), when there are between 2 and `limit` of them.
-fn split(node: &Node, limit: usize) -> Option<Vec<Node>> {
-    fn expand(node: &Node) -> Vec<Node> {
+fn split(def: &Def, node: &Node, limit: usize) -> Option<Vec<Node>> {
+    fn expand(def: &Def, node: &Node) -> Vec<Node> {
         match node {
             Node::And(a, b) => {
-                let (xs, ys) = (expand(a), expand(b));
+                let (xs, ys) = (expand(def, a), expand(def, b));
                 let mut out = Vec::new();
                 for x in &xs {
                     for y in &ys {
@@ -791,16 +819,19 @@ fn split(node: &Node, limit: usize) -> Option<Vec<Node>> {
                 }
                 out
             }
-            Node::In(column, values) if values.len() >= 2 => values
-                .iter()
-                .map(|value| Node::Compare(column.clone(), Op::Eq, value.clone()))
-                .collect(),
+            Node::In(column, values) => match distinct(def, column, values) {
+                Some(each) if each.len() >= 2 => each
+                    .into_iter()
+                    .map(|value| Node::Compare(column.clone(), Op::Eq, value.clone()))
+                    .collect(),
+                _ => vec![node.clone()],
+            },
             _ => vec![node.clone()],
         }
     }
     (2..=limit)
-        .contains(&combinations(node))
-        .then(|| expand(node))
+        .contains(&combinations(def, node))
+        .then(|| expand(def, node))
 }
 
 /// The distinct values of the column at `column` among the rows `candidate` answers, at most `max`,
@@ -818,7 +849,7 @@ pub(crate) fn claim_lanes(
     let table = quote(&def.name);
     let name = quote(def.columns[column].name());
     let max = push(&mut params, Value::from(max));
-    let nodes = split(&candidate.0, branches).unwrap_or_else(|| vec![candidate.0.clone()]);
+    let nodes = split(def, &candidate.0, branches).unwrap_or_else(|| vec![candidate.0.clone()]);
     let mut parts = Vec::new();
     for (at, node) in nodes.iter().enumerate() {
         let first = condition(def, node, dialect, &mut params);
