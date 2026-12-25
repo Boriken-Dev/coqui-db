@@ -426,6 +426,7 @@ impl<T> Table<T> {
     pub fn flatten(self, column: &str) -> Self;                    // a nested map of fixed fields as <column>_<field> columns
     pub fn native_timestamp(self, column: &str) -> Self;           // an instant column in the store's own type, to the microsecond
     pub fn index(self, columns: &[&str]) -> Self;                  // columns may include REVISION
+    pub fn index_ordered(self, columns: &[&str], descending: &[&str]) -> Self;   // an index whose `descending` columns run high to low
     pub fn index_where(self, columns: &[&str], only: &Filter) -> Self;   // a partial index of the rows `only` answers
     pub fn unique(self, name: &str, columns: &[&str]) -> Self;     // a UNIQUE constraint outside the key, named; may include REVISION
     pub fn text_index(self, column: &str, search: TextSearch) -> Self;   // words of a text column, for Filter::matches
@@ -960,6 +961,198 @@ another schema declaring it is `Usage`. Table names compare without letter case 
 compares them (owners, steps, copies, `retire`), as SQLite compares them, on both databases: a
 declared table, or a copy's `from`, whose name differs only by case from a table in the database is
 `Usage` and changes nothing.
+
+**Claims and Leases on records** (`records::{Claims, Cap, Claimed, Full, Leases, LeaseRecord}`; `sqlite` or `postgres`).
+A claim is a holder and an end in two columns of a record, taken through the layer that reads the
+rows: it stamps the revision, moves the table's counter once, obeys `require_hold` and needs a write
+transaction (`Usage` in a read, but `holds` and `live`). `claims::Claims` above is the SQL-text form
+for tables the caller owns; this is the typed one.
+
+```rust
+pub struct Claims<T = guatiao::Value>;   // Debug, Clone; #[must_use]
+impl<T> Claims<T> {
+    pub fn new(table: &Table<T>, holder: &str, until: &str) -> Result<Self>;   // holder: nullable text, until: nullable TimeSpec or Timestamp, neither in the key
+    pub fn ready(self, filter: Filter) -> Self;            // and-ed with an earlier call; default every row
+    pub fn order(self, order: Order) -> Self;              // default the key
+    pub fn set(self, assignments: &[(&str, Expr)]) -> Self;           // on each row a claim takes
+    pub fn on_release(self, assignments: &[(&str, Expr)]) -> Self;    // on each row release / release_lapsed frees
+    pub fn on_take_over(self, assignments: &[(&str, Expr)]) -> Self;  // on the row take_over takes
+    pub fn group(self, column: &str, max: u64) -> Self;    // Cap::per(column, max) kept on every claim
+    pub fn cap(self, cap: Cap) -> Self;
+    pub fn explaining(self) -> Self;                       // a short claim fills Claimed::left and ::full (one more read)
+    pub fn renew(&self, tx: &mut RecordTx<'_>, holder: &str, keys: &[&[Value]], ttl: Duration) -> Result<u64>;
+    pub fn release(&self, tx: &mut RecordTx<'_>, holder: &str, keys: &[&[Value]]) -> Result<u64>;
+    pub fn holds(&self, tx: &mut RecordTx<'_>, holder: &str, key: &[Value]) -> Result<bool>;
+    pub fn live(&self, tx: &mut RecordTx<'_>, filter: &Filter) -> Result<u64>;
+    pub fn take_over(&self, tx: &mut RecordTx<'_>, holder: &str, key: &[Value], seen_holder: &str,
+                     seen_until: impl Into<Value>, ttl: Duration) -> Result<bool>;
+    pub fn release_lapsed(&self, tx: &mut RecordTx<'_>, key: &[Value], seen_holder: &str,
+                          seen_until: impl Into<Value>) -> Result<bool>;
+    pub fn update_held(&self, tx: &mut RecordTx<'_>, holder: &str, key: &[Value], set: &[(&str, Expr)],
+                       release: bool) -> Result<bool>;   // one UPDATE, only while holder holds the row live
+    pub fn explain(&self, tx: &mut RecordTx<'_>, holder: &str, ttl: Duration, limit: usize, caps: &[Cap]) -> Result<Vec<String>>;   // the database's plan for the claim
+    pub fn branch_limit(self, max: usize) -> Self;         // combinations of `In` lists in ready a claim splits into (default 16; 1: one query)
+    pub fn lanes(&self, tx: &mut RecordTx<'_>, column: &str, max: usize) -> Result<Lanes>;   // distinct values of a text column among the rows a claim could take
+}
+impl<T: FromValue> Claims<T> {
+    pub fn claim(&self, tx: &mut RecordTx<'_>, holder: &str, ttl: Duration, limit: usize) -> Result<Claimed<T>>;
+    pub fn claim_within(&self, tx: &mut RecordTx<'_>, holder: &str, ttl: Duration, limit: usize, caps: &[Cap]) -> Result<Claimed<T>>;
+    pub fn claim_keys(&self, tx: &mut RecordTx<'_>, holder: &str, ttl: Duration, keys: &[&[Value]], caps: &[Cap]) -> Result<Claimed<T>>;
+}
+pub struct Cap;   // Debug, Clone, PartialEq; #[must_use]
+impl Cap {
+    pub fn per(column: &str, max: u64) -> Cap;                     // each value of an integer, text, bytes or bool column
+    pub fn total(label: &str, max: u64, counting: Filter) -> Cap;  // the rows `counting` answers, together
+    pub fn except(self, filter: Filter) -> Cap;                    // total only: these rows take no place
+    pub fn counting_lapsed(self) -> Cap;                           // a lapsed claim nobody took keeps its place
+}
+pub struct Claimed<T> { pub rows: Vec<Stored<T>>, pub left: u64, pub full: Vec<Full> }   // non_exhaustive
+pub struct Full { pub cap: String, pub max: u64, pub live: u64 }                          // non_exhaustive
+pub struct Leases;        // Debug, Clone
+impl Leases {
+    pub fn new(name: &str) -> Result<Leases>;                      // the table's name
+    pub fn table(&self) -> &Table<LeaseRecord>;                    // declare it in the RecordSchema
+    pub fn acquire(&self, tx: &mut RecordTx<'_>, name: &str, holder: &str, ttl: Duration) -> Result<Option<Lease>>;
+    pub fn renew(&self, tx: &mut RecordTx<'_>, name: &str, holder: &str, ttl: Duration) -> Result<Option<Lease>>;
+    pub fn current(&self, tx: &mut RecordTx<'_>, name: &str) -> Result<Option<Lease>>;
+    pub fn release(&self, tx: &mut RecordTx<'_>, name: &str, holder: &str) -> Result<bool>;
+    pub fn fence(&self, tx: &mut RecordTx<'_>, name: &str, holder: &str, term: u64) -> Result<bool>;   // holds the live lease at this term; locks that lease's row for share
+}
+pub struct LeaseRecord { pub name: String, pub holder: String, pub expires: Timestamp, pub term: i64 }  // non_exhaustive
+```
+
+- **Live and claimable.** A row is *live* when its holder is neither null nor empty and its end is
+  not before the transaction's instant (`RecordTx::now`, the database's clock, one instant per
+  transaction: a client's clock is never read). It is *claimable* when `ready` answers it and it is not
+  live (no holder, no end, or an end before now). `claim(tx, holder, ttl, limit)` takes up to `limit`
+  claimable rows in the claim's order (ties by key) in one statement, sets the holder, the end (`ttl`
+  from the instant, `Usage` for 0) and `set` on each, and answers them as they are after. `claim_keys`
+  takes the claimable rows among `keys` (a key that names none takes nothing; a key of another length
+  is `Usage`). The writers of a table queue on its counter, so racing claimers, in other processes too,
+  never take one row twice, and every cap is counted over what each earlier claimer committed.
+- **Caps.** Under `Cap::per(column, max)` each value of the column holds at most `max` live claims
+  (a row whose value is null belongs to no group); `group(column, max)` keeps one on every claim.
+  `Cap::total(label, max, counting)` bounds the live claims `counting` answers together, however many
+  groups that spans (a subtree of operations, from data the caller owns); `except` leaves out rows that
+  take no place (a Mission waiting for a person; a row whose column is null is not excepted by an
+  `eq` on it). A total cap holds for every row of the call that gets it: the caller names the caps of
+  the rows it claims (`claim_keys`, or `claim_within` for a queue under one cap). Caps given to
+  `claim_within` and `claim_keys` come after the ones kept on the `Claims`. A claim takes what is left
+  of each cap, so a full group does not use up the `limit`: rows of groups with room are taken in
+  their place. `counting_lapsed` counts a claim past its end that still has a holder, as a consumer
+  whose lease stays until its recovery runs does; without it the claim frees its place at its end.
+- **What a short claim says.** `Claimed::left` is the rows still claimable after a claim that took
+  fewer than `limit` (0 when it took all), `Claimed::full` the total caps with no room, in the order
+  given (the `Claims`' own first), with their `max` and live count; a per cap is not listed (`left`
+  says rows were kept). Both stay empty unless the `Claims` are `explaining()`: then a claim that came
+  up short under a cap reads once more to count them, over the claimable rows, so ask only when the
+  answer is used (AI6 names the first full cap in its refusal).
+- **Renew, release, take over.** `renew` moves the end of the rows `holder` holds, by holder only: a
+  claim that lapsed and that nobody took is made live again by its old holder (`holds` first, in the
+  transaction that does the work, for a worker that must not carry on). `release` empties holder and
+  end (and runs `on_release`) on the rows `holder` holds. `take_over(tx, holder, key, seen_holder,
+  seen_until, ttl)` gives a lapsed claim to `holder` only when the row is still held by `seen_holder`
+  until exactly `seen_until` and that end is before now (so a claim renewed or taken since the caller
+  read it is left alone, and of two takers one wins), runs `on_take_over` and not `set` (a taken-over
+  row is not claimed again: a counter in `set` stays); `release_lapsed` frees such a claim the same
+  way, for a recovery that puts the row back in the queue. Both answer whether they took the row.
+  `live(tx, filter)` counts the live claims a filter answers, for a caller that keeps rows of its own
+  (seats), and `holds` is a read.
+- **Round trips.** Every call is the table's counter (one statement, taken as a write does), the
+  clock (once per transaction) and one statement; the counter moves in a fourth when a row changed.
+  A claim is 4 statements whatever the number of rows or caps, 3 when it took nothing (4 under a cap,
+  which reads once to say why); the transaction's begin and commit are the store's.
+- **A queue claim in one statement.** `ready` is and-ed with "not live" in the claim's own statement,
+  so `claim_keys` (rows the caller chose from a read) checks `ready` and liveness again where it
+  writes: a key whose row left the queue or was taken meanwhile takes nothing. `set` takes
+  expressions over the row (`attempts = attempts + 1`, a state). Lapsed rows need no first call: with
+  `ready(Filter::in_list("state", ["queued", "running"]))` and `set(state = running)` one claim takes
+  queued rows and `running` rows whose end passed or is null, in the claim's order (priority
+  descending, then id), and leaves live ones. Per-call conditions (`not_before <= Expr::now()`, a
+  `needs` column in a list the node gives) go on a clone: `claims.clone().ready(...).claim(...)`.
+- **Finishing.** `update_held(tx, holder, key, set, release)` is the write that must not outlive the
+  claim: the key, the holder and "end not before now" are in the one `UPDATE`, so a claimant whose claim
+  lapsed writes nothing and learns it from the `false`.
+- **Fencing.** A lease's `term` goes up with each new holder (a renewal keeps it). `Leases::fence(tx,
+  name, holder, term)` is true when `holder` holds the live lease at that term, and locks that lease's
+  row for share until the transaction ends (PostgreSQL `FOR SHARE`; SQLite's write transaction holds
+  the file), so the leader's writes of the same transaction cannot meet a take-over. It does not take
+  the counter: fenced writers of one lease, or of two, do not wait for each other; a renewal waits
+  for the fenced transactions in progress. Use a `Settings::pool_size` above 1 to have several in
+  flight.
+- **Instants.** The end is a `TimeSpec` or `Timestamp` column, and so is any time a `ready` compares
+  with `Expr::now()`: the database's clock, never the client's. A column of Unix milliseconds in an
+  integer becomes an instant with `Step::copy(&table, "name", convert)`, `convert` reading the integer
+  field and writing `Timestamp::from_unix(ms.div_euclid(1000), ms.rem_euclid(1000) * 1_000_000)` for a
+  value and null for null (the copy limits above apply: the table is read into memory and rewritten
+  row by row). A column of integer milliseconds cannot be compared with `Expr::now()` as it is.
+- **AI6's caps.** `claim_with_lease_within` counts a brief for its Operation and every one above it,
+  each cap with its own limit, over the running leases of a set of Operations, leaving out the Missions
+  that wait for a person, and refuses naming the first full cap (nearest Operation first). The same
+  with `claim_keys(tx, station, ttl, &[&key], &caps)`, `caps` one `Cap::total(ancestor, limit,
+  Filter::in_list("operation", subtree)).except(Filter::in_list("mission_id", waiting)).counting_lapsed()`
+  per Operation of the brief's ancestry, nearest first, on `Claims` that are `explaining()`: the
+  brief is taken when every cap has room; otherwise nothing is written and `Claimed::full[0]` is the
+  first full cap with its limit and its count (`Capped`), while an empty `rows` with an empty `full`
+  is "no such queued brief" (`Empty`). `counting_lapsed` is there because AI6's lease counts until
+  `recover` runs; `set(claims = claims + 1)` keeps its attempt number, `take_over` its `hand_over`
+  (`on_take_over` sets nothing of the number), `release_lapsed` its `recover` requeue, `renew` by
+  station its `renew`. A seat of `coqui-acp-seats` is a row inserted per run, not a claim of an
+  existing row, and its columns are not nullable: it keeps its own table; `Claims` needs a nullable
+  holder and end. The case that shows the equivalence is
+  `a_total_cap_spans_a_set_of_groups_and_names_the_first_full_one` in `tests/records_claims.rs`: a
+  brief of `r1` is refused naming `r1` (limit 1, 1 live) while its waiting Mission took no place, and
+  one of `r2` is refused naming the root (limit 2, 2 live), each for the first cap in the order given.
+- **A long queue, and the index to declare.** A claim of one row (or of rows under total caps only) is
+  `UPDATE ... WHERE key IN (SELECT key ... ORDER BY the claim's order LIMIT n)`. When `ready` holds
+  `Filter::in_list` conditions of two or more values (`state in (queued, running)`, `lane in (the
+  lanes this claimer serves)`), the claim is read as one ordered branch per combination of their
+  values, each stopped at the limit, `UNION ALL`ed and the best `n` kept: a branch is served in order
+  by an index that begins with the columns of the list conditions, then the order's columns in their
+  directions, then the key. For `state in (queued, running)`, `Order::desc("priority").then_asc("id")`:
+  `Table::index_ordered(&["state", "priority", "id"], &["priority"])`; with a lane column the claimer
+  names (`ready(... and lane in (...))`): `index_ordered(&["state", "lane", "priority", "id"],
+  &["priority"])`. A claim then reads about as many index entries as it takes rows, plus the entries
+  it passes over: rows of the branch that `ready` leaves out by a condition the index does not hold
+  (`not_before` in the future, a row held live) are read and dropped one by one, and so are the rows of
+  a full group under a per-value cap. Declare the column in the index, or make it a lane, to keep
+  them out of the walk. `Claims::branch_limit(n)` (default 16, 1 turns the split off) bounds the
+  combinations; past it the claim is one query again, correct and reading every ready row: `Claims::explain`
+  says so in its first line (`claim branches: ...`), and the log says it once for the claims, with the number
+  needed (`tracing` warning).
+  `Claims::explain` shows the plan; a test of the caller's own can hold it to the index.
+  PostgreSQL's `ORDER BY ... DESC` is served by an index declared with that column descending (an
+  ascending index serves the order reversed, not mixed directions); SQLite likewise.
+- **What a claim still reads, measured** (WSL, one claim = counter, clock, the claim, the bump; the times are
+  those of the whole claim). With the index above, a claim reads index entries up to its limit plus the rows its
+  branch holds that `ready` or "not live" leaves out; the cost follows those, never the done rows or the queue:
+  - A queue of 50,000 queued rows, five priorities, flat from the start to 25,000 left to 500 left: about 6 ms on
+    PostgreSQL and 5 to 14 ms on SQLite per claim (one claimer), 22 to 49 ms with eight claimers (they queue on
+    the table's counter). Without the ordered index the same claims took 11 to 23 ms (PostgreSQL) and 17 to 54 ms
+    (SQLite), falling as the queue drains, because every claim sorted the queue.
+  - Rows passed over stay in that cost: 5,000 queued rows of the highest priority whose `not_before` lies ahead are
+    read and dropped by every claim (about 6 ms of the 6 ms above on PostgreSQL), and so are the rows a claim of
+    another lane or another caller holds live when they are in the branch (`state = running` under a live
+    claim): at 700,000 rows with 7,000 of them (1%), an empty claim took 12 to 14 ms on PostgreSQL and 18 to 38 ms
+    on SQLite; with 50 running rows (the shape of a queue that is nearly all done) it takes 2.3 to 3.0 ms on
+    PostgreSQL and 0.8 to 1.4 ms on SQLite at 70,134 rows and at 700,000 alike. To keep rows out of the walk, give
+    them a lane (a column of `ready`'s lists, in the index), or an index that begins with what they differ by; a
+    time that moves (`not_before <= now`) cannot be in an index.
+  - Rows at the front that this claimer may not take (they need something it lacks): 25,000 of 50,000 at one
+    priority, claimer serving the other lane, index `["state", "lane", "priority", "id"]`: 3 ms (PostgreSQL), flat from
+    the first claim to the middle to the end; with the lane in `ready` and not in the index, 9 to 15 ms.
+  - `Claims::lanes` over the 50,000 rows: 2.9 ms for 10 values and 15 ms for 500 on PostgreSQL (4 s for the 500
+    when the claim is read as one query).
+- **The lanes present.** `Claims::lanes(tx, "lane", max)` answers (`Lanes { values, more }`) the distinct
+  values of a text column among the rows a claim could take now, by jumping from value to value in the
+  index (a recursive `min(lane) > last` per branch), so its cost follows the number of values asked
+  for, not the rows. It uses the claim's own `ready` and "not live": a row that `ready` leaves out
+  because it starts later has no lane in the answer. It works in a read transaction.
+- **Leases.** `Leases` is the one `Lease::next` rule over a `Table<LeaseRecord>` of the store
+  (`name` the key, `holder`, `expires` a `Timestamp`, `term`): `acquire` takes or keeps, `renew` only
+  keeps what `holder` holds (`None` for a lapsed lease nobody took, which `acquire` would give it
+  again), `current` is the live lease and reads, `release` empties the holder and moves the end to
+  the epoch, the term kept. They are writes: the counter is taken first, so two askers never both win.
 
 **One question.** An open that made or checked a schema's tables whole ends by keeping a digest beside
 the schema's version, in the same transaction. The next `open`, `with_database` or `attach` of the
