@@ -54,6 +54,43 @@ pub coqui_db::records::Bounds::max_x: &'a str
 pub coqui_db::records::Bounds::max_y: &'a str
 pub coqui_db::records::Bounds::min_x: &'a str
 pub coqui_db::records::Bounds::min_y: &'a str
+pub struct coqui_db::records::Cap
+impl coqui_db::records::Cap
+pub fn coqui_db::records::Cap::counting_lapsed(self) -> Self
+pub fn coqui_db::records::Cap::except(self, coqui_db::records::Filter) -> Self
+pub fn coqui_db::records::Cap::per(&str, u64) -> Self
+pub fn coqui_db::records::Cap::total(&str, u64, coqui_db::records::Filter) -> Self
+#[non_exhaustive] pub struct coqui_db::records::Claimed<T>
+pub coqui_db::records::Claimed::full: alloc::vec::Vec<coqui_db::records::Full>
+pub coqui_db::records::Claimed::left: u64
+pub coqui_db::records::Claimed::rows: alloc::vec::Vec<coqui_db::records::Stored<T>>
+pub struct coqui_db::records::Claims<T>
+impl<T: guatiao::value::visit::FromWalk> coqui_db::records::Claims<T>
+pub fn coqui_db::records::Claims<T>::claim(&self, &mut coqui_db::records::RecordTx<'_>, &str, core::time::Duration, usize) -> coqui_db::Result<coqui_db::records::Claimed<T>>
+pub fn coqui_db::records::Claims<T>::claim_keys(&self, &mut coqui_db::records::RecordTx<'_>, &str, core::time::Duration, &[&[coqui_db::Value]], &[coqui_db::records::Cap]) -> coqui_db::Result<coqui_db::records::Claimed<T>>
+pub fn coqui_db::records::Claims<T>::claim_within(&self, &mut coqui_db::records::RecordTx<'_>, &str, core::time::Duration, usize, &[coqui_db::records::Cap]) -> coqui_db::Result<coqui_db::records::Claimed<T>>
+impl<T> coqui_db::records::Claims<T>
+pub fn coqui_db::records::Claims<T>::branch_limit(self, usize) -> Self
+pub fn coqui_db::records::Claims<T>::cap(self, coqui_db::records::Cap) -> Self
+pub fn coqui_db::records::Claims<T>::explaining(self) -> Self
+pub fn coqui_db::records::Claims<T>::group(self, &str, u64) -> Self
+pub fn coqui_db::records::Claims<T>::new(&coqui_db::records::Table<T>, &str, &str) -> coqui_db::Result<Self>
+pub fn coqui_db::records::Claims<T>::on_release(self, &[(&str, coqui_db::records::Expr)]) -> Self
+pub fn coqui_db::records::Claims<T>::on_take_over(self, &[(&str, coqui_db::records::Expr)]) -> Self
+pub fn coqui_db::records::Claims<T>::order(self, coqui_db::records::Order) -> Self
+pub fn coqui_db::records::Claims<T>::ready(self, coqui_db::records::Filter) -> Self
+pub fn coqui_db::records::Claims<T>::set(self, &[(&str, coqui_db::records::Expr)]) -> Self
+impl<T> coqui_db::records::Claims<T>
+pub fn coqui_db::records::Claims<T>::explain(&self, &mut coqui_db::records::RecordTx<'_>, &str, core::time::Duration, usize, &[coqui_db::records::Cap]) -> coqui_db::Result<alloc::vec::Vec<alloc::string::String>>
+pub fn coqui_db::records::Claims<T>::lanes(&self, &mut coqui_db::records::RecordTx<'_>, &str, usize) -> coqui_db::Result<coqui_db::records::Lanes>
+impl<T> coqui_db::records::Claims<T>
+pub fn coqui_db::records::Claims<T>::holds(&self, &mut coqui_db::records::RecordTx<'_>, &str, &[coqui_db::Value]) -> coqui_db::Result<bool>
+pub fn coqui_db::records::Claims<T>::live(&self, &mut coqui_db::records::RecordTx<'_>, &coqui_db::records::Filter) -> coqui_db::Result<u64>
+pub fn coqui_db::records::Claims<T>::release(&self, &mut coqui_db::records::RecordTx<'_>, &str, &[&[coqui_db::Value]]) -> coqui_db::Result<u64>
+pub fn coqui_db::records::Claims<T>::release_lapsed(&self, &mut coqui_db::records::RecordTx<'_>, &[coqui_db::Value], &str, impl core::convert::Into<coqui_db::Value>) -> coqui_db::Result<bool>
+pub fn coqui_db::records::Claims<T>::renew(&self, &mut coqui_db::records::RecordTx<'_>, &str, &[&[coqui_db::Value]], core::time::Duration) -> coqui_db::Result<u64>
+pub fn coqui_db::records::Claims<T>::take_over(&self, &mut coqui_db::records::RecordTx<'_>, &str, &[coqui_db::Value], &str, impl core::convert::Into<coqui_db::Value>, core::time::Duration) -> coqui_db::Result<bool>
+pub fn coqui_db::records::Claims<T>::update_held(&self, &mut coqui_db::records::RecordTx<'_>, &str, &[coqui_db::Value], &[(&str, coqui_db::records::Expr)], bool) -> coqui_db::Result<bool>
 pub struct coqui_db::records::Column
 impl coqui_db::records::Column
 pub fn coqui_db::records::Column::default(&self) -> core::option::Option<&guatiao::value::value::Value>
@@ -120,6 +157,27 @@ pub fn coqui_db::records::Filter::tuple_in_query(&[&str], coqui_db::records::Que
 pub fn coqui_db::records::Filter::within(coqui_db::records::Area) -> Self
 impl core::default::Default for coqui_db::records::Filter
 pub fn coqui_db::records::Filter::default() -> Self
+#[non_exhaustive] pub struct coqui_db::records::Full
+pub coqui_db::records::Full::cap: alloc::string::String
+pub coqui_db::records::Full::live: u64
+pub coqui_db::records::Full::max: u64
+#[non_exhaustive] pub struct coqui_db::records::Lanes
+pub coqui_db::records::Lanes::more: bool
+pub coqui_db::records::Lanes::values: alloc::vec::Vec<alloc::string::String>
+#[non_exhaustive] pub struct coqui_db::records::LeaseRecord
+pub coqui_db::records::LeaseRecord::expires: guatiao::value::time::timestamp::Timestamp
+pub coqui_db::records::LeaseRecord::holder: alloc::string::String
+pub coqui_db::records::LeaseRecord::name: alloc::string::String
+pub coqui_db::records::LeaseRecord::term: i64
+pub struct coqui_db::records::Leases
+impl coqui_db::records::Leases
+pub fn coqui_db::records::Leases::acquire(&self, &mut coqui_db::records::RecordTx<'_>, &str, &str, core::time::Duration) -> coqui_db::Result<core::option::Option<coqui_db::Lease>>
+pub fn coqui_db::records::Leases::current(&self, &mut coqui_db::records::RecordTx<'_>, &str) -> coqui_db::Result<core::option::Option<coqui_db::Lease>>
+pub fn coqui_db::records::Leases::fence(&self, &mut coqui_db::records::RecordTx<'_>, &str, &str, u64) -> coqui_db::Result<bool>
+pub fn coqui_db::records::Leases::new(&str) -> coqui_db::Result<Self>
+pub fn coqui_db::records::Leases::release(&self, &mut coqui_db::records::RecordTx<'_>, &str, &str) -> coqui_db::Result<bool>
+pub fn coqui_db::records::Leases::renew(&self, &mut coqui_db::records::RecordTx<'_>, &str, &str, core::time::Duration) -> coqui_db::Result<core::option::Option<coqui_db::Lease>>
+pub fn coqui_db::records::Leases::table(&self) -> &coqui_db::records::Table<coqui_db::records::LeaseRecord>
 pub struct coqui_db::records::Order
 impl coqui_db::records::Order
 pub fn coqui_db::records::Order::asc(&str) -> Self
@@ -241,6 +299,7 @@ pub fn coqui_db::records::Table<T>::columns(&self) -> &[coqui_db::records::Colum
 pub fn coqui_db::records::Table<T>::flatten(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::hash_index(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::index(self, &[&str]) -> Self
+pub fn coqui_db::records::Table<T>::index_ordered(self, &[&str], &[&str]) -> Self
 pub fn coqui_db::records::Table<T>::index_where(self, &[&str], &coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Table<T>::key(self, &[&str]) -> Self
 pub fn coqui_db::records::Table<T>::key_column(self, &str, coqui_db::records::ColumnKind) -> Self
