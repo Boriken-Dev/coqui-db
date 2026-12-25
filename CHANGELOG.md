@@ -38,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `1.0` or two spellings of an instant, is not split); SQLite never gets more than its 500 terms of a
   compound SELECT, so more branches read as one query; `Claims::explain` says when a claim is not split and
   the log says so once, with the number needed. On PostgreSQL the lists of a claim are read as one join, planned once
-  whatever their lengths, where a union of branches was planned branch by branch (128 values: planning 57-76 ms down
-  to 5 ms, measured on a busy laptop).
+  whatever their lengths, where a union of branches was planned branch by branch (128 values on a quiet machine:
+  planning 16-18 ms down to 3 ms, empty claim 13-17 ms down to 3 ms; 500 values: 100 ms down to 7 ms).
 - An open of a database that already is as declared asks one question, takes no lock and ends there,
   whatever the number of tables: a record store keeps a digest of each schema beside its version
   (`coqui_db_schema.digest`, a new column, filled by the first open of an existing store, which checks

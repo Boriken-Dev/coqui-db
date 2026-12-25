@@ -1153,11 +1153,13 @@ pub struct LeaseRecord { pub name: String, pub holder: String, pub expires: Time
   claim with lists is one join over the lists (`(VALUES ...)` of each list, cross joined, then a `LATERAL`
   probe of the index per combination stopped at the limit, the best kept; text and integer columns), planned once
   whatever the lengths, so `branch_limit` there bounds the index probes of a claim and not the planning. Measured
-  on a busy laptop (Windows, shared PostgreSQL, 64,000 rows, mostly done, the planning of a claim and an empty
-  claim, `needs x 2 states` branches): as a union of branches 20 branches planning 6-8 ms, empty claim 5-7 ms; 64
-  branches 39-56 ms, 24-47 ms; 128 branches 57-76 ms, 60-71 ms; as a join 20 branches 5.4-5.8 ms, 4.3 ms; 64
-  branches 3.8-4.8 ms, 4.2-4.7 ms; 128 branches 4.6-4.9 ms, 4.9-12 ms; 500 branches 10-14 ms, 7-9 ms. SQLite, as
-  branches: 20 branches 2-3 ms planning, 128 branches 21 ms. `explain`'s first line says which shape a claim has.
+  on a quiet WSL machine (shared PostgreSQL, 64,000 rows, mostly done, 11 and 60 needs in the table, the planning
+  of a claim (`explain`, which plans and does not run) and an empty claim, `needs x 2 states` branches, three runs
+  of 128): as a union of branches, PostgreSQL 20 branches planning 5.6-7.2 ms, empty claim 3.7-3.9 ms; 64
+  branches 12-16 ms, 8-8.6 ms; 128 branches 15.7-18.5 ms, 12.7-17.5 ms; 500 branches 102-113 ms, 82-97 ms; as one
+  join, 20 branches 3.1-4.0 ms, 2.7-3.0 ms; 64 branches 2.9-3.2 ms, 2.8-3.0 ms; 128 branches 2.7-3.9 ms,
+  2.6-3.7 ms; 500 branches 7.0-7.4 ms, 5.2-5.7 ms (an earlier 12 ms sample at 128 on a busy laptop was noise).
+  SQLite stays on branches: 20 branches 2-7 ms planning, 128 branches 12-21 ms, 500 branches 63-88 ms. `explain`'s first line says which shape a claim has.
   `Claims::lanes` stays a union of recursive branches. Statements are sent unnamed (`query_typed`): nothing is
   prepared or kept, so every execution is parsed and planned; a named statement kept per connection with an
   array parameter would let a generic plan be reused, and was not needed for 128 values in under 10 ms.
