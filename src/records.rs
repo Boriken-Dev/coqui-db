@@ -28,6 +28,8 @@ mod words;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod cell;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod claims;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod copy;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod current;
@@ -37,6 +39,8 @@ mod derived;
 mod exec;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod held;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod leases;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod render;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -55,9 +59,13 @@ pub(crate) use sql::keeps_microseconds;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use cell::{Cell, Cells};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use claims::{Cap, Claimed, Claims, Full, Lanes};
 pub use expr::Expr;
 pub use filter::Filter;
 pub use instant::floor_microseconds;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use leases::{LeaseRecord, Leases};
 pub use order::Order;
 pub use query::Query;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]

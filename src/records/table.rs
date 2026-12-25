@@ -353,6 +353,8 @@ impl Def {
 pub(crate) struct Index {
     pub(crate) columns: Vec<String>,
     pub(crate) only: Option<Node>,
+    /// The columns that run from high to low.
+    pub(crate) descending: Vec<String>,
 }
 
 /// A table of records of type `T`: its name, its key and its indexes, with the columns `T`'s
@@ -716,7 +718,17 @@ impl<T> Table<T> {
     /// a page ordered by revision past a cursor (`.index(&["to", REVISION, "id"])` for one
     /// addressee's) reads the index rather than sorting the table.
     pub fn index(self, columns: &[&str]) -> Self {
-        self.add_index(columns, None)
+        self.add_index(columns, None, &[])
+    }
+
+    /// An index on `columns` in which those `descending` names run from high to low: what a query
+    /// ordered by them in those directions reads in order, stopping at its limit, where an
+    /// ascending index would be read backwards only when every column of the order is reversed
+    /// (a claim by `priority` descending then `id` ascending needs
+    /// `.index_ordered(&["state", "priority", "id"], &["priority"])`). Two indexes on the same columns
+    /// in other directions are two indexes.
+    pub fn index_ordered(self, columns: &[&str], descending: &[&str]) -> Self {
+        self.add_index(columns, None, descending)
     }
 
     /// An index on `columns` of only the rows `only` answers: a partial index, smaller than a
@@ -747,10 +759,17 @@ impl<T> Table<T> {
                 return table;
             }
         }
-        self.add_index(columns, only)
+        self.add_index(columns, only, &[])
     }
 
-    fn add_index(mut self, columns: &[&str], only: Option<Node>) -> Self {
+    fn add_index(mut self, columns: &[&str], only: Option<Node>, descending: &[&str]) -> Self {
+        for &name in descending {
+            if !columns.contains(&name) {
+                self.fail(format!(
+                    "an index runs {name} from high to low and does not name it"
+                ));
+            }
+        }
         let mut names = Vec::with_capacity(columns.len());
         for &name in columns {
             match self.def.position(name) {
@@ -765,6 +784,7 @@ impl<T> Table<T> {
         let index = Index {
             columns: names,
             only,
+            descending: descending.iter().map(|name| (*name).to_owned()).collect(),
         };
         if index.columns.is_empty() {
             self.fail("an index needs a column".to_owned());

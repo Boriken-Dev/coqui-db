@@ -9,6 +9,7 @@ use core::fmt;
 use guatiao::value::visit::{FromWalk, Walk};
 
 use super::cell::{self, Cells};
+use super::claims::ClaimParts;
 use super::exec::{Exec, key_conflict, unique_conflict};
 use super::expr::{Expr, check_set};
 use super::filter::Filter;
@@ -950,20 +951,7 @@ impl<'a> RecordTx<'a> {
                 def.name
             )));
         }
-        let mut lowered = Vec::with_capacity(set.len());
-        for (name, value) in set {
-            let index = settable(def, name)?;
-            if lowered.iter().any(|(other, _)| *other == index) {
-                return Err(Error::usage(format!(
-                    "an update_where on table {} sets column {name} twice",
-                    def.name
-                )));
-            }
-            lowered.push((
-                index,
-                check_set(def, index, &value.0, may_be_emptied(def, index))?,
-            ));
-        }
+        let lowered = lowered_set(def, set)?;
         self.writing(def)?;
         let update = render::update_where(def, filter, &lowered, self.exec.dialect());
         let plan = Plan {
@@ -1067,6 +1055,187 @@ impl<'a> RecordTx<'a> {
             rows = render::sort_taken(def, order, self.exec.dialect(), rows);
         }
         stored_rows(def, rows)
+    }
+
+    /// Takes the counter of `table` as a write does, before any row, without moving it: the
+    /// writers of the table queue on it, so what this transaction reads next is what every
+    /// earlier writer committed. It is a record write for [`hold`](Self::hold) and
+    /// `require_hold`.
+    pub(super) fn lock<T>(&mut self, table: &Table<T>) -> Result<()> {
+        let def = self.def(table)?;
+        self.writing(def)?;
+        self.exec
+            .unguarded(&[PlanStep::Lock(def.name.clone())])
+            .map(|_| ())
+    }
+
+    /// Gives the first rows of `table` that `claim.candidate` answers what `claim.set` says,
+    /// in one statement, as many as the limit and the caps leave room for; answers them in
+    /// order, as [`find`](Self::find) reads them. See [`Claims`](super::Claims).
+    pub(super) fn claim_rows<T: FromWalk>(
+        &mut self,
+        table: &Table<T>,
+        claim: &ClaimParts<'_>,
+    ) -> Result<Vec<Stored<T>>> {
+        let def = self.def(table)?;
+        self.exec.sql.require_write(WRITE)?;
+        self.known_filter(def, claim.candidate)?;
+        self.known_filter(def, claim.live)?;
+        claim.order.check(def)?;
+        let statement = self.claim_statement(def, claim)?;
+        self.writing(def)?;
+        let plan = Plan {
+            steps: vec![
+                PlanStep::Lock(def.name.clone()),
+                PlanStep::Run(statement),
+                PlanStep::BumpIfChanged(def.name.clone()),
+            ],
+            guarded: !def.uniques.is_empty(),
+        };
+        let mut rows = self.exec.run(def, &plan)?.rows;
+        if self.exec.dialect() != Dialect::Postgres {
+            rows = render::sort_taken(def, claim.order, self.exec.dialect(), rows);
+        }
+        stored_rows(def, rows)
+    }
+
+    /// Takes a shared lock on the row `key` of `table` until the transaction ends: on PostgreSQL
+    /// `FOR SHARE`, so a writer of that row waits for this transaction and no other row or table
+    /// is touched; SQLite's write transaction already holds the whole database. The counter is
+    /// not taken. A write transaction only.
+    pub(super) fn lock_row<T>(&mut self, table: &Table<T>, key: &[Value]) -> Result<()> {
+        let def = self.def(table)?;
+        self.exec.sql.require_write(WRITE)?;
+        let key = row::check_key(def, key)?;
+        let mut statement = render::get(def, &key, self.exec.dialect())?;
+        if self.exec.dialect() == Dialect::Postgres {
+            statement.sql.push_str(" FOR SHARE");
+        }
+        self.exec.run(def, &Plan::read(statement)).map(|_| ())
+    }
+
+    /// The statement of a claim, its parts checked against `def`.
+    fn claim_statement(&self, def: &Def, claim: &ClaimParts<'_>) -> Result<Statement> {
+        let lowered = lowered_set(def, claim.set)?;
+        let mut caps = Vec::with_capacity(claim.caps.len());
+        for cap in claim.caps {
+            let per = match &cap.per {
+                Some(column) => Some(grouped(def, column)?),
+                None => None,
+            };
+            if let Some(counting) = &cap.counting {
+                self.known_filter(def, counting)?;
+            }
+            if let Some(held) = &cap.held {
+                self.known_filter(def, held)?;
+            }
+            caps.push(render::CapSql {
+                per,
+                max: cap.max,
+                held: cap.held.as_ref(),
+                counting: cap.counting.as_ref(),
+            });
+        }
+        let statement = render::claim(
+            def,
+            &render::ClaimSql {
+                candidate: claim.candidate,
+                live: claim.live,
+                order: claim.order,
+                limit: claim.limit,
+                set: &lowered,
+                caps: &caps,
+                branches: claim.branches,
+            },
+            self.exec.dialect(),
+        );
+        Ok(statement)
+    }
+
+    /// The lines of the plan the database makes for the statement of a claim; nothing runs.
+    pub(super) fn claim_plan<T>(
+        &mut self,
+        table: &Table<T>,
+        claim: &ClaimParts<'_>,
+    ) -> Result<Vec<String>> {
+        let def = self.def(table)?;
+        self.exec.sql.require_write(WRITE)?;
+        self.known_filter(def, claim.candidate)?;
+        self.known_filter(def, claim.live)?;
+        claim.order.check(def)?;
+        let mut statement = self.claim_statement(def, claim)?;
+        let explain = if self.exec.dialect() == Dialect::Postgres {
+            "EXPLAIN"
+        } else {
+            "EXPLAIN QUERY PLAN"
+        };
+        statement.sql = format!("{explain} {}", statement.sql);
+        let rows = self
+            .exec
+            .unguarded(&[PlanStep::Lock(def.name.clone()), PlanStep::Run(statement)])?
+            .rows;
+        let last = if self.exec.dialect() == Dialect::Postgres {
+            0
+        } else {
+            3
+        };
+        rows.iter()
+            .map(|row| row.text(last).map(|line| line.to_owned()))
+            .collect()
+    }
+
+    /// The distinct values of text column `column` among the rows `candidate` answers: at most
+    /// `max`, in order.
+    pub(super) fn claim_lanes<T>(
+        &mut self,
+        table: &Table<T>,
+        candidate: &Filter,
+        column: &str,
+        max: usize,
+        branches: usize,
+    ) -> Result<Vec<String>> {
+        let def = self.def(table)?;
+        self.known_filter(def, candidate)?;
+        let Some(index) = def.position(column) else {
+            return Err(Error::usage(format!(
+                "lanes of table {}: {column} is not a column",
+                def.name
+            )));
+        };
+        if def.columns[index].kind() != ColumnKind::Text {
+            return Err(Error::usage(format!(
+                "lanes of table {}: {column} is not a text column",
+                def.name
+            )));
+        }
+        let statement =
+            render::claim_lanes(def, candidate, index, max, branches, self.exec.dialect());
+        let rows = self.exec.run(def, &Plan::read(statement))?.rows;
+        rows.iter()
+            .map(|row| row.text(0).map(|value| value.to_owned()))
+            .collect()
+    }
+
+    /// How many rows `candidate` answers, then how many each of `counting` answers.
+    pub(super) fn claim_counts<T>(
+        &mut self,
+        table: &Table<T>,
+        candidate: &Filter,
+        counting: &[&Filter],
+    ) -> Result<Vec<u64>> {
+        let def = self.def(table)?;
+        self.known_filter(def, candidate)?;
+        for filter in counting {
+            self.known_filter(def, filter)?;
+        }
+        let statement = render::claim_left(def, candidate, counting, self.exec.dialect());
+        let rows = self.exec.run(def, &Plan::read(statement))?.rows;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::invalid_data("a count of claims answered no row"))?;
+        (0..=counting.len())
+            .map(|at| Ok(u64::try_from(row.int(at)?).unwrap_or(0)))
+            .collect()
     }
 
     /// The table's counter as this transaction sees it: the revision of the last write
@@ -1209,6 +1378,44 @@ fn refuse_unassigned(def: &Def, cells: &[Value]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The position of the column `name` of `def` a cap counts per value of: one SQL column of a
+/// kind with an equality of its own.
+fn grouped(def: &Def, name: &str) -> Result<usize> {
+    let refused = |why: &str| {
+        Err(Error::usage(format!(
+            "table {}: a cap per value of column {name}, which {why}",
+            def.name
+        )))
+    };
+    let Some(index) = def.position(name) else {
+        return refused("the table lacks");
+    };
+    match def.columns[index].kind() {
+        ColumnKind::Int | ColumnKind::Text | ColumnKind::Bytes | ColumnKind::Bool => Ok(index),
+        _ => refused("is not an integer, text, bytes or boolean"),
+    }
+}
+
+/// The columns `set` names as the positions `update_where` writes, each with its checked
+/// expression.
+fn lowered_set(def: &Def, set: &[(&str, Expr)]) -> Result<Vec<(usize, super::expr::Lowered)>> {
+    let mut lowered = Vec::with_capacity(set.len());
+    for (name, value) in set {
+        let index = settable(def, name)?;
+        if lowered.iter().any(|(other, _)| *other == index) {
+            return Err(Error::usage(format!(
+                "an update_where on table {} sets column {name} twice",
+                def.name
+            )));
+        }
+        lowered.push((
+            index,
+            check_set(def, index, &value.0, may_be_emptied(def, index))?,
+        ));
+    }
+    Ok(lowered)
 }
 
 /// The position of the column `name` of `def` that `update_where` may set.

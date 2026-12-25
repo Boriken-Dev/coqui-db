@@ -46,6 +46,17 @@ impl Lease {
         }
     }
 
+    /// A lease read back from a store.
+    #[cfg(all(feature = "records", any(feature = "sqlite", feature = "postgres")))]
+    pub(crate) fn from_parts(name: String, holder: String, expires: f64, term: u64) -> Self {
+        Self {
+            name,
+            holder,
+            expires,
+            term,
+        }
+    }
+
     /// The name leased.
     #[must_use]
     pub fn name(&self) -> &str {

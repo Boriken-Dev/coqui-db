@@ -535,13 +535,30 @@ pub(crate) fn update_where(
     dialect: Dialect,
 ) -> Statement {
     let mut params = Vec::new();
+    let assignments = assignments(def, set, dialect, &mut params);
+    let condition = condition(def, &filter.0, dialect, &mut params);
+    Statement::count(
+        format!(
+            "UPDATE {} SET {} WHERE {condition}",
+            quote(&def.name),
+            assignments.join(", ")
+        ),
+        params,
+    )
+}
+
+/// The assignments of each column at `set` from its checked expression, then the table's
+/// revision, their values pushed onto `params`.
+fn assignments(
+    def: &Def,
+    set: &[(usize, Lowered)],
+    dialect: Dialect,
+    params: &mut Vec<Param>,
+) -> Vec<String> {
     let mut assignments = Vec::new();
     for (index, lowered) in set {
         let column = &def.columns[*index];
-        let mut render = Render {
-            dialect,
-            params: &mut params,
-        };
+        let mut render = Render { dialect, params };
         match column.kind() {
             ColumnKind::TimeSpec => {
                 let (seconds, nanos) = render.pair(lowered);
@@ -561,17 +578,283 @@ pub(crate) fn update_where(
             }
         }
     }
-    let revision = place(&mut params, Param::Revision(def.name.clone()));
+    let revision = place(params, Param::Revision(def.name.clone()));
     assignments.push(format!("{} = {revision}", quote(REVISION)));
-    let condition = condition(def, &filter.0, dialect, &mut params);
-    Statement::count(
+    assignments
+}
+
+/// One cap of a claim, checked: at most `max` live claims.
+pub(crate) struct CapSql<'a> {
+    /// A cap per value of this column (an index into the table's columns), or for the rows
+    /// `counting` answers together.
+    pub(crate) per: Option<usize>,
+    pub(crate) max: i64,
+    /// What a per cap counts as held, when it is not the claim's live rows.
+    pub(crate) held: Option<&'a Filter>,
+    /// The live claims a total cap counts, already limited to live ones.
+    pub(crate) counting: Option<&'a Filter>,
+}
+
+/// A claim's parts, each checked.
+pub(crate) struct ClaimSql<'a> {
+    pub(crate) candidate: &'a Filter,
+    pub(crate) live: &'a Filter,
+    pub(crate) order: &'a Order,
+    pub(crate) limit: usize,
+    pub(crate) set: &'a [(usize, Lowered)],
+    pub(crate) caps: &'a [CapSql<'a>],
+    pub(crate) branches: usize,
+}
+
+/// Gives the first rows of `def` that `claim.candidate` answers, in `claim.order`, what `set`
+/// says, as many as `claim.limit` and each cap leave room for, in one statement: the live
+/// claims are counted by the statement that takes the rows. Answers the rows as [`find`] does
+/// (SQLite after each row's sort keys, which [`sort_taken`] orders by).
+pub(crate) fn claim(def: &Def, claim: &ClaimSql<'_>, dialect: Dialect) -> Statement {
+    let mut params = Vec::new();
+    let assignments = assignments(def, claim.set, dialect, &mut params);
+    let by_group = |caps: &[CapSql<'_>]| caps.iter().any(|cap| cap.per.is_some());
+    let fast = claim.limit == 1 || !by_group(claim.caps);
+    let alternatives = if fast {
+        split(&claim.candidate.0, claim.branches)
+    } else {
+        None
+    };
+    let candidate = if alternatives.is_some() {
+        String::new()
+    } else {
+        condition(def, &claim.candidate.0, dialect, &mut params)
+    };
+    let terms = sorted(def, claim.order, dialect, &mut params);
+    let by = order_by(&terms);
+    let key = key_columns(def).join(", ");
+    let table = quote(&def.name);
+    let updated = if fast {
+        // One statement that walks the order's index and stops at the limit: a cap per value
+        // leaves out the rows of a group that is full (the groups with live claims are few), and
+        // a total cap lowers the limit by the claims it already counts.
+        let mut leave_out = String::new();
+        let mut limit = push(&mut params, Value::from(claim.limit));
+        let mut room = Vec::new();
+        for cap in claim.caps {
+            let max = push(&mut params, Value::Int(cap.max));
+            match (cap.per, cap.counting) {
+                (Some(index), _) => {
+                    let column = quote(def.columns[index].name());
+                    let live =
+                        condition(def, &cap.held.unwrap_or(claim.live).0, dialect, &mut params);
+                    leave_out.push_str(&format!(
+                        " AND (p.{column} IS NULL OR p.{column} NOT IN (SELECT {column} FROM \
+                         {table} WHERE {live} AND {column} IS NOT NULL GROUP BY {column} \
+                         HAVING count(*) >= {max}))"
+                    ));
+                }
+                (None, Some(counting)) => {
+                    let live = condition(def, &counting.0, dialect, &mut params);
+                    room.push(format!(
+                        "{max} - (SELECT count(*) FROM {table} WHERE {live})"
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+        if !room.is_empty() {
+            room.insert(0, limit);
+            let (least, greatest) = if dialect == Dialect::Postgres {
+                ("LEAST", "GREATEST")
+            } else {
+                ("min", "max")
+            };
+            limit = format!("{greatest}(0, {least}({}))", room.join(", "));
+        }
+        let inner = match &alternatives {
+            None => format!(
+                "SELECT {key} FROM {table} AS p WHERE {candidate}{leave_out} ORDER BY {by} \
+                 LIMIT {limit}"
+            ),
+            Some(nodes) => {
+                // One ordered branch per combination, each stopped at the limit (an index on
+                // the branch's columns then the order serves it), the best of them kept.
+                let aliased: Vec<Sorted> = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(at, term)| Sorted {
+                        sql: format!("coqui_o{at}"),
+                        descending: term.descending,
+                        empty_first: term.empty_first,
+                    })
+                    .collect();
+                let outer = order_by(&aliased);
+                let carried: Vec<String> = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(at, term)| format!("{} AS coqui_o{at}", term.sql))
+                    .collect();
+                let carried = carried.join(", ");
+                let mut parts = Vec::new();
+                for (at, node) in nodes.iter().enumerate() {
+                    let candidate = condition(def, node, dialect, &mut params);
+                    parts.push(format!(
+                        "SELECT * FROM (SELECT {key}, {carried} FROM {table} AS p WHERE \
+                         {candidate}{leave_out} ORDER BY {by} LIMIT {limit}) AS coqui_b{at}"
+                    ));
+                }
+                format!(
+                    "SELECT {key} FROM ({}) AS coqui_u ORDER BY {outer} LIMIT {limit}",
+                    parts.join(" UNION ALL ")
+                )
+            }
+        };
         format!(
-            "UPDATE {} SET {} WHERE {condition}",
-            quote(&def.name),
+            "UPDATE {table} SET {} WHERE ({key}) IN ({inner})",
             assignments.join(", ")
+        )
+    } else {
+        // Several rows of capped groups: each row is ranked within its group, and only the
+        // survivors are counted against the limit and the total caps, so a full group never
+        // uses up the rows asked for.
+        let mut ranks = String::new();
+        let mut per_room = Vec::new();
+        let mut total_room = Vec::new();
+        for (at, cap) in claim.caps.iter().enumerate() {
+            let max = push(&mut params, Value::Int(cap.max));
+            match (cap.per, cap.counting) {
+                (Some(index), _) => {
+                    let column = quote(def.columns[index].name());
+                    ranks.push_str(&format!(
+                        ", ROW_NUMBER() OVER (PARTITION BY {column} ORDER BY {by}) AS coqui_p{at}"
+                    ));
+                    let live =
+                        condition(def, &cap.held.unwrap_or(claim.live).0, dialect, &mut params);
+                    per_room.push(format!(
+                        "(p.{column} IS NULL OR p.coqui_p{at} <= {max} - (SELECT count(*) FROM \
+                         {table} WHERE {live} AND {column} = p.{column}))"
+                    ));
+                }
+                (None, Some(counting)) => {
+                    let live = condition(def, &counting.0, dialect, &mut params);
+                    total_room.push(format!(
+                        "c.coqui_n <= {max} - (SELECT count(*) FROM {table} WHERE {live})"
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+        let source = format!(
+            "(SELECT {table}.*{ranks} FROM {table} WHERE {candidate}) AS p WHERE {}",
+            per_room.join(" AND ")
+        );
+        let limit = push(&mut params, Value::from(claim.limit));
+        let mut room = vec![format!("c.coqui_n <= {limit}")];
+        room.extend(total_room);
+        let room = room.join(" AND ");
+        format!(
+            "UPDATE {table} SET {} WHERE ({key}) IN (SELECT {key} FROM (SELECT {key}, \
+             ROW_NUMBER() OVER (ORDER BY {by}) AS coqui_n FROM {source}) AS c WHERE {room})",
+            assignments.join(", ")
+        )
+    };
+    let select = select_list(def, dialect);
+    let sql = if dialect == Dialect::Postgres {
+        format!(
+            "WITH claimed AS ({updated} RETURNING *) SELECT {select} FROM claimed ORDER BY {by}"
+        )
+    } else {
+        let keys: Vec<&str> = terms.iter().map(|term| term.sql.as_str()).collect();
+        format!("{updated} RETURNING {select}, {}", keys.join(", "))
+    };
+    Statement::rows(sql, params)
+}
+
+/// How many alternatives the `In` conditions of two or more values of `node` stand for together (1
+/// when it has none).
+pub(crate) fn combinations(node: &Node) -> usize {
+    match node {
+        Node::And(a, b) => combinations(a).saturating_mul(combinations(b)),
+        Node::In(_, values) if values.len() >= 2 => values.len(),
+        _ => 1,
+    }
+}
+
+/// The filter as the alternatives its `In` conditions of two or more values stand for, one with
+/// each value of each (their combinations), when there are between 2 and `limit` of them.
+fn split(node: &Node, limit: usize) -> Option<Vec<Node>> {
+    fn expand(node: &Node) -> Vec<Node> {
+        match node {
+            Node::And(a, b) => {
+                let (xs, ys) = (expand(a), expand(b));
+                let mut out = Vec::new();
+                for x in &xs {
+                    for y in &ys {
+                        out.push(Node::And(Box::new(x.clone()), Box::new(y.clone())));
+                    }
+                }
+                out
+            }
+            Node::In(column, values) if values.len() >= 2 => values
+                .iter()
+                .map(|value| Node::Compare(column.clone(), Op::Eq, value.clone()))
+                .collect(),
+            _ => vec![node.clone()],
+        }
+    }
+    (2..=limit)
+        .contains(&combinations(node))
+        .then(|| expand(node))
+}
+
+/// The distinct values of the column at `column` among the rows `candidate` answers, at most `max`,
+/// in order, found by jumping from value to value (a recursive `min(column) > last`) in each branch
+/// `candidate` splits into.
+pub(crate) fn claim_lanes(
+    def: &Def,
+    candidate: &Filter,
+    column: usize,
+    max: usize,
+    branches: usize,
+    dialect: Dialect,
+) -> Statement {
+    let mut params = Vec::new();
+    let table = quote(&def.name);
+    let name = quote(def.columns[column].name());
+    let max = push(&mut params, Value::from(max));
+    let nodes = split(&candidate.0, branches).unwrap_or_else(|| vec![candidate.0.clone()]);
+    let mut parts = Vec::new();
+    for (at, node) in nodes.iter().enumerate() {
+        let first = condition(def, node, dialect, &mut params);
+        let next = condition(def, node, dialect, &mut params);
+        parts.push(format!(
+            "SELECT v FROM (WITH RECURSIVE l{at}(v) AS (SELECT min({name}) FROM {table} WHERE \
+             {first} UNION ALL SELECT (SELECT min({name}) FROM {table} WHERE {next} AND {name} > \
+             l{at}.v) FROM l{at} WHERE l{at}.v IS NOT NULL) SELECT v FROM l{at} WHERE v IS NOT \
+             NULL LIMIT {max}) AS coqui_b{at}"
+        ));
+    }
+    Statement::rows(
+        format!(
+            "SELECT v FROM ({}) AS coqui_u ORDER BY v LIMIT {max}",
+            parts.join(" UNION ")
         ),
         params,
     )
+}
+
+/// How many rows `candidate` still answers, then how many live claims each of `counting`
+/// answers: one row of counts.
+pub(crate) fn claim_left(
+    def: &Def,
+    candidate: &Filter,
+    counting: &[&Filter],
+    dialect: Dialect,
+) -> Statement {
+    let mut params = Vec::new();
+    let table = quote(&def.name);
+    let mut counts = Vec::new();
+    for filter in core::iter::once(candidate).chain(counting.iter().copied()) {
+        let condition = condition(def, &filter.0, dialect, &mut params);
+        counts.push(format!("(SELECT count(*) FROM {table} WHERE {condition})"));
+    }
+    Statement::rows(format!("SELECT {}", counts.join(", ")), params)
 }
 
 /// Adds `by` to the integer column at `column` of the row of `cells`' key, inserting `cells`

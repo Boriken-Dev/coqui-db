@@ -235,10 +235,21 @@ pub(super) fn create_indexes(
 
 /// The statement that makes `index` of `def`.
 pub(super) fn index_statement(def: &Def, index: &Index, dialect: Dialect) -> String {
-    let columns: Vec<String> = def
-        .stored_columns(&index.columns)
+    let columns: Vec<String> = index
+        .columns
         .iter()
-        .map(|name| quote(name))
+        .flat_map(|column| {
+            let down = index.descending.contains(column);
+            def.stored_columns(core::slice::from_ref(column))
+                .into_iter()
+                .map(move |name| {
+                    if down {
+                        format!("{} DESC", quote(&name))
+                    } else {
+                        quote(&name)
+                    }
+                })
+        })
         .collect();
     let only = index.only.as_ref().map_or_else(String::new, |only| {
         format!(" WHERE {}", written(def, only, dialect))
