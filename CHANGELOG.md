@@ -269,6 +269,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `guatiao` (feature `guatiao`, so `records`) at cf1b1c9d: the wire encoding, the derives and the schema documents give the same bytes as before (`tests/guatiao_bytes.rs` holds what the earlier pin wrote and reads it back), so no stored value, digest or statement changes, and no API of this crate changes.
+
 - PostgreSQL: a connection costs one round trip in place of two: `statement_timeout`, `lock_timeout` and
   `idle_in_transaction_timeout` travel with its startup as `options`, no `SET` after it. A server that
   refuses startup options (PgBouncer's `unsupported startup parameter`) is asked again without, the
