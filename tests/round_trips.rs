@@ -190,19 +190,24 @@ fn cases(delay: Duration) -> Vec<(&'static str, u64, Duration)> {
         made.attach(schema).unwrap();
     }
     drop(made);
-    let open = || {
+    let refs: Vec<&RecordSchema> = schemas.iter().collect();
+    // One by one, as a store opens with `with_database` and `attach`.
+    let (trips, took) = rig.count(|| {
         let database = Database::builder(rig.far()).open().unwrap();
         let mut store = Store::with_database(database, &schemas[0]).unwrap();
         for schema in &schemas[1..] {
             store.attach(schema).unwrap();
         }
         store
-    };
+    });
+    found.push(("opening seven schemas one by one", trips, took));
+    // As a list.
     let began = Instant::now();
     rig.relay.reset();
-    let store = open();
+    let database = Database::builder(rig.far()).open().unwrap();
+    let store = Store::with_schemas(database, &refs).unwrap();
     let took = began.elapsed();
-    found.push(("opening a store of seven schemas", rig.relay.trips(), took));
+    found.push(("opening seven schemas as a list", rig.relay.trips(), took));
     let (trips, took) = rig.count(|| store.check().unwrap());
     found.push(("checking a store of seven schemas", trips, took));
     found
@@ -225,7 +230,7 @@ fn each_case_costs_the_round_trips_it_is_held_to() {
 }
 
 /// The most round trips each case may take, on the wire: a rollback no one waits for is one.
-const HELD_TO: [(&str, u64); 11] = [
+const HELD_TO: [(&str, u64); 12] = [
     ("a connection", 2),
     ("a lone read", 1),
     ("a read in a transaction", 2),
@@ -235,8 +240,9 @@ const HELD_TO: [(&str, u64); 11] = [
     ("a hold and a record put", 4),
     ("a record get", 2),
     ("a claim", 5),
-    ("opening a store of seven schemas", 9),
-    ("checking a store of seven schemas", 19),
+    ("opening seven schemas one by one", 9),
+    ("opening seven schemas as a list", 3),
+    ("checking a store of seven schemas", 5),
 ];
 
 /// Prints every case with the delay `COQUI_RELAY_DELAY_MS` names on each direction.

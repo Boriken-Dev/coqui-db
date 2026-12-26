@@ -117,6 +117,70 @@ impl Store {
         })
     }
 
+    /// Opens the database at `location` with `settings` and brings its records up to every one of
+    /// `schemas`, as [`with_schemas`](Self::with_schemas) does.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open) and [`with_schemas`](Self::with_schemas).
+    pub fn open_schemas(
+        location: Location,
+        schemas: &[&RecordSchema],
+        settings: Settings,
+    ) -> Result<Self> {
+        if location.dialect() == Dialect::Files {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("{location} is a files store, which this build cannot open"),
+            ));
+        }
+        let database = Database::builder(location).settings(settings).open()?;
+        Self::with_schemas(database, schemas)
+    }
+
+    /// A store over `database` whose records are brought up to every one of `schemas`, the first
+    /// being [`schema`](Self::schema): what [`with_database`](Self::with_database) does for one and
+    /// [`attach`](Self::attach) for each other, asking the database once whether all of them are
+    /// current (one round trip on PostgreSQL, whatever their number) and bringing up only those
+    /// that are not, in the order given.
+    ///
+    /// # Errors
+    ///
+    /// `Usage` for no schema, two of one name, or a table two of them declare; as
+    /// [`with_database`](Self::with_database) otherwise.
+    pub fn with_schemas(database: Database, schemas: &[&RecordSchema]) -> Result<Self> {
+        if schemas.is_empty() {
+            return Err(Error::usage("a store opens with at least one record schema"));
+        }
+        for (at, schema) in schemas.iter().enumerate() {
+            for other in &schemas[..at] {
+                if other.name == schema.name {
+                    return Err(Error::usage(format!(
+                        "the record schema {} is given twice",
+                        schema.name
+                    )));
+                }
+                if let Some(def) = schema.tables.iter().find(|def| {
+                    other
+                        .tables
+                        .iter()
+                        .any(|held| held.name.eq_ignore_ascii_case(&def.name))
+                }) {
+                    return Err(Error::usage(format!(
+                        "table {} belongs to the record schema {}, and the schema {} declares it \
+                         too: a table belongs to one schema",
+                        def.name, other.name, schema.name
+                    )));
+                }
+            }
+        }
+        sql::bring_up_all(&database, schemas)?;
+        Ok(Self {
+            database,
+            schemas: schemas.iter().map(|schema| (*schema).clone()).collect(),
+        })
+    }
+
     /// Brings the records of `schema` up to date as [`with_database`](Self::with_database) does,
     /// beside the schemas the store already has, and lets this store's transactions use its
     /// tables: one [`write`](Self::write) then changes tables of several schemas atomically.
@@ -1493,3 +1557,4 @@ fn stored_rows<T: FromWalk>(def: &Def, rows: Vec<Row>) -> Result<Vec<Stored<T>>>
         })
         .collect()
 }
+

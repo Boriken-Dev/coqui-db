@@ -334,17 +334,32 @@ pub(crate) fn migrate(database: &Database, schema: &RecordSchema) -> Result<()> 
     }
 }
 
-/// Brings `database` up to `schema`. One that already is, as the build that last checked it whole
-/// said, is asked one question and no more; otherwise [`migrate`], or [`check`] when it was
-/// opened read-only.
+/// Brings `database` up to `schema`: see [`bring_up_all`].
 pub(crate) fn bring_up(database: &Database, schema: &RecordSchema) -> Result<()> {
-    if current::is_current(database, schema)? {
+    bring_up_all(database, &[schema])
+}
+
+/// Brings `database` up to every one of `schemas`. Those that already are, as the build that last
+/// checked each whole said, are asked about in one question for all of them and no more;
+/// the others are [`migrate`]d in turn, or [`check`]ed together when the database was opened
+/// read-only.
+pub(crate) fn bring_up_all(database: &Database, schemas: &[&RecordSchema]) -> Result<()> {
+    let current = current::are_current(database, schemas)?;
+    let behind: Vec<&RecordSchema> = schemas
+        .iter()
+        .zip(current)
+        .filter_map(|(schema, current)| (!current).then_some(*schema))
+        .collect();
+    if behind.is_empty() {
         return Ok(());
     }
     if database.settings().read_only {
-        check(database, core::slice::from_ref(schema), Counters::Owned)
+        let owned: Vec<RecordSchema> = behind.iter().map(|schema| (*schema).clone()).collect();
+        check(database, &owned, Counters::Owned)
     } else {
-        migrate(database, schema)
+        behind
+            .into_iter()
+            .try_for_each(|schema| migrate(database, schema))
     }
 }
 
@@ -371,49 +386,112 @@ pub(crate) fn check(database: &Database, schemas: &[RecordSchema], asked: Counte
         tables.push(REVISIONS);
         let held = Held::read(tx, names, &tables)?;
         let bookkeeping = held.names.tables.has(VERSION_TABLE) && held.names.tables.has(REVISIONS);
-        let counters = if bookkeeping {
-            counters(tx)?
-        } else {
-            Vec::new()
-        };
-        // A database an earlier build kept may have no versions there.
+                // A database an earlier build kept may have no versions there.
         let versioned = held
             .columns(REVISIONS)
             .is_some_and(|columns| columns.contains_key("version"));
+        let counted = asked == Counters::AtVersion && versioned;
+        // What every schema needs of the bookkeeping, asked once for all of them.
+        let known = if bookkeeping {
+            Known::read(tx, schemas, &held.names, counted)?
+        } else {
+            Known::default()
+        };
         for schema in schemas {
-            check_schema(tx, schema, &held, bookkeeping, &counters)?;
-            if asked == Counters::AtVersion && versioned {
-                check_counters(tx, schema)?;
+            check_schema(tx, schema, &held, bookkeeping, &known)?;
+            if counted {
+                check_counters(schema, &known.faults)?;
             }
         }
         Ok(())
     })
 }
 
+/// What a check asks the bookkeeping tables for, in one statement whatever the number of
+/// schemas.
+#[derive(Default)]
+struct Known {
+    /// Each schema's stored version, by name.
+    versions: BTreeMap<String, i64>,
+    /// Each counter: table, owner.
+    counters: Vec<(String, String)>,
+    /// Each counter that carries a version other than its schema's: owner, table, version.
+    faults: Vec<(String, String, i64)>,
+    /// The digest of each object each schema made, by the schema's name.
+    objects: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Known {
+    fn read(
+        tx: &mut Transaction<'_>,
+        schemas: &[RecordSchema],
+        names: &Names,
+        counted: bool,
+    ) -> Result<Self> {
+        let mut known = Self::default();
+        let named: Vec<Value> = schemas
+            .iter()
+            .map(|schema| Value::from(schema.name.as_str()))
+            .collect();
+        let list = (1..=named.len())
+            .map(|at| format!("${at}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // One statement, rows told apart by their first column: kind, then three texts and a
+        // number.
+        let version = if counted { "version" } else { "CAST(NULL AS BIGINT)" };
+        let mut sql = format!(
+            "SELECT 'v', name, CAST(NULL AS TEXT), CAST(NULL AS TEXT), version FROM \
+             {VERSION_TABLE} WHERE name IN ({list}) \
+             UNION ALL SELECT 'c', tbl, owner, CAST(NULL AS TEXT), {version} FROM {REVISIONS}"
+        );
+        if names.tables.has(OBJECTS) {
+            sql.push_str(&format!(
+                " UNION ALL SELECT 'o', schema_name, name, digest, CAST(NULL AS BIGINT) FROM \
+                 {OBJECTS} WHERE schema_name IN ({list})"
+            ));
+        }
+        for row in tx.query_once(&sql, &named)? {
+            match row.text(0)?.as_str() {
+                "v" => {
+                    known.versions.insert(row.text(1)?, row.int(4)?);
+                }
+                "c" => {
+                    let (table, owner) = (row.text(1)?, row.text(2)?);
+                    // A counter that carries none is no fault: the version kept of the schema
+                    // stands for it.
+                    if let Some(carried) = row.opt_int(4)? {
+                        known.faults.push((owner.clone(), table.clone(), carried));
+                    }
+                    known.counters.push((table, owner));
+                }
+                _ => {
+                    known
+                        .objects
+                        .entry(row.text(1)?)
+                        .or_default()
+                        .insert(row.text(2)?, row.text(3)?);
+                }
+            }
+        }
+        known.faults.retain(|(owner, _, carried)| {
+            schemas
+                .iter()
+                .any(|schema| schema.name == *owner && schema.version != *carried)
+        });
+        known.faults.sort();
+        Ok(known)
+    }
+}
+
 /// Refuses a counter of the schema that carries another version than its own, which an open that
-/// looks would set. One that carries none is no fault: the version kept of the schema stands for
-/// it.
-fn check_counters(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
-    let faults = tx
-        .query_once(
-            &format!(
-                "SELECT tbl, version FROM {REVISIONS} \
-                 WHERE owner = $1 AND version <> $2 ORDER BY tbl"
-            ),
-            &[
-                Value::from(schema.name.as_str()),
-                Value::Int(schema.version),
-            ],
-        )?
+/// looks would set.
+fn check_counters(schema: &RecordSchema, faults: &[(String, String, i64)]) -> Result<()> {
+    let faults = faults
         .iter()
-        .map(|row| {
-            Ok(format!(
-                "the counter of table {} is of version {}",
-                row.text(0)?,
-                row.int(1)?
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .filter(|(owner, ..)| *owner == schema.name)
+        .map(|(_, table, version)| format!("the counter of table {table} is of version {version}"))
+        .collect::<Vec<_>>();
     if faults.is_empty() {
         return Ok(());
     }
@@ -437,7 +515,7 @@ fn check_schema(
     schema: &RecordSchema,
     held: &Held,
     bookkeeping: bool,
-    counters: &[(String, String)],
+    known: &Known,
 ) -> Result<()> {
     let lacking = |what: String| {
         Error::new(
@@ -452,7 +530,7 @@ fn check_schema(
     if !bookkeeping {
         return Err(lacking("the database holds no record schema".to_owned()));
     }
-    let Some(stored) = stored_version(tx, &schema.name)? else {
+    let Some(stored) = known.versions.get(&schema.name).copied() else {
         return Err(lacking("the schema has never been opened here".to_owned()));
     };
     if stored > schema.version {
@@ -464,7 +542,7 @@ fn check_schema(
         )));
     }
     for def in &schema.tables {
-        if owner_among(counters, &def.name) != Some(schema.name.as_str()) {
+        if owner_among(&known.counters, &def.name) != Some(schema.name.as_str()) {
             return Err(lacking(format!(
                 "table {} has no counter of this schema",
                 def.name
@@ -476,7 +554,7 @@ fn check_schema(
     if statements.is_empty() {
         return Ok(());
     }
-    let made = objects_made(tx, schema, &held.names)?;
+    let made = known.objects.get(&schema.name).cloned().unwrap_or_default();
     let faults: Vec<String> = statements
         .iter()
         .filter_map(|statement| {

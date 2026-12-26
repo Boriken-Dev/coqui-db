@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Records: `Store::open_schemas` and `Store::with_schemas` open a store on several schemas at once. The
+  open asks one question for all of them (their versions and digests in one statement), and a check,
+  `Store::check` or a read-only open, asks the bookkeeping once for all, so the round trips of an open
+  or a check do not grow with the number of schemas.
+
 - Records: `records::Claims`, claims on the rows of a record table: a holder and an end in two columns
   of the record (the end a `TimeSpec` or a `Timestamp`), taken, renewed, released and taken over
   through the layer that reads the rows, so a claim stamps the revision, moves the table's counter and

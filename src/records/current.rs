@@ -120,40 +120,54 @@ struct Kept {
     as_declared: bool,
 }
 
-/// Reads what the database keeps of `schema`; `None` when it has never been opened there. Fails
-/// where there is no version table, and on SQLite where it has no digest.
-fn kept(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<Option<Kept>> {
+/// Reads what the database keeps of `schemas`, one answer for each, in one statement: `None` for a
+/// schema never opened there. Fails where there is no version table, and on SQLite where it has no
+/// digest.
+fn kept(tx: &mut Transaction<'_>, schemas: &[&RecordSchema]) -> Result<Vec<Option<Kept>>> {
+    let dialect = tx.dialect();
+    let names = (1..=schemas.len())
+        .map(|at| format!("${at}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     // The table in the schema objects are made in, whatever else the search path finds; read as
     // JSON, a column that is not there is empty rather than an error.
-    let postgres = format!(
-        "SELECT s.version, to_jsonb(s) ->> '{DIGEST}', s.tableoid::int8 FROM {VERSION_TABLE} s \
-         JOIN pg_catalog.pg_class c ON c.oid = s.tableoid \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE s.name = $1 AND n.nspname = current_schema()"
-    );
-    let sqlite = format!(
-        "SELECT version, {DIGEST}, 0, {} FROM {VERSION_TABLE} WHERE name = $1",
-        derived::LIBRARY
-    );
-    let dialect = tx.dialect();
     let sql = match dialect {
-        Dialect::Postgres => postgres,
-        _ => sqlite,
+        Dialect::Postgres => format!(
+            "SELECT s.name, s.version, to_jsonb(s) ->> '{DIGEST}', s.tableoid::int8 \
+             FROM {VERSION_TABLE} s \
+             JOIN pg_catalog.pg_class c ON c.oid = s.tableoid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE s.name IN ({names}) AND n.nspname = current_schema()"
+        ),
+        _ => format!(
+            "SELECT name, version, {DIGEST}, 0, {} FROM {VERSION_TABLE} WHERE name IN ({names})",
+            derived::LIBRARY
+        ),
     };
-    let rows = tx.query_once(&sql, &[Value::from(schema.name.as_str())])?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    // Another process may use a SQLite library that lacks what the tables need.
-    let able = dialect == Dialect::Postgres
-        || derived::Library::read(row, 3)?
-            .lacks(&schema.tables)
-            .is_empty();
-    let expected = marked(&digest(schema, dialect), row.int(2)?, dialect);
-    Ok(Some(Kept {
-        version: row.int(0)?,
-        as_declared: able && row.opt_text(1)? == Some(expected),
-    }))
+    let params: Vec<Value> = schemas
+        .iter()
+        .map(|schema| Value::from(schema.name.as_str()))
+        .collect();
+    let rows = tx.query_once(&sql, &params)?;
+    schemas
+        .iter()
+        .map(|schema| {
+            let Some(row) = rows.iter().find(|row| row.text(0).is_ok_and(|n| n == schema.name))
+            else {
+                return Ok(None);
+            };
+            // Another process may use a SQLite library that lacks what the tables need.
+            let able = dialect == Dialect::Postgres
+                || derived::Library::read(row, 4)?
+                    .lacks(&schema.tables)
+                    .is_empty();
+            let expected = marked(&digest(schema, dialect), row.int(3)?, dialect);
+            Ok(Some(Kept {
+                version: row.int(1)?,
+                as_declared: able && row.opt_text(2)? == Some(expected),
+            }))
+        })
+        .collect()
 }
 
 /// `digest` as the version table `table` (its OID) keeps it. PostgreSQL's names the table, so
@@ -166,24 +180,29 @@ fn marked(digest: &str, table: i64, dialect: Dialect) -> String {
     }
 }
 
-/// Whether the database is as `schema` declares it and there is nothing to do, asked in one
-/// statement outside any transaction, no lock taken: `false` when it is not or cannot say.
+/// Whether the database is as each of `schemas` declares it and there is nothing to do, asked in
+/// one statement outside any transaction, no lock taken: `false` for one that is not or cannot
+/// be said.
 ///
 /// # Errors
 ///
 /// `SchemaNewer` for records of a newer version.
-pub(super) fn is_current(database: &Database, schema: &RecordSchema) -> Result<bool> {
-    match database.read_lone(|tx| kept(tx, schema)) {
-        Ok(Some(kept)) => answer(schema, &kept),
+pub(super) fn are_current(database: &Database, schemas: &[&RecordSchema]) -> Result<Vec<bool>> {
+    match database.read_lone(|tx| kept(tx, schemas)) {
+        Ok(all) => schemas
+            .iter()
+            .zip(&all)
+            .map(|(schema, kept)| kept.as_ref().map_or(Ok(false), |kept| answer(schema, kept)))
+            .collect(),
         // No version table yet, or a failure the whole way meets again and reports.
-        Ok(None) | Err(_) => Ok(false),
+        Err(_) => Ok(vec![false; schemas.len()]),
     }
 }
 
-/// As [`is_current`], in the transaction that holds the lock: what another process made while
-/// this one waited. The version table is there, with its digest.
+/// As [`are_current`] for one, in the transaction that holds the lock: what another process made
+/// while this one waited. The version table is there, with its digest.
 pub(super) fn is_current_in(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<bool> {
-    match kept(tx, schema)? {
+    match kept(tx, &[schema])?.remove(0) {
         Some(kept) => answer(schema, &kept),
         None => Ok(false),
     }

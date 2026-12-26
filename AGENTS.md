@@ -561,6 +561,8 @@ pub struct Store;   // Debug
 impl Store {
     pub fn open(location: Location, schema: &RecordSchema, settings: Settings) -> Result<Store>;
     pub fn with_database(database: Database, schema: &RecordSchema) -> Result<Store>;
+    pub fn open_schemas(location: Location, schemas: &[&RecordSchema], settings: Settings) -> Result<Store>;   // several schemas, asked once
+    pub fn with_schemas(database: Database, schemas: &[&RecordSchema]) -> Result<Store>;   // the first of the list is `schema()`; one question and one check for all
     pub fn attach(&mut self, schema: &RecordSchema) -> Result<()>;   // another schema's tables, in the same transactions
     pub fn check(&self) -> Result<()>;       // the whole check an open may skip, of every schema opened or attached; writes nothing
     pub fn retire(&self, name: &str, rows: Retire) -> Result<Vec<Retired>>;   // drops a schema's tables and bookkeeping
