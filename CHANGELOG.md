@@ -264,6 +264,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- PostgreSQL: a statement with parameters is one round trip, in a transaction and alone, in place of
+  two (it was prepared, then run): the statement goes out unprepared, the server infers each
+  parameter's type from the SQL as before, and reads the value's text for it. A `box`, `jsonb`,
+  `timestamptz`, `float4`, `uuid` or `numeric` parameter now takes its text with no cast (it was
+  refused at bind), and a value the inferred type cannot read, such as an integer past `int2`, is the
+  server's refusal in place of the client's. `read_statement` takes two round trips only when its query
+  answers no row, to learn the column names.
+
 - `guatiao` (feature `guatiao`, so `records`) at db837c57; the kinds' own changes (a kind that grew, the wire compared at the handshake) touch no API of this crate.
 - Records: a `copy` drops, with its old table, everything the old table's declaration makes (every
   index and partial index, unique, text, bounds and hash index), found under the name the store

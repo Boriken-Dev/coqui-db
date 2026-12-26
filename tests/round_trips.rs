@@ -212,7 +212,7 @@ fn cases(delay: Duration) -> Vec<(&'static str, u64, Duration)> {
 #[test]
 #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
 fn each_case_costs_the_round_trips_it_is_held_to() {
-    let found = cases(Duration::ZERO);
+    let found = cases(Duration::from_millis(5));
     let names: Vec<&str> = found.iter().map(|(name, ..)| *name).collect();
     let held: Vec<&str> = HELD_TO.iter().map(|(name, _)| *name).collect();
     assert_eq!(names, held);
@@ -227,16 +227,16 @@ fn each_case_costs_the_round_trips_it_is_held_to() {
 /// The most round trips each case may take, on the wire: a rollback no one waits for is one.
 const HELD_TO: [(&str, u64); 11] = [
     ("a connection", 3),
-    ("a lone read", 3),
-    ("a read in a transaction", 4),
-    ("a read_statement", 4),
-    ("a write of one statement", 4),
-    ("a record put", 6),
-    ("a hold and a record put", 9),
-    ("a record get", 4),
-    ("a claim", 10),
+    ("a lone read", 1),
+    ("a read in a transaction", 3),
+    ("a read_statement", 3),
+    ("a write of one statement", 3),
+    ("a record put", 4),
+    ("a hold and a record put", 5),
+    ("a record get", 3),
+    ("a claim", 6),
     ("opening a store of seven schemas", 9),
-    ("checking a store of seven schemas", 21),
+    ("checking a store of seven schemas", 20),
 ];
 
 /// Prints every case with the delay `COQUI_RELAY_DELAY_MS` names on each direction.

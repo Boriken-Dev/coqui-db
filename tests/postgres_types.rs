@@ -28,7 +28,7 @@ fn open(fixture: &support::Fixture) -> Database {
 
 #[test]
 #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
-fn a_parameter_the_server_types_as_box_jsonb_timestamptz_or_float4_is_refused_at_bind() {
+fn a_parameter_the_server_types_as_box_jsonb_timestamptz_or_float4_reads_the_values_text() {
     let fixture = support::postgres();
     let database = open(&fixture);
     for (column, value) in [
@@ -37,16 +37,31 @@ fn a_parameter_the_server_types_as_box_jsonb_timestamptz_or_float4_is_refused_at
         ("at", Value::from("2026-01-02T03:04:05Z")),
         ("weight", Value::Real(1.5)),
     ] {
-        let refused = database
+        database
             .write(|tx| {
                 tx.execute(
                     &format!("INSERT INTO shapes (id, {column}) VALUES (1, $1)"),
                     std::slice::from_ref(&value),
-                )
+                )?;
+                tx.execute("DELETE FROM shapes", &[])
             })
-            .unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Other, "{column}: {refused}");
+            .unwrap_or_else(|refused| panic!("{column}: {refused}"));
     }
+    // A text the type does not read is the server's refusal, with nothing written.
+    let refused = database
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO shapes (id, meta) VALUES (1, $1)",
+                &[Value::from("{not json")],
+            )
+        })
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Other, "{refused}");
+    // A number that does not fit the type is refused too, an integer beyond `int2` for one.
+    let refused = database
+        .write(|tx| tx.execute("SELECT $1::int2", &[Value::Int(70_000)]))
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Other, "{refused}");
 }
 
 #[test]

@@ -233,17 +233,20 @@ impl Row {
 
 An accessor is `InvalidData` for a missing column, a `NULL` where there must be none, or another type;
 the message names the column and the types, never the value. PostgreSQL `BOOL` and `INT2` columns
-come back as `Int`, and an `Int` binds to a `BOOL`, `INT2`, `INT4`, `INT8` or `FLOAT8` parameter
-(refused if it does not fit). Other column types are read as text: cast what has no `Value` form
-(`::text`).
+come back as `Int`. Other column types are read as text: cast what has no `Value` form (`::text`).
 
-**PostgreSQL parameter types.** Binding accepts a parameter PostgreSQL infers as `BOOL`, `INT2`,
-`INT4`, `INT8`, `FLOAT8`, `TEXT`, `VARCHAR` or `BYTEA` (`Real` binds to `FLOAT8`, `Int` to those that
-fit it). A parameter the server infers as anything else (`box`, `jsonb`, `timestamptz`, `float4`,
-`uuid`, `numeric`, ...) fails at bind time, before the statement runs. Cast in the SQL so the server
-infers a bindable type: `::text::box`, `::text::jsonb`, `::text::timestamptz`, and for a
-`Real` into `float4` (`real`) `::float8::real`. Reading goes the other way: select `col::text`, or
-`col::float8` for a `float4`.
+**PostgreSQL parameter types.** A statement with parameters is one round trip, in a transaction and
+alone (`query`, `execute`, `read_statement`, `read_one`): nothing is prepared first. The server infers
+each parameter's type from the SQL, as for a prepared statement, and reads the value's text for it:
+an `Int` as its digits, a `Real` as its shortest decimal text (`NaN`, `inf`), a `Text` as it is, `Null`
+as `NULL`. So `1` is a `bool`, an `int4` or a `numeric` as the SQL needs, and a `box`, `jsonb`,
+`timestamptz`, `float4`, `uuid` or `numeric` parameter takes its text with no cast (`::text::box` still
+works). A value the inferred type cannot read (an integer past `int2` or other than 0 and 1 for a `bool`,
+`{not json` for `jsonb`) is the
+server's refusal (`Other`) and writes nothing. A `Bytes` goes as raw bytes, which `bytea` and `text`
+read alike. A parameter nothing in the SQL types (`SELECT $1`) is the server's refusal, as before.
+Reading goes the other way: select `col::text`, or `col::float8` for a `float4`. A `read_statement`
+that answers no row asks the server for its column names in a second round trip.
 
 ## Schemas (`Schema`, `SchemaBuilder`, `Text`)
 
