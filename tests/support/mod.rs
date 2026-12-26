@@ -182,3 +182,6 @@ pub fn with_server_option(fixture: &Fixture, option: &str) -> Location {
 /// The record suite, run on each store kind by `tests/records.rs`.
 #[cfg(all(feature = "records", any(feature = "sqlite", feature = "postgres")))]
 pub mod records;
+
+/// A relay that counts a client's round trips to a server and may delay them.
+pub mod relay;
