@@ -150,7 +150,9 @@ impl Store {
     /// [`with_database`](Self::with_database) otherwise.
     pub fn with_schemas(database: Database, schemas: &[&RecordSchema]) -> Result<Self> {
         if schemas.is_empty() {
-            return Err(Error::usage("a store opens with at least one record schema"));
+            return Err(Error::usage(
+                "a store opens with at least one record schema",
+            ));
         }
         for (at, schema) in schemas.iter().enumerate() {
             for other in &schemas[..at] {
@@ -1557,4 +1559,3 @@ fn stored_rows<T: FromWalk>(def: &Def, rows: Vec<Row>) -> Result<Vec<Stored<T>>>
         })
         .collect()
 }
-

@@ -386,7 +386,7 @@ pub(crate) fn check(database: &Database, schemas: &[RecordSchema], asked: Counte
         tables.push(REVISIONS);
         let held = Held::read(tx, names, &tables)?;
         let bookkeeping = held.names.tables.has(VERSION_TABLE) && held.names.tables.has(REVISIONS);
-                // A database an earlier build kept may have no versions there.
+        // A database an earlier build kept may have no versions there.
         let versioned = held
             .columns(REVISIONS)
             .is_some_and(|columns| columns.contains_key("version"));
@@ -439,7 +439,11 @@ impl Known {
             .join(", ");
         // One statement, rows told apart by their first column: kind, then three texts and a
         // number.
-        let version = if counted { "version" } else { "CAST(NULL AS BIGINT)" };
+        let version = if counted {
+            "version"
+        } else {
+            "CAST(NULL AS BIGINT)"
+        };
         let mut sql = format!(
             "SELECT 'v', name, CAST(NULL AS TEXT), CAST(NULL AS TEXT), version FROM \
              {VERSION_TABLE} WHERE name IN ({list}) \

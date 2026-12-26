@@ -152,7 +152,9 @@ fn kept(tx: &mut Transaction<'_>, schemas: &[&RecordSchema]) -> Result<Vec<Optio
     schemas
         .iter()
         .map(|schema| {
-            let Some(row) = rows.iter().find(|row| row.text(0).is_ok_and(|n| n == schema.name))
+            let Some(row) = rows
+                .iter()
+                .find(|row| row.text(0).is_ok_and(|n| n == schema.name))
             else {
                 return Ok(None);
             };
