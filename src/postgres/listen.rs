@@ -42,7 +42,7 @@ impl Link {
     ) -> Result<Listener> {
         let (events, receiver) = queue(queued);
         let (ready, answered) = channel();
-        let sql = listen_sql(&self.session, channels);
+        let sql = listen_sql(&self.session_statements(), channels);
         let config = self.config.clone();
         let task = match &self.tls {
             None => self.runtime.spawn(run(

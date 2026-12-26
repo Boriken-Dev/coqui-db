@@ -22,6 +22,7 @@ pub struct Relay {
     trips: Arc<AtomicU64>,
     connections: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    refuse: Arc<AtomicBool>,
 }
 
 impl Relay {
@@ -34,11 +35,13 @@ impl Relay {
             trips: Arc::default(),
             connections: Arc::default(),
             stop: Arc::default(),
+            refuse: Arc::default(),
         };
-        let (trips, connections, stop) = (
+        let (trips, connections, stop, refuse) = (
             relay.trips.clone(),
             relay.connections.clone(),
             relay.stop.clone(),
+            relay.refuse.clone(),
         );
         let server = server.to_owned();
         thread::spawn(move || {
@@ -51,7 +54,7 @@ impl Relay {
                     continue;
                 };
                 connections.fetch_add(1, Ordering::Relaxed);
-                pump(client, upstream, delay, trips.clone());
+                pump(client, upstream, delay, trips.clone(), refuse.clone());
             }
         });
         relay
@@ -86,6 +89,12 @@ impl Relay {
         }
     }
 
+    /// From now on, answers a startup message that names `options` as a pooler that does not take
+    /// it does, with a fatal error, and goes on relaying every other.
+    pub fn refuse_startup_options(&self) {
+        self.refuse.store(true, Ordering::Relaxed);
+    }
+
     /// The connections made through the relay.
     pub fn connections(&self) -> u64 {
         self.connections.load(Ordering::Relaxed)
@@ -107,7 +116,13 @@ impl Drop for Relay {
 
 /// The two directions of one connection, each on a pair of threads: one reads and stamps when
 /// the bytes may leave, one waits until then and writes.
-fn pump(client: TcpStream, server: TcpStream, delay: Duration, trips: Arc<AtomicU64>) {
+fn pump(
+    client: TcpStream,
+    server: TcpStream,
+    delay: Duration,
+    trips: Arc<AtomicU64>,
+    refuse: Arc<AtomicBool>,
+) {
     let _ = client.set_nodelay(true);
     let _ = server.set_nodelay(true);
     let last = Arc::new(AtomicU8::new(NOBODY));
@@ -119,17 +134,31 @@ fn pump(client: TcpStream, server: TcpStream, delay: Duration, trips: Arc<Atomic
             return;
         };
         let (send, receive) = mpsc::channel::<(Instant, Vec<u8>)>();
-        let (last, trips) = (last.clone(), trips.clone());
+        let (last, trips, refuse) = (last.clone(), trips.clone(), refuse.clone());
         let closing = (from.try_clone(), to.try_clone());
+        let trace = std::env::var_os("COQUI_RELAY_TRACE").is_some();
         thread::spawn(move || {
             let mut buffer = vec![0_u8; 64 * 1024];
             while let Ok(read) = from.read(&mut buffer) {
                 if read == 0 {
                     break;
                 }
+                if who == CLIENT && refuse.load(Ordering::Relaxed) && has_options(&buffer[..read]) {
+                    let _ = from.write_all(&unsupported_startup_parameter());
+                    let _ = from.shutdown(Shutdown::Both);
+                    break;
+                }
                 let before = last.swap(who, Ordering::SeqCst);
                 if who == CLIENT && before != CLIENT {
                     trips.fetch_add(1, Ordering::SeqCst);
+                }
+                if trace {
+                    let head = String::from_utf8_lossy(&buffer[..read.min(60)])
+                        .replace(|c: char| c.is_control(), ".");
+                    eprintln!(
+                        "RELAY {} {read} bytes {head}",
+                        if who == CLIENT { "->" } else { "<-" }
+                    );
                 }
                 if send
                     .send((Instant::now() + delay, buffer[..read].to_vec()))
@@ -161,4 +190,29 @@ pub fn server_of(url: &str) -> String {
     let (_, rest) = url.split_once("://").expect("a URL");
     let host = rest.split_once('@').map_or(rest, |(_, host)| host);
     host[..host.find(['/', '?']).unwrap_or(host.len())].to_owned()
+}
+
+/// Whether `bytes` are a startup message that names the `options` parameter.
+fn has_options(bytes: &[u8]) -> bool {
+    bytes.windows(9).any(|window| window == b"\0options\0")
+}
+
+/// What a pooler that does not take a startup parameter answers: a fatal `ErrorResponse`.
+fn unsupported_startup_parameter() -> Vec<u8> {
+    let mut fields = Vec::new();
+    for (code, text) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', "08P01"),
+        (b'M', "unsupported startup parameter: options"),
+    ] {
+        fields.push(code);
+        fields.extend_from_slice(text.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut message = vec![b'E'];
+    message.extend_from_slice(&u32::try_from(fields.len() + 4).unwrap().to_be_bytes());
+    message.extend_from_slice(&fields);
+    message
 }

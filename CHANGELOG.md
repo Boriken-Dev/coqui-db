@@ -264,6 +264,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- PostgreSQL: a connection costs one round trip in place of two: `statement_timeout`, `lock_timeout` and
+  `idle_in_transaction_timeout` travel with its startup as `options`, no `SET` after it. A server that
+  refuses startup options (PgBouncer's `unsupported startup parameter`) is asked again without, the
+  timeouts then sent with `SET`, and every later connection starts that way. A pooler that ignores the
+  option leaves the timeouts unset: set them on the role or in the location's `options`.
 
 - PostgreSQL: a transaction's `START TRANSACTION` travels with its first statement, one round trip for
   both, and a transaction that runs no statement sends nothing. A connection the server closed before

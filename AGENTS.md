@@ -169,6 +169,15 @@ impl DatabaseBuilder {
 parameters, and `-c` in its `options`, win over the builder's settings; the builder fills only what
 the location leaves out. A dialect whose cargo feature is off is `Unsupported`; `pool_size(0)` and a
 `session_setting` name that is not an identifier (`extension.name` is allowed) are `Usage`.
+On PostgreSQL the three timeouts (`statement_timeout`, `lock_timeout`, `idle_in_transaction_timeout`)
+travel with the connection's startup as `-c` options, so a connection costs one round trip and the
+timeouts none; the other session settings are `SET` statements after it. A server that refuses
+startup options (PgBouncer answers `unsupported startup parameter: options`, SQLSTATE `08P01`; a
+server that does not know a setting answers `unrecognized configuration parameter`) is asked again
+without them, its timeouts are sent with `SET`, and the connections after it start that way. A
+pooler that accepts the option and ignores it (`ignore_startup_parameters = options`) leaves the
+timeouts unset with no error: set them on the role or the database, or in the location's own
+`options`, behind such a pooler.
 `session_setting` values are quoted as literals; each is sent with `SET` on every new connection
 unless the location's `options` set that name. **`session_setting` applies to PostgreSQL only; SQLite
 ignores it.** SQLite's per-connection settings are `sqlite_pragma(name, value)`: each runs

@@ -6,6 +6,7 @@
 
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::thread::JoinHandle;
 
@@ -85,10 +86,27 @@ pub(crate) fn parse(location: &Location, settings: &Settings) -> Result<Parsed> 
     })
 }
 
-/// The `SET` statements a new connection runs: the server-side timeouts and the settings the
-/// location's own `options` do not set.
-pub(crate) fn session_sql(parsed: &Parsed, settings: &Settings) -> Result<String> {
-    let mut sql = String::new();
+/// What a new connection is told about the server-side settings: the three timeouts as startup
+/// parameters, and the rest as `SET` statements.
+pub(crate) struct Session {
+    /// `-c name=value` for each timeout the location's own `options` do not set: sent with the
+    /// connection's startup, so they cost no round trip.
+    pub(crate) startup: String,
+    /// The `SET` statements a connection runs after it starts, those of the settings that are not
+    /// startup parameters.
+    pub(crate) set: String,
+    /// The `SET` statements of the timeouts, run first when the server refuses startup parameters.
+    pub(crate) timeouts: String,
+}
+
+/// The settings a new connection takes: the server-side timeouts and the settings the location's
+/// own `options` do not set.
+pub(crate) fn session_sql(parsed: &Parsed, settings: &Settings) -> Result<Session> {
+    let mut session = Session {
+        startup: String::new(),
+        set: String::new(),
+        timeouts: String::new(),
+    };
     // PostgreSQL reads 0 as no timeout at all, so a sub-millisecond one is sent as 1 ms.
     for (name, value) in [
         ("statement_timeout", settings.statement_timeout),
@@ -99,11 +117,19 @@ pub(crate) fn session_sql(parsed: &Parsed, settings: &Settings) -> Result<String
         ),
     ] {
         if !parsed.options.contains(name) {
-            sql.push_str(&format!("SET {name} = {}; ", value.as_millis().max(1)));
+            let milliseconds = value.as_millis().max(1);
+            session
+                .startup
+                .push_str(&format!(" -c {name}={milliseconds}"));
+            session
+                .timeouts
+                .push_str(&format!("SET {name} = {milliseconds}; "));
         }
     }
     if settings.read_only && !parsed.options.contains("default_transaction_read_only") {
-        sql.push_str("SET default_transaction_read_only = on; ");
+        session
+            .set
+            .push_str("SET default_transaction_read_only = on; ");
     }
     for (name, value) in &settings.session_settings {
         if !is_setting_name(name) {
@@ -112,12 +138,13 @@ pub(crate) fn session_sql(parsed: &Parsed, settings: &Settings) -> Result<String
             )));
         }
         if !parsed.options.contains(name.as_str()) {
-            sql.push_str(&format!("SET {name} = '{}'; ", value.replace('\'', "''")));
+            session
+                .set
+                .push_str(&format!("SET {name} = '{}'; ", value.replace('\'', "''")));
         }
     }
-    Ok(sql)
+    Ok(session)
 }
-
 /// `name` or `extension.name`, each part an identifier.
 fn is_setting_name(name: &str) -> bool {
     !name.is_empty() && name.split('.').all(is_identifier)
@@ -125,16 +152,21 @@ fn is_setting_name(name: &str) -> bool {
 
 /// How to make a connection: where, with what TLS, and what to run first.
 pub(crate) struct Link {
+    /// The location as read, with no startup option of this crate's.
     pub(super) config: tokio_postgres::Config,
     pub(super) tls: Option<Arc<ClientConfig>>,
-    pub(super) session: String,
+    /// The timeouts as startup options, and the settings still sent with `SET`.
+    session: Session,
+    /// Whether a server refused the startup options: from then on each connection sets the
+    /// timeouts with `SET`, as the first one after the refusal did.
+    refused: AtomicBool,
     pub(super) runtime: tokio::runtime::Handle,
 }
 
 impl Link {
     pub(crate) fn new(
         parsed: Parsed,
-        session: String,
+        session: Session,
         roots: &Roots,
         client_config: Option<&Arc<ClientConfig>>,
         runtime: tokio::runtime::Handle,
@@ -149,41 +181,104 @@ impl Link {
             config: parsed.config,
             tls,
             session,
+            refused: AtomicBool::new(false),
             runtime,
         })
     }
 
-    /// A new client, with its session settings applied.
+    /// Every `SET` a connection runs after it starts, with the timeouts: what a connection that
+    /// has no startup options, a listener's, is given.
+    pub(super) fn session_statements(&self) -> String {
+        format!("{}{}", self.session.timeouts, self.session.set)
+    }
+
+    /// A new client, with its session settings applied. The timeouts travel with the startup
+    /// (`options`), so a connection is one round trip. A server that refuses startup options (a
+    /// pooler that does not know them: PgBouncer without `options` in
+    /// `ignore_startup_parameters`) is asked again without, and its timeouts are `SET` after the
+    /// start; every connection after the refusal starts that way.
     pub(crate) fn connect(&self) -> Result<tokio_postgres::Client> {
-        let config = self.config.clone();
+        let startup = !self.session.startup.is_empty() && !self.refused.load(Ordering::Relaxed);
+        if startup {
+            let mut config = self.config.clone();
+            let own = config.get_options().unwrap_or_default().to_owned();
+            config.options(format!("{own}{}", self.session.startup).trim_start());
+            match self.dial(config) {
+                Ok(client) => return self.settle(client, &self.session.set),
+                Err(failure) if startup_refused(&failure) => {
+                    self.refused.store(true, Ordering::Relaxed);
+                }
+                Err(failure) => return Err(connect_error(failure)),
+            }
+        }
+        let client = self.dial(self.config.clone()).map_err(connect_error)?;
+        self.settle(client, &self.session_statements())
+    }
+
+    /// Runs `statements` on a new client, if there are any.
+    fn settle(
+        &self,
+        client: tokio_postgres::Client,
+        statements: &str,
+    ) -> Result<tokio_postgres::Client> {
+        if !statements.is_empty() {
+            block_on(client.batch_execute(statements)).map_err(super::error)?;
+        }
+        Ok(client)
+    }
+
+    /// A new client with `config`, as the driver reports a failure.
+    fn dial(
+        &self,
+        config: tokio_postgres::Config,
+    ) -> core::result::Result<tokio_postgres::Client, tokio_postgres::Error> {
         let task = match &self.tls {
             None => self.runtime.spawn(connect(config, tokio_postgres::NoTls)),
             Some(tls) => self
                 .runtime
                 .spawn(connect(config, RustlsConnect(tls.clone()))),
         };
-        let client = block_on(task).map_err(|reason| {
-            Error::new(ErrorKind::Other, format!("the connection task: {reason}"))
-        })??;
-        if !self.session.is_empty() {
-            block_on(client.batch_execute(&self.session)).map_err(super::error)?;
-        }
-        Ok(client)
+        block_on(task).expect("the connection task is not cancelled")
     }
 }
 
-async fn connect<T>(config: tokio_postgres::Config, tls: T) -> Result<tokio_postgres::Client>
+/// Whether a server's answer to a startup says it does not take the startup parameters: an error
+/// it reports for the parameter (a pooler's "unsupported startup parameter", PostgreSQL's
+/// "unrecognized configuration parameter") and not for who is asking.
+fn startup_refused(failure: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::SqlState;
+    let Some(report) = failure.as_db_error() else {
+        return false;
+    };
+    let code = report.code();
+    [
+        SqlState::PROTOCOL_VIOLATION,
+        SqlState::UNDEFINED_OBJECT,
+        SqlState::INVALID_PARAMETER_VALUE,
+        SqlState::FEATURE_NOT_SUPPORTED,
+        SqlState::CANT_CHANGE_RUNTIME_PARAM,
+    ]
+    .contains(code)
+        || report
+            .message()
+            .to_ascii_lowercase()
+            .contains("startup parameter")
+}
+
+async fn connect<T>(
+    config: tokio_postgres::Config,
+    tls: T,
+) -> core::result::Result<tokio_postgres::Client, tokio_postgres::Error>
 where
     T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + Send + 'static,
     T::Stream: Send + 'static,
 {
-    let (client, connection) = config.connect(tls).await.map_err(connect_error)?;
+    let (client, connection) = config.connect(tls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
     Ok(client)
 }
-
 /// A failed connection, as [`super::error`] reports it. A server that cannot be reached for now
 /// (an unresolvable or unroutable name, a refused or dropped connection, a server still
 /// starting or full) is `Unreachable`, so a caller can try again. A refusal retrying cannot fix
@@ -361,11 +456,42 @@ mod tests {
             "postgres://db/app?options=-c%20application_name%3Dtheirs%20-c%20lock_timeout%3D5",
             &settings,
         );
-        let sql = session_sql(&parsed, &settings).unwrap();
-        assert!(sql.contains("statement_timeout") && sql.contains("idle_in_transaction"));
+        let session = session_sql(&parsed, &settings).unwrap();
+        // The timeouts are startup options; the location's own lock_timeout stays its own.
         assert!(
-            !sql.contains("application_name") && !sql.contains("lock_timeout"),
-            "{sql}"
+            session.startup.contains("statement_timeout")
+                && session.startup.contains("idle_in_transaction")
+                && !session.startup.contains("lock_timeout"),
+            "{}",
+            session.startup
+        );
+        assert!(!session.timeouts.contains("lock_timeout"));
+        // A setting that is not a timeout is still a `SET`, unless the location sets it.
+        assert!(
+            !session.set.contains("application_name") && session.set.is_empty(),
+            "{}",
+            session.set
+        );
+    }
+
+    #[test]
+    fn a_session_setting_is_a_set_and_a_timeout_a_startup_option() {
+        let mut settings = Settings::default();
+        settings
+            .session_settings
+            .insert("application_name".to_owned(), "mine".to_owned());
+        let parsed = read("postgres://db/app", &settings);
+        let session = session_sql(&parsed, &settings).unwrap();
+        assert_eq!(
+            session.startup,
+            " -c statement_timeout=15000 -c lock_timeout=15000 \
+             -c idle_in_transaction_session_timeout=15000"
+        );
+        assert_eq!(session.set, "SET application_name = 'mine'; ");
+        assert!(
+            session
+                .timeouts
+                .starts_with("SET statement_timeout = 15000; ")
         );
     }
 }

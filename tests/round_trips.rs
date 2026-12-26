@@ -226,7 +226,7 @@ fn each_case_costs_the_round_trips_it_is_held_to() {
 
 /// The most round trips each case may take, on the wire: a rollback no one waits for is one.
 const HELD_TO: [(&str, u64); 11] = [
-    ("a connection", 3),
+    ("a connection", 2),
     ("a lone read", 1),
     ("a read in a transaction", 2),
     ("a read_statement", 2),
@@ -253,4 +253,39 @@ fn round_trip_numbers() {
             took.as_millis()
         );
     }
+}
+
+#[test]
+#[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
+fn a_server_that_refuses_startup_options_is_asked_again_and_gets_its_timeouts_by_set() {
+    let server = support::required(support::POSTGRES_URL);
+    let relay = Relay::start(&server_of(&server), Duration::ZERO);
+    relay.refuse_startup_options();
+    let location = Location::parse(&relay.through(&server)).unwrap();
+    let database = Database::builder(location)
+        .statement_timeout(Duration::from_millis(1500))
+        .pool_size(2)
+        .open()
+        .expect("opens although the options are refused");
+    let shown = |database: &Database| {
+        database
+            .read_one("SHOW statement_timeout", &[])
+            .unwrap()
+            .remove(0)
+            .text(0)
+            .unwrap()
+    };
+    assert_eq!(shown(&database), "1500ms");
+    assert_eq!(relay.connections(), 2, "one refused, one asked again");
+    // A second connection of the pool does not try the options again.
+    std::thread::scope(|scope| {
+        database
+            .read(|_| {
+                let other = scope.spawn(|| shown(&database)).join().unwrap();
+                assert_eq!(other, "1500ms");
+                Ok::<_, coqui_db::Error>(())
+            })
+            .unwrap();
+    });
+    assert_eq!(relay.connections(), 3, "the refusal is remembered");
 }
