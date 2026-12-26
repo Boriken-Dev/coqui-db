@@ -343,7 +343,7 @@ impl Database {
     }
 
     /// Whether [`listen`](Self::listen) and [`Transaction::notify`] work on this database: true
-    /// on PostgreSQL, false on SQLite, which one process holds.
+    /// on PostgreSQL, false on SQLite, which tells no other process of a write.
     #[must_use]
     pub fn listens(&self) -> bool {
         self.dialect().supports_listen()

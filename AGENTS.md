@@ -422,8 +422,8 @@ was down is lost**, so read your state again on `Reconnected`. `recv` and `try_r
 dropped and a single `Event::Lagged` takes their place: it means the same as `Reconnected`, read your
 state again. Events that come after it queue in order behind it, and a reader that keeps up never sees
 it. On SQLite,
-`listen` and `notify` are `Unsupported`: one process holds a SQLite database, so its events stay in
-process, and the crate offers no polling.
+`listen` and `notify` are `Unsupported`: SQLite tells no other process of a write, and the crate offers no
+polling. Several processes may have one file open (Gotchas); ask `counter_of` whether another has written.
 
 ## Records (`coqui_db::records`, `records`)
 
@@ -1623,6 +1623,11 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
 - A location's own parameters win over the builder's settings.
 - `pool_size` defaults to 1: one call at a time. SQLite connections of a pool share the file in WAL
   mode; a second writer waits for `busy_timeout`.
+- **Several processes on one SQLite file** (a daemon and a command line) work, on one machine and a local
+  disk: WAL needs shared memory, so never a network share. Readers carry on while one process writes, a
+  second writer waits for `busy_timeout`, then `TimedOut`. Events do not cross. `RecordTx::counter_of(tables)`
+  in a `read` is one statement and moves whenever a process writes one of the tables through a `Store`; a
+  write by plain SQL does not move it.
 - A notification channel belongs to the whole PostgreSQL database, not to a schema: handles on
   different schemas of one database hear each other on a shared name. Tests give each channel a name of
   their own.

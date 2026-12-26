@@ -321,7 +321,7 @@ impl Transaction<'_> {
     ///
     /// # Errors
     ///
-    /// `Unsupported` on SQLite, which one process holds, so its events stay in that process.
+    /// `Unsupported` on SQLite, which tells no other process of a write.
     /// `Usage` for a transaction that cannot write, a channel that is not an identifier, or a
     /// payload of 8000 bytes or more, all before anything is sent; the database's own otherwise.
     pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()> {

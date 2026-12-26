@@ -37,7 +37,7 @@ impl Dialect {
     }
 
     /// Whether the database tells its connections of events (`LISTEN` and `NOTIFY`): PostgreSQL
-    /// does. SQLite does not, since one process holds its file.
+    /// does. SQLite does not: it tells no other process of a write.
     #[must_use]
     pub fn supports_listen(self) -> bool {
         match self {
