@@ -264,6 +264,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+
+- PostgreSQL: a transaction's `START TRANSACTION` travels with its first statement, one round trip for
+  both, and a transaction that runs no statement sends nothing. A connection the server closed before
+  the transaction began is replaced by that first statement, which is sent again with the begin, once.
 - PostgreSQL: a statement with parameters is one round trip, in a transaction and alone, in place of
   two (it was prepared, then run): the statement goes out unprepared, the server infers each
   parameter's type from the SQL as before, and reads the value's text for it. A `box`, `jsonb`,

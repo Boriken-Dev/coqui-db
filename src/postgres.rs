@@ -8,6 +8,7 @@ mod block_on;
 pub(crate) mod connection;
 mod listen;
 pub(crate) mod tls;
+mod tx;
 
 use alloc::sync::Arc;
 
@@ -18,11 +19,11 @@ use crate::database::pool::{Checkout, Pool};
 use crate::error::{Error, ErrorKind, Result};
 use crate::location::Location;
 use crate::settings::Settings;
-use crate::transaction::{Access, Isolation};
-use crate::value::{Answer, Row, Value};
+use crate::value::{Row, Value};
 use block_on::block_on;
 use connection::{Link, Runtime};
 use tls::Roots;
+pub(crate) use tx::Tx;
 
 /// A PostgreSQL server: the pool of its clients, how to make another, and the runtime that
 /// drives them.
@@ -91,142 +92,6 @@ impl Backend {
         *client = self.link.connect()?;
         Ok(())
     }
-}
-
-/// What PostgreSQL statements run in: a transaction, or the connection itself for one statement.
-pub(crate) enum Tx<'a> {
-    Transaction(tokio_postgres::Transaction<'a>),
-    Lone(&'a tokio_postgres::Client),
-}
-
-impl Tx<'_> {
-    /// One statement with parameters, in one round trip: the server infers each parameter's type
-    /// from the SQL, as it does for a prepared statement, and reads the value's text for it (see
-    /// [`inferred`]), so nothing is prepared first.
-    pub(crate) fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
-        let typed = inferred(params);
-        match self {
-            Self::Transaction(tx) => block_on(tx.execute_typed(sql, &typed)),
-            Self::Lone(client) => block_on(client.execute_typed(sql, &typed)),
-        }
-        .map_err(error)
-    }
-
-    pub(crate) fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
-        self.rows(sql, params, |failure| error(failure))?
-            .iter()
-            .map(row)
-            .collect()
-    }
-
-    /// The rows of one statement in one round trip, a failure mapped by `failed`.
-    fn rows(
-        &self,
-        sql: &str,
-        params: &[Value],
-        failed: impl FnOnce(tokio_postgres::Error) -> Error,
-    ) -> Result<Vec<tokio_postgres::Row>> {
-        let typed = inferred(params);
-        match self {
-            Self::Transaction(tx) => block_on(tx.query_typed(sql, &typed)),
-            Self::Lone(client) => block_on(client.query_typed(sql, &typed)),
-        }
-        .map_err(failed)
-    }
-
-    /// As [`query`](Self::query) with no statement prepared: one round trip in place of two.
-    pub(crate) fn query_once(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
-        let typed: Vec<(&(dyn ToSql + Sync), Type)> = params
-            .iter()
-            .map(|value| (value as &(dyn ToSql + Sync), type_of(value)))
-            .collect();
-        match self {
-            Self::Transaction(tx) => block_on(tx.query_typed(sql, &typed)),
-            Self::Lone(client) => block_on(client.query_typed(sql, &typed)),
-        }
-        .map_err(error)?
-        .iter()
-        .map(row)
-        .collect()
-    }
-
-    /// One query, with the names of its columns. The server refusing a write in the read-only
-    /// transaction is `Usage`: the statement was not a read.
-    pub(crate) fn answer(&self, sql: &str, params: &[Value]) -> Result<Answer> {
-        let found = self.rows(sql, params, |failure| {
-            if failure.code() == Some(&tokio_postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION) {
-                Error::usage("a read statement may not write: this one would change the database")
-            } else {
-                error(failure)
-            }
-        })?;
-        // The names come with the rows. A query that answered none is described by the server in
-        // a round trip of its own: the one case a read statement takes two.
-        let columns = match found.first() {
-            Some(first) => first
-                .columns()
-                .iter()
-                .map(|column| column.name().to_owned())
-                .collect(),
-            None => {
-                let prepared = match self {
-                    Self::Transaction(tx) => block_on(tx.prepare(sql)),
-                    Self::Lone(client) => block_on(client.prepare(sql)),
-                }
-                .map_err(error)?;
-                prepared
-                    .columns()
-                    .iter()
-                    .map(|column| column.name().to_owned())
-                    .collect()
-            }
-        };
-        let rows = found.iter().map(row).collect::<Result<Vec<_>>>()?;
-        Ok(Answer { columns, rows })
-    }
-
-    pub(crate) fn batch(&self, sql: &str) -> Result<()> {
-        match self {
-            Self::Transaction(tx) => block_on(tx.batch_execute(sql)),
-            Self::Lone(client) => block_on(client.batch_execute(sql)),
-        }
-        .map_err(error)
-    }
-
-    pub(crate) fn commit(self) -> Result<()> {
-        match self {
-            Self::Transaction(tx) => block_on(tx.commit()).map_err(error),
-            // A lone statement has no transaction to end.
-            Self::Lone(_) => Ok(()),
-        }
-    }
-}
-
-/// Starts a transaction of `access` and `isolation` on `client`; `None` for isolation is each
-/// access's own: `REPEATABLE READ` for a read, `READ COMMITTED` for a write, whatever the server's
-/// default.
-pub(crate) fn begin(
-    client: &mut tokio_postgres::Client,
-    access: Access,
-    isolation: Option<Isolation>,
-) -> core::result::Result<tokio_postgres::Transaction<'_>, tokio_postgres::Error> {
-    use tokio_postgres::IsolationLevel;
-    let level = match (isolation, access) {
-        (Some(Isolation::ReadCommitted), _) | (None, Access::Write) => {
-            IsolationLevel::ReadCommitted
-        }
-        (Some(Isolation::RepeatableRead), _) | (None, Access::Read) => {
-            IsolationLevel::RepeatableRead
-        }
-        (Some(Isolation::Serializable), _) => IsolationLevel::Serializable,
-    };
-    block_on(
-        client
-            .build_transaction()
-            .isolation_level(level)
-            .read_only(access == Access::Read)
-            .start(),
-    )
 }
 
 impl ToSql for Value {

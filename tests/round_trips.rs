@@ -228,15 +228,15 @@ fn each_case_costs_the_round_trips_it_is_held_to() {
 const HELD_TO: [(&str, u64); 11] = [
     ("a connection", 3),
     ("a lone read", 1),
-    ("a read in a transaction", 3),
-    ("a read_statement", 3),
-    ("a write of one statement", 3),
-    ("a record put", 4),
-    ("a hold and a record put", 5),
-    ("a record get", 3),
-    ("a claim", 6),
+    ("a read in a transaction", 2),
+    ("a read_statement", 2),
+    ("a write of one statement", 2),
+    ("a record put", 3),
+    ("a hold and a record put", 4),
+    ("a record get", 2),
+    ("a claim", 5),
     ("opening a store of seven schemas", 9),
-    ("checking a store of seven schemas", 20),
+    ("checking a store of seven schemas", 19),
 ];
 
 /// Prints every case with the delay `COQUI_RELAY_DELAY_MS` names on each direction.

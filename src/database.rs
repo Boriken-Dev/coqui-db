@@ -604,20 +604,12 @@ impl Database {
                     };
                     return work(&mut tx);
                 }
-                // A connection the server closed since the last check fails to begin, before
-                // anything ran: replace it and begin again, once.
-                let mut started = crate::postgres::begin(&mut client, access, isolation);
-                if started
-                    .as_ref()
-                    .is_err_and(crate::postgres::connection_gone)
-                {
-                    drop(started);
-                    backend.reconnect(&mut client)?;
-                    started = crate::postgres::begin(&mut client, access, isolation);
-                }
-                let transaction = started.map_err(crate::postgres::error)?;
+                // A client whose connection the server closed since the last check is replaced
+                // by the first statement that meets it, before anything is committed.
+                let transaction =
+                    crate::postgres::Tx::begin(&mut client, backend, access, isolation)?;
                 let mut tx = Transaction {
-                    inner: Inner::Postgres(crate::postgres::Tx::Transaction(transaction)),
+                    inner: Inner::Postgres(transaction),
                     counters: &self.counters,
                     lone: None,
                     access,

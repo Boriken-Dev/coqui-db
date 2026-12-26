@@ -131,8 +131,11 @@ thread, waiting at most a second.
 - **`transaction(access).isolation(level).run(work)`**: `Access::{Read, Write}` and
   `Isolation::{ReadCommitted, RepeatableRead, Serializable}`; SQLite takes any isolation and stays
   serializable.
-- A transaction is never retried for the caller. A connection the server closed before it began is
-  replaced and the begin tried once more; a closed one found at checkout is replaced.
+- On PostgreSQL a transaction's `START TRANSACTION` goes out in the same flush as its first statement
+  (one round trip for both), and a transaction that runs no statement sends nothing; a serializable one
+  begins at once. A transaction is never retried for the caller. A connection the server closed before
+  the transaction began is replaced, and the begin and the first statement sent again once (nothing of
+  the transaction had committed); a closed one found at checkout is replaced.
 
 ```rust
 pub struct DatabaseBuilder;   // #[must_use]; every setter takes and returns self
