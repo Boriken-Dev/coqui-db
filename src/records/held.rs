@@ -33,6 +33,10 @@ impl Spelled {
         self.lower.contains(&name.to_ascii_lowercase())
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
     /// `name` as the database spells it.
     pub(super) fn spelled(&self, name: &str) -> Option<&str> {
         self.all

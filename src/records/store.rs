@@ -105,6 +105,7 @@ impl Store {
     ///
     /// `SchemaNewer` for records of a newer version; `SchemaLacking` for a table, column or index
     /// the schema declares that no step made, or a column kept otherwise than declared;
+    /// `NoStore` for a database opened read-only that holds no table at all;
     /// `InvalidData` naming the table and the field for a row a copy cannot convert; `Usage` for
     /// a table another schema owns; `Unsupported` for records kept below the schema's
     /// [`oldest`](super::RecordSchemaBuilder::oldest) version; what the database fails with

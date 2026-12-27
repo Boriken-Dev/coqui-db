@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   moment had it, its owner's alone on Unix, holding up no writer and ending however busy they are. There
   may be nothing at `path` (`Conflict`), and a copy that fails leaves nothing. PostgreSQL answers
   `Unsupported`: use `pg_dump`.
+- `DatabaseBuilder::read_only` opens a SQLite file in WAL mode in a folder that cannot be written when there
+  is no `-wal` beside it, or an empty one (SQLite refused it: "attempt to write a readonly database"). It is
+  opened as immutable, so nobody may write to it meanwhile; a read it is seen to change under is `Contended`.
+- `ErrorKind::LogWaiting`: the same file with a `-wal` that holds something is refused, saying that changes
+  wait in the log, where SQLite said "unable to open database file". So is a file of 0 bytes beside such a
+  log, in any folder: SQLite removed the log unread and showed an empty database.
+- `ErrorKind::NoStore`: a records store opened read-only on a database with no table at all, a SQLite file of
+  0 bytes included, says that there is no store yet. It was `SchemaLacking`, which a database that holds other
+  tables still is.
 - Records: `Store::open_schemas` and `Store::with_schemas` open a store on several schemas at once. The
   open asks one question for all of them (their versions and digests in one statement), and a check,
   `Store::check` or a read-only open, asks the bookkeeping once for all, so the round trips of an open

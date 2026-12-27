@@ -207,12 +207,20 @@ ignores pragmas. The bundled SQLite is built with `foreign_keys` on, and `synchr
 **`read_only(true)`** (`Settings::read_only`) makes a database that can only be read. SQLite opens the
 file with `SQLITE_OPEN_READ_ONLY` and `query_only` on, never switches the journal mode, makes no file
 (a missing one fails to open) and reads the file's header, so a file or a directory that cannot be
-written is no obstacle, and a file that is not a database fails `open` as `InvalidData`; a database
-already in WAL mode needs its directory writable for the `-shm` file, or the log files present.
+written is no obstacle, and a file that is not a database fails `open` as `InvalidData`. A database in
+WAL mode in a directory that cannot be written, where SQLite cannot make its `-shm`, opens as SQLite's
+`immutable` when there is no `-wal` beside it or an empty one. **Nobody may write to the file meanwhile**:
+SQLite takes no lock on it then and does not look for changes. The crate looks at the file's length and
+time around each transaction and answers `Contended` for one it changed under (read again); that is a help
+and no guarantee. With a `-wal` that holds something, `open` is `LogWaiting`, never the older state the file
+alone holds: open the database once where its directory can be written. A file of 0 bytes beside a `-wal` that
+holds something is `LogWaiting` anywhere, and the log is left (SQLite would remove it unread). Only
+`read_only` does any of this.
 PostgreSQL sets `default_transaction_read_only = on` on each connection. Any write transaction
 (`write`, `transaction(Access::Write)`, and so a `schema` given to the builder), a statement that
-writes, and `compact` are `PermissionDenied`. A `records::Store` opened on it only checks: the schema
-never opened here, or at a version below the stored one, is `SchemaLacking`; one above is
+writes, and `compact` are `PermissionDenied`. A `records::Store` opened on it only checks: a database
+with no table at all (a SQLite file of 0 bytes included) is `NoStore`; the schema never opened in one that
+holds other tables, or at a version below the stored one, is `SchemaLacking`; one above is
 `SchemaNewer`; what a writer would have made or changed is `SchemaLacking` too, and nothing is made.
 
 **`owner_only`** (`Settings::owner_only`, on by default) makes a SQLite file the database makes its
@@ -1543,12 +1551,13 @@ impl Error {
     pub fn constraint(&self) -> Option<&str>;    // the declared unique a Conflict broke
 }
 #[non_exhaustive] pub enum ErrorKind {
-    Conflict, TimedOut, PermissionDenied, Unreachable, ConnectionLost, InvalidLocation,
-    Unsupported, SchemaNewer, SchemaLacking, InvalidData, Contended, Usage, Other,
+    Conflict, TimedOut, PermissionDenied, LogWaiting, Unreachable, ConnectionLost, InvalidLocation,
+    Unsupported, SchemaNewer, SchemaLacking, NoStore, InvalidData, Contended, Usage, Other,
 }
-impl From<Error> for std::io::Error   // AlreadyExists, TimedOut, PermissionDenied, ConnectionRefused,
-                                      // ConnectionAborted, InvalidInput, Unsupported (twice),
-                                      // InvalidData (twice), ResourceBusy, Other (twice), in
+impl From<Error> for std::io::Error   // AlreadyExists, TimedOut, PermissionDenied (twice),
+                                      // ConnectionRefused, ConnectionAborted, InvalidInput,
+                                      // Unsupported (twice), InvalidData, NotFound, InvalidData,
+                                      // ResourceBusy, Other (twice), in
                                       // ErrorKind order
 ```
 

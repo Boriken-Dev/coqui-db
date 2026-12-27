@@ -151,6 +151,13 @@ impl DatabaseBuilder {
     }
 
     /// Whether the database may only be read; see [`Settings::read_only`]. Default `false`.
+    ///
+    /// A SQLite file in WAL mode in a folder that cannot be written is opened as immutable when
+    /// there is no `-wal` beside it or an empty one. **Nobody may write to the file meanwhile**:
+    /// SQLite takes no lock on it then and does not look for changes. This crate looks at the
+    /// file's length and time before and after each transaction, and answers `Contended` for one
+    /// it changed under; that is a help and no guarantee. With a `-wal` that holds something,
+    /// which SQLite cannot read there, `open` is [`ErrorKind::LogWaiting`].
     pub fn read_only(mut self, yes: bool) -> Self {
         self.settings.read_only = yes;
         self
@@ -659,13 +666,22 @@ impl Database {
                     failed: None,
                     clock: None,
                 };
-                let value = work(&mut tx)?;
+                let value = match work(&mut tx) {
+                    Ok(value) => value,
+                    Err(failure) => {
+                        drop(tx);
+                        // A file that changed under the read may have read as a damaged one.
+                        connection.unchanged()?;
+                        return Err(failure);
+                    }
+                };
                 // Work that went on after a failed statement ends in it, as on PostgreSQL;
                 // dropping the transaction rolls it back.
                 if let Some(failure) = tx.went_on().filter(|_| !lone && access != Access::Read) {
                     return Err(failure.into());
                 }
                 tx.commit()?;
+                connection.unchanged()?;
                 Ok(value)
             }
             #[cfg(feature = "postgres")]

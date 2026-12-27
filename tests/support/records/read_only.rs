@@ -20,12 +20,18 @@ fn table_names(database: &coqui_db::Database) -> Vec<String> {
 pub fn a_read_only_store_only_checks(maker: &dyn Maker) {
     let table = items();
     let v1 = schema_of(1, &[&table]);
-    // A database no schema has opened: the store lacks everything and makes nothing.
+    // A database with no table holds no store yet; one with another program's lacks the schema.
+    // Neither open makes anything.
     let database = maker.database().unwrap();
-    let before = table_names(&database);
+    let nothing = maker.read_only_store(&v1).unwrap_err();
+    assert_eq!(nothing.kind(), ErrorKind::NoStore, "{nothing}");
+    assert_eq!(table_names(&database), [""; 0], "a check makes no table");
+    database
+        .write(|tx| tx.batch("CREATE TABLE theirs (a INTEGER)"))
+        .unwrap();
     let lacking = maker.read_only_store(&v1).unwrap_err();
     assert_eq!(lacking.kind(), ErrorKind::SchemaLacking, "{lacking}");
-    assert_eq!(table_names(&database), before, "a check makes no table");
+    assert_eq!(table_names(&database), ["theirs"]);
 
     let writer = maker.store(&v1).expect("the writer makes the schema");
     let one = item("a", 1, None, "one", true, b"x");

@@ -413,6 +413,8 @@ pub coqui_db::ErrorKind::ConnectionLost
 pub coqui_db::ErrorKind::Contended
 pub coqui_db::ErrorKind::InvalidData
 pub coqui_db::ErrorKind::InvalidLocation
+pub coqui_db::ErrorKind::LogWaiting
+pub coqui_db::ErrorKind::NoStore
 pub coqui_db::ErrorKind::Other
 pub coqui_db::ErrorKind::PermissionDenied
 pub coqui_db::ErrorKind::SchemaLacking

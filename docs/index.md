@@ -39,7 +39,9 @@ cargo add coqui-db --features sqlite,postgres
   one moment, its owner's alone on Unix. On PostgreSQL use `pg_dump`.
 - **Settings.** `Settings` is plain data with defaults; `non_defaults()` lists what differs.
   `session_setting` is PostgreSQL's `SET` on each connection; SQLite's per-connection settings are
-  `sqlite_pragma(name, value)`. `read_only(true)` opens a database that can only be read.
+  `sqlite_pragma(name, value)`. `read_only(true)` opens a database that can only be read;
+  a SQLite file whose folder cannot be written opens too when no changes wait in its log
+  (`ErrorKind::LogWaiting` otherwise), and nobody may write to it meanwhile.
   `owner_only`, on by default, makes a new SQLite file its owner's alone on Unix; `Database::file_access`
   says who may reach the file, one that was there included.
 - **Leases and claims.** `Leases` gives a name to one holder at a time and `Claims` hands ready rows

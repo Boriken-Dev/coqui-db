@@ -25,6 +25,11 @@ pub enum ErrorKind {
     /// The role may not do what was asked, the database was opened read-only, or a file or
     /// folder may not be written that has to be.
     PermissionDenied,
+    /// Changes wait in a SQLite file's write-ahead log, and a read-only open cannot read them in
+    /// a folder that cannot be written. The file alone would show an older state. Opening the
+    /// database once where its folder can be written puts them in the file. It is also said of a
+    /// file of 0 bytes beside a log that holds something, wherever it is.
+    LogWaiting,
     /// A server that cannot be reached for now: an unresolvable or unroutable name, a refused
     /// or dropped connection, a server still starting or full. Trying again may work.
     Unreachable,
@@ -40,11 +45,16 @@ pub enum ErrorKind {
     SchemaNewer,
     /// The database lacks a column the schema makes its tables with.
     SchemaLacking,
+    /// There is no store here yet: a records store was opened read-only on a database with no
+    /// table at all, as a SQLite file of 0 bytes is. One that holds other tables is
+    /// `SchemaLacking`, and a damaged one `InvalidData`.
+    NoStore,
     /// A value or an answer is not what was expected: a SQLite file that is not a database or is
     /// damaged, a column of another type, a NULL where there must be none, text that is not UTF-8.
     InvalidData,
     /// The database rolled the transaction back because it lost to another that holds what it
-    /// needs (a deadlock or a serialization failure). Running it again may work.
+    /// needs (a deadlock or a serialization failure), or a file read without locks changed under
+    /// a read. Running it again may work.
     Contended,
     /// The caller used the API wrongly: a second statement in a lone read, a write in a read
     /// transaction, a name that is not an identifier.
@@ -220,12 +230,14 @@ impl From<Error> for io::Error {
     /// `AlreadyExists`, `Unreachable` is `ConnectionRefused`, `ConnectionLost` is
     /// `ConnectionAborted`, `InvalidLocation` is `InvalidInput`, `Unsupported` and
     /// `SchemaNewer` are `Unsupported`, `SchemaLacking` and `InvalidData` are `InvalidData`,
-    /// `Contended` is `ResourceBusy`, and `Usage` and `Other` are `Other`.
+    /// `Contended` is `ResourceBusy`, `LogWaiting` is `PermissionDenied`, `NoStore` is `NotFound`,
+    /// and `Usage` and `Other` are `Other`.
     fn from(error: Error) -> Self {
         let kind = match error.kind {
             ErrorKind::Conflict => io::ErrorKind::AlreadyExists,
             ErrorKind::TimedOut => io::ErrorKind::TimedOut,
-            ErrorKind::PermissionDenied => io::ErrorKind::PermissionDenied,
+            ErrorKind::PermissionDenied | ErrorKind::LogWaiting => io::ErrorKind::PermissionDenied,
+            ErrorKind::NoStore => io::ErrorKind::NotFound,
             ErrorKind::Unreachable => io::ErrorKind::ConnectionRefused,
             ErrorKind::ConnectionLost => io::ErrorKind::ConnectionAborted,
             ErrorKind::InvalidLocation => io::ErrorKind::InvalidInput,
@@ -249,6 +261,8 @@ mod tests {
             (ErrorKind::Conflict, Io::AlreadyExists),
             (ErrorKind::TimedOut, Io::TimedOut),
             (ErrorKind::PermissionDenied, Io::PermissionDenied),
+            (ErrorKind::LogWaiting, Io::PermissionDenied),
+            (ErrorKind::NoStore, Io::NotFound),
             (ErrorKind::Unreachable, Io::ConnectionRefused),
             (ErrorKind::ConnectionLost, Io::ConnectionAborted),
             (ErrorKind::InvalidLocation, Io::InvalidInput),

@@ -376,12 +376,19 @@ pub(crate) enum Counters {
 /// lock: what a read-only open does in place of [`migrate`], and [`Store::check`] on demand. It
 /// makes and changes nothing, and answers `SchemaLacking` for whatever a writer would have to
 /// make or step, `SchemaNewer` for records of a newer version, and what [`check_present`] finds
-/// otherwise.
+/// otherwise; an open of a database with no table at all is `NoStore`.
 ///
 /// [`Store::check`]: super::Store::check
 pub(crate) fn check(database: &Database, schemas: &[RecordSchema], asked: Counters) -> Result<()> {
     database.read(|tx| {
         let names = Names::read(tx)?;
+        if asked == Counters::Owned && names.tables.is_empty() {
+            return Err(Error::new(
+                ErrorKind::NoStore,
+                "there is no store here yet: the database holds no table, and a read-only open \
+                 makes none",
+            ));
+        }
         let mut tables: Vec<&str> = schemas.iter().flat_map(RecordSchema::tables).collect();
         tables.push(REVISIONS);
         let held = Held::read(tx, names, &tables)?;

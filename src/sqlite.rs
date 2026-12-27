@@ -5,9 +5,11 @@
 //! SQLite through `rusqlite`: opening a file, running statements, and reading values back.
 
 mod copy;
+mod still;
 
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
+use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -24,6 +26,7 @@ use crate::schema::is_identifier;
 use crate::settings::Settings;
 use crate::transaction::Access;
 use crate::value::{Answer, Row, Value};
+use still::Still;
 
 /// A SQLite file and the connections to it.
 #[derive(Debug)]
@@ -35,7 +38,43 @@ pub(crate) struct Backend {
     owner_only: bool,
     /// The file as SQLite resolved it, links followed; `None` for a database in memory.
     file: Option<PathBuf>,
-    pool: Pool<Connection>,
+    pool: Pool<Link>,
+}
+
+/// A connection, with what its file was when it was opened as immutable, if it was.
+#[derive(Debug)]
+pub(crate) struct Link {
+    connection: Connection,
+    still: Option<Still>,
+}
+
+impl Link {
+    /// `Contended` when the file was opened as immutable and is not as it was: what was read since
+    /// may be of two moments.
+    pub(crate) fn unchanged(&self) -> Result<()> {
+        if self.still.as_ref().is_none_or(Still::holds) {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::Contended,
+            "the file was written to while it was read without locks, in a folder where the \
+             reader can make no lock file: read it again",
+        ))
+    }
+}
+
+impl Deref for Link {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+impl DerefMut for Link {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
 }
 
 impl Backend {
@@ -57,8 +96,8 @@ impl Backend {
         })
     }
 
-    pub(crate) fn checkout(&self) -> Result<Checkout<'_, Connection>> {
-        self.pool.checkout(|| {
+    pub(crate) fn checkout(&self) -> Result<Checkout<'_, Link>> {
+        let make = || {
             connect(
                 &self.path,
                 self.busy_timeout,
@@ -66,7 +105,12 @@ impl Backend {
                 self.read_only,
                 self.owner_only,
             )
-        })
+        };
+        let mut link = self.pool.checkout(make)?;
+        if link.unchanged().is_err() {
+            *link = make()?;
+        }
+        Ok(link)
     }
 
     /// Who may reach the file and the two SQLite keeps beside it.
@@ -153,7 +197,7 @@ fn connect(
     pragmas: &str,
     read_only: bool,
     owner_only: bool,
-) -> Result<Connection> {
+) -> Result<Link> {
     if read_only {
         return connect_read_only(path, busy_timeout, pragmas);
     }
@@ -182,25 +226,78 @@ fn connect(
     if !pragmas.is_empty() {
         connection.execute_batch(pragmas).map_err(error)?;
     }
-    Ok(connection)
+    Ok(Link {
+        connection,
+        still: None,
+    })
 }
 
 /// A connection that cannot write, to a file that need not be writable: it makes no file, does
 /// not switch the journal mode, and reads the file's header, so a file that is not a database
 /// fails at once.
-fn connect_read_only(path: &str, busy_timeout: Duration, pragmas: &str) -> Result<Connection> {
+fn connect_read_only(path: &str, busy_timeout: Duration, pragmas: &str) -> Result<Link> {
+    let file = plain_file(path).map(still::followed);
+    if file.as_deref().is_some_and(still::is_only_a_log) {
+        return Err(Error::new(
+            ErrorKind::LogWaiting,
+            "the file holds nothing and changes wait in the write-ahead log beside it, which \
+             SQLite would remove unread: put back the file the log belongs to",
+        ));
+    }
+    let link = match open_read_only(path, busy_timeout) {
+        Ok(connection) => Link {
+            connection,
+            still: None,
+        },
+        Err(failure) => open_immutable(file.as_deref(), busy_timeout, failure)?,
+    };
+    if !pragmas.is_empty() {
+        link.execute_batch(pragmas).map_err(error)?;
+    }
+    Ok(link)
+}
+
+fn open_read_only(path: &str, busy_timeout: Duration) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = Connection::open_with_flags(path, flags).map_err(error)?;
-    connection.busy_timeout(busy_timeout).map_err(error)?;
-    connection
-        .execute_batch("PRAGMA query_only = ON; PRAGMA schema_version;")
-        .map_err(error)?;
-    if !pragmas.is_empty() {
-        connection.execute_batch(pragmas).map_err(error)?;
-    }
+    let connection = Connection::open_with_flags(path, flags)?;
+    connection.busy_timeout(busy_timeout)?;
+    connection.execute_batch("PRAGMA query_only = ON; PRAGMA schema_version;")?;
     Ok(connection)
+}
+
+/// The `file` opened as immutable, when what `failed` is SQLite making the files it keeps
+/// beside one with a log, and there is no log or an empty one. SQLite reads the file alone then:
+/// with a log that holds something, that would be an older state shown as the current one.
+fn open_immutable(
+    file: Option<&Path>,
+    busy_timeout: Duration,
+    failed: rusqlite::Error,
+) -> Result<Link> {
+    let beside = matches!(
+        failed.sqlite_error_code(),
+        Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+    );
+    let Some(file) = file.filter(|file| beside && still::keeps_a_log(file)) else {
+        return Err(error(failed));
+    };
+    match Still::of(file) {
+        Ok(Some(still)) => {
+            let uri = still.uri().map_err(|_| error(failed))?;
+            Ok(Link {
+                connection: open_read_only(&uri, busy_timeout).map_err(error)?,
+                still: Some(still),
+            })
+        }
+        Ok(None) => Err(Error::new(
+            ErrorKind::LogWaiting,
+            "changes wait in the write-ahead log beside the file, and reading them takes a `-shm` \
+             file that cannot be made there: open the database once where its folder can be \
+             written",
+        )),
+        Err(_) => Err(error(failed)),
+    }
 }
 
 /// A transaction of the behaviour an access calls for: a write starts IMMEDIATE so it holds

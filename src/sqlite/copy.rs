@@ -47,6 +47,7 @@ impl Backend {
         let part = Part::beside(to)?;
         write_pages(&snapshot, &part.0, self.busy_timeout)?;
         drop(snapshot);
+        source.unchanged()?;
         part.put_at(to)
     }
 }

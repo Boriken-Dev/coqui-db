@@ -108,7 +108,7 @@ assert_eq!(found[0].setting, "statement_timeout");
 | Item | Purpose |
 | --- | --- |
 | `Location`, `location::redact` | where a database is; a location with its password hidden |
-| `Database`, `DatabaseBuilder` | open a database (read-only if asked), run `read`, `read_lone`, `write` and `transaction`, one `read_statement` with its column names, `compact` and `copy_to`; `stats`; `file_access`, who may reach a SQLite file |
+| `Database`, `DatabaseBuilder` | open a database (read-only if asked, in a folder that cannot be written too), run `read`, `read_lone`, `write` and `transaction`, one `read_statement` with its column names, `compact` and `copy_to`; `stats`; `file_access`, who may reach a SQLite file |
 | `Transaction`, `Access`, `Isolation` | the statements of a transaction; what a transaction may do and how it is isolated |
 | `Schema`, `SchemaBuilder`, `Text` | tables, indexes, views, seeds and steps, with a text for each dialect |
 | `Settings` | timeouts, pool and password, as described data with `non_defaults()` |
