@@ -289,6 +289,7 @@ fn only_the_parameters_known_to_be_harmless_are_shown() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "postgres"), allow(clippy::bind_instead_of_map))]
 fn a_rejected_location_never_quotes_its_secret() {
     for given in [
         "postgres://u:hunter2@h:notaport/db",
