@@ -1355,7 +1355,8 @@ fn a_claimer_killed_while_it_holds_keeps_its_slots_until_they_lapse(
         native,
         &(1..=6).map(|id| job(id, "a")).collect::<Vec<_>>(),
     );
-    let died = start(fixture, native, "claim_and_die ghost 2 2000", None)
+    // Longer than a loaded machine takes to end an aborted process.
+    let died = start(fixture, native, "claim_and_die ghost 2 10000", None)
         .wait_with_output()
         .unwrap();
     assert!(!died.status.success(), "the process aborted");
@@ -1367,10 +1368,16 @@ fn a_claimer_killed_while_it_holds_keeps_its_slots_until_they_lapse(
         .unwrap();
     assert!(blocked.rows.is_empty());
     // ...until the end, by the database's clock; then the survivor has them.
-    std::thread::sleep(Duration::from_millis(2400));
-    let freed = store
-        .write(|tx| capped.claim(tx, "survivor", TTL, 2))
-        .unwrap();
+    let waited = std::time::Instant::now();
+    let freed = loop {
+        let freed = store
+            .write(|tx| capped.claim(tx, "survivor", TTL, 2))
+            .unwrap();
+        if !freed.rows.is_empty() || waited.elapsed() > Duration::from_secs(30) {
+            break freed;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert_eq!(ids(&freed), [3, 4]);
     // And the dead claimer's rows are the survivor's to take over, as read.
     let row = store
