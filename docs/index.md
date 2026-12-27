@@ -38,6 +38,8 @@ cargo add coqui-db --features sqlite,postgres
 - **Settings.** `Settings` is plain data with defaults; `non_defaults()` lists what differs.
   `session_setting` is PostgreSQL's `SET` on each connection; SQLite's per-connection settings are
   `sqlite_pragma(name, value)`. `read_only(true)` opens a database that can only be read.
+  `owner_only`, on by default, makes a new SQLite file its owner's alone on Unix; `Database::file_access`
+  says who may reach the file, one that was there included.
 - **Leases and claims.** `Leases` gives a name to one holder at a time and `Claims` hands ready rows
   to one worker at a time, both inside `Database::write` and on the database's clock; `Lease::next`
   is the rule, usable with no database. A claim's ready condition takes the claimer's own values as

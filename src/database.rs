@@ -155,6 +155,13 @@ impl DatabaseBuilder {
         self
     }
 
+    /// Whether a SQLite file the database makes is its owner's alone; see
+    /// [`Settings::owner_only`]. Default `true`.
+    pub fn owner_only(mut self, yes: bool) -> Self {
+        self.settings.owner_only = yes;
+        self
+    }
+
     /// The schema to bring the database up to date with when it is opened.
     pub fn schema(mut self, schema: Schema) -> Self {
         self.schema = Some(schema);
@@ -173,8 +180,9 @@ impl DatabaseBuilder {
     /// # Errors
     ///
     /// `Unsupported` when this build lacks the location's cargo feature (`sqlite`, `postgres`),
-    /// `InvalidLocation` for a location that could not work, `Unreachable` for a server that
-    /// cannot be reached for now, `Usage` for a pool of no connections, a session setting whose name is
+    /// `InvalidLocation` for a location that could not work (with
+    /// [`owner_only`](Self::owner_only), a link to nothing in a SQLite file's place),
+    /// `Unreachable` for a server that cannot be reached for now, `Usage` for a pool of no connections, a session setting whose name is
     /// not an identifier, or a SQLite pragma whose name or value is not one (on SQLite), and what
     /// the schema refuses.
     pub fn open(self) -> Result<Database> {
@@ -291,6 +299,22 @@ enum Backend {
     Postgres(Box<crate::postgres::Backend>),
 }
 
+/// Who may reach the file of a database: see [`Database::file_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FileAccess {
+    /// Its owner alone, and the superuser.
+    OwnerOnly,
+    /// Others too.
+    Others {
+        /// The Unix permission bits (`0o644`) of the file, its `-wal` and its `-shm` together: a
+        /// bit is set when any of them has it.
+        mode: u32,
+    },
+    /// Not known: the system has no permission bits (Windows), or the file cannot be looked at.
+    Unknown,
+}
+
 /// An open database, with its schema in place.
 ///
 /// A handle is `Send + Sync` and may be used from any thread, async workers included; its calls
@@ -340,6 +364,20 @@ impl Database {
     #[must_use]
     pub fn non_defaults(&self) -> Vec<NonDefault> {
         non_defaults(&self.location, &self.settings)
+    }
+
+    /// Who may reach the SQLite file, its `-wal` and its `-shm` as they are at this call; `None`
+    /// for a server and for a database in memory. A file that was there before the database was
+    /// opened keeps its permissions whatever [`Settings::owner_only`] says, and this is where the
+    /// caller learns that others may read it.
+    #[must_use]
+    pub fn file_access(&self) -> Option<FileAccess> {
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(backend) => backend.file_access(),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) => None,
+        }
     }
 
     /// Whether [`listen`](Self::listen) and [`Transaction::notify`] work on this database: true

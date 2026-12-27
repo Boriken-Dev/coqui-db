@@ -17,7 +17,7 @@ use coqui_builder::{Datum, Describe, Leaf, NonDefault, Secret, Shown};
 ///
 /// A location's own parameters (a query parameter, or `-c` in `options`) win over these: the
 /// settings fill only what the location leaves out. SQLite reads only `busy_timeout`, `pool_size`,
-/// `checkout_timeout` and `sqlite_pragmas`.
+/// `checkout_timeout`, `sqlite_pragmas`, `read_only` and `owner_only`.
 #[derive(Debug, Clone, PartialEq, Describe)]
 #[map(default)]
 #[cfg_attr(
@@ -77,6 +77,16 @@ pub struct Settings {
     /// connection. A write, and `compact`, answer `PermissionDenied`. A records store opened on
     /// it only checks that the records are as its schema declares. Default `false`.
     pub read_only: bool,
+    /// Whether a SQLite file the database makes is its owner's alone. On Unix the file has mode
+    /// `0600` from the call that makes it, and SQLite gives its `-wal`, `-shm` and `-journal`
+    /// files the mode and owner of the file, whatever the umask when it makes them. Made by the
+    /// superuser in another user's folder, the file is given to that user. A link to nothing in
+    /// the file's place is refused, so nothing is made elsewhere through it. A file that is there
+    /// already keeps its permissions: `Database::file_access` tells them. Only Unix does it (on
+    /// Windows a file takes its folder's access list), and only for a location that is a path:
+    /// SQLite makes the file of a URI filename (`file:…`) by the umask. `false` leaves every file
+    /// to SQLite and the umask. PostgreSQL ignores it. Default `true`.
+    pub owner_only: bool,
 }
 
 impl Default for Settings {
@@ -98,6 +108,7 @@ impl Default for Settings {
             session_settings: BTreeMap::new(),
             sqlite_pragmas: BTreeMap::new(),
             read_only: false,
+            owner_only: true,
         }
     }
 }

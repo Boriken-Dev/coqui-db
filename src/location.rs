@@ -161,11 +161,7 @@ impl Location {
         if let Some(path) = self.files_path() {
             return Some(Path::new(path));
         }
-        let path = self.sqlite_path()?;
-        if path == MEMORY || path.starts_with("file:") {
-            return None;
-        }
-        Some(Path::new(path))
+        plain_file(self.sqlite_path()?)
     }
 
     /// The location with a relative [`file_path`](Self::file_path) joined to `base`, so a path a
@@ -252,6 +248,11 @@ impl FromStr for Location {
 
 /// SQLite's name for a database of a connection's own, in memory.
 const MEMORY: &str = ":memory:";
+
+/// The file a SQLite `path` names; `None` for a database in memory and for a URI filename.
+pub(crate) fn plain_file(path: &str) -> Option<&Path> {
+    (path != MEMORY && !path.starts_with("file:")).then(|| Path::new(path))
+}
 
 fn sqlite_path(text: &str) -> Option<&str> {
     text.strip_prefix("sqlite://")

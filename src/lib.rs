@@ -25,6 +25,8 @@ mod listen;
 pub mod location;
 #[cfg(feature = "postgres")]
 mod postgres;
+#[cfg(feature = "sqlite")]
+mod private;
 #[cfg(feature = "records")]
 #[cfg_attr(docsrs, doc(cfg(feature = "records")))]
 pub mod records;
@@ -49,7 +51,7 @@ pub mod tls {
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use claim::Claims;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub use database::{Database, DatabaseBuilder, TransactionBuilder};
+pub use database::{Database, DatabaseBuilder, FileAccess, TransactionBuilder};
 pub use dialect::Dialect;
 pub use error::{Error, ErrorKind, Result};
 pub use lease::Lease;

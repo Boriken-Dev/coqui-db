@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `Settings::owner_only` and `DatabaseBuilder::owner_only`, on by default: a SQLite file the database
+  makes is its owner's alone on Unix (mode `0600` from the call that makes it), and so are the `-wal`,
+  `-shm` and `-journal` SQLite makes beside it, whatever the umask. Made by the superuser in another
+  user's folder, the file is that user's. A link to nothing in the file's place is refused
+  (`InvalidLocation`) where a file was made through it. A file that is there keeps its permissions, and
+  `Database::file_access` tells them (`FileAccess`). On Windows a file takes its folder's access list, as
+  before.
 - Records: `Store::open_schemas` and `Store::with_schemas` open a store on several schemas at once. The
   open asks one question for all of them (their versions and digests in one statement), and a check,
   `Store::check` or a read-only open, asks the bookkeeping once for all, so the round trips of an open

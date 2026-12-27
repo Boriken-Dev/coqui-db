@@ -425,6 +425,11 @@ pub coqui_db::ErrorKind::Usage
 pub coqui_db::Event::Lagged
 pub coqui_db::Event::Notification(coqui_db::Notification)
 pub coqui_db::Event::Reconnected
+#[non_exhaustive] pub enum coqui_db::FileAccess
+pub coqui_db::FileAccess::Others
+pub coqui_db::FileAccess::Others::mode: u32
+pub coqui_db::FileAccess::OwnerOnly
+pub coqui_db::FileAccess::Unknown
 #[non_exhaustive] pub enum coqui_db::Isolation
 pub coqui_db::Isolation::ReadCommitted
 pub coqui_db::Isolation::RepeatableRead
@@ -494,6 +499,7 @@ impl coqui_db::Database
 pub fn coqui_db::Database::builder(coqui_db::location::Location) -> coqui_db::DatabaseBuilder
 pub fn coqui_db::Database::compact(&self) -> coqui_db::Result<()>
 pub fn coqui_db::Database::dialect(&self) -> coqui_db::Dialect
+pub fn coqui_db::Database::file_access(&self) -> core::option::Option<coqui_db::FileAccess>
 pub fn coqui_db::Database::listen(&self, &[&str]) -> coqui_db::Result<coqui_db::Listener>
 pub fn coqui_db::Database::listens(&self) -> bool
 pub fn coqui_db::Database::location(&self) -> &coqui_db::location::Location
@@ -519,6 +525,7 @@ pub fn coqui_db::DatabaseBuilder::listen_retry(self, core::time::Duration) -> Se
 pub fn coqui_db::DatabaseBuilder::lock_timeout(self, core::time::Duration) -> Self
 pub fn coqui_db::DatabaseBuilder::non_defaults(&self) -> alloc::vec::Vec<coqui_builder::non_default::NonDefault>
 pub fn coqui_db::DatabaseBuilder::open(self) -> coqui_db::Result<coqui_db::Database>
+pub fn coqui_db::DatabaseBuilder::owner_only(self, bool) -> Self
 pub fn coqui_db::DatabaseBuilder::password(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn coqui_db::DatabaseBuilder::pool_size(self, usize) -> Self
 pub fn coqui_db::DatabaseBuilder::read_only(self, bool) -> Self
@@ -630,6 +637,7 @@ pub coqui_db::Settings::keepalives_interval: core::time::Duration
 pub coqui_db::Settings::listen_queue: usize
 pub coqui_db::Settings::listen_retry: core::time::Duration
 pub coqui_db::Settings::lock_timeout: core::time::Duration
+pub coqui_db::Settings::owner_only: bool
 pub coqui_db::Settings::password: core::option::Option<coqui_builder::secret::Secret<alloc::string::String>>
 pub coqui_db::Settings::pool_size: usize
 pub coqui_db::Settings::read_only: bool

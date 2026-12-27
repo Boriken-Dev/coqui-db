@@ -17,12 +17,12 @@ package and is self-contained. Development documentation lives with the source a
 MSRV 1.89, edition 2024. A default build depends on `coqui-builder` and `thiserror` and has no
 driver: it reads a `Location`, a `Schema`'s text, a `Row` and the `Lease` rule. `Database`,
 `DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`, `Isolation`, `Stats`, `Leases`,
-`Claims`, `Listener`, `Event` and `Notification` exist with `sqlite` or `postgres`; only `postgres`
+`Claims`, `Listener`, `Event`, `Notification` and `FileAccess` exist with `sqlite` or `postgres`; only `postgres`
 listens. The crate holds no `unsafe` (`#![forbid(unsafe_code)]`), no `static` and no logger;
 with a driver it emits `tracing` events at `debug`, and one at `warn` (Records, "One question").
 
 The root re-exports `Database`, `DatabaseBuilder`, `TransactionBuilder`, `Transaction`, `Access`,
-`Isolation`, `Stats`, `Answer`, `Lease`, `Leases`, `Claims`, `Listener`, `Event`, `Notification`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
+`Isolation`, `Stats`, `FileAccess`, `Answer`, `Lease`, `Leases`, `Claims`, `Listener`, `Event`, `Notification`, `Dialect`, `Error`, `ErrorKind`, `Result`, `Location`, `TlsMode`, `Schema`,
 `SchemaBuilder`, `Text`, `Settings`, `Row` and `Value`. The modules `location` (`redact`), `tls`
 (`postgres`), `testing` (`testing`) and `records` (`records`) are public.
 
@@ -86,6 +86,7 @@ impl Database {
     pub fn settings(&self) -> &Settings;
     pub fn non_defaults(&self) -> Vec<coqui_builder::NonDefault>;
     pub fn stats(&self) -> Stats;                                   // { transactions, statements }
+    pub fn file_access(&self) -> Option<FileAccess>;                // who may reach the SQLite file; None for a server or memory
     pub fn read<T, E: From<Error>>(&self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn read_lone<T, E: From<Error>>(&self, work: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>) -> Result<T, E>;
     pub fn read_one(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>>;
@@ -98,6 +99,7 @@ impl Database {
 }
 
 #[non_exhaustive] pub struct Answer { pub columns: Vec<String>, pub rows: Vec<Row> }   // Debug, Clone, PartialEq
+#[non_exhaustive] pub enum FileAccess { OwnerOnly, Others { mode: u32 }, Unknown }   // Debug, Clone, Copy, PartialEq, Eq, Hash
 ```
 
 `Database` is `Send + Sync`. Its calls block the calling thread: async code calls them through
@@ -157,6 +159,7 @@ impl DatabaseBuilder {
     pub fn session_setting(self, name: impl Into<String>, value: impl Into<String>) -> Self;   // PostgreSQL only
     pub fn sqlite_pragma(self, name: impl Into<String>, value: impl Into<String>) -> Self;    // SQLite only
     pub fn read_only(self, yes: bool) -> Self;                                 // default false
+    pub fn owner_only(self, yes: bool) -> Self;                                // default true; SQLite on Unix
     pub fn schema(self, schema: Schema) -> Self;
     pub fn tls_roots(self, roots: tls::Roots) -> Self;                          // postgres
     pub fn tls_client_config(self, config: Arc<rustls::ClientConfig>) -> Self;  // postgres
@@ -198,6 +201,18 @@ PostgreSQL sets `default_transaction_read_only = on` on each connection. Any wri
 writes, and `compact` are `PermissionDenied`. A `records::Store` opened on it only checks: the schema
 never opened here, or at a version below the stored one, is `SchemaLacking`; one above is
 `SchemaNewer`; what a writer would have made or changed is `SchemaLacking` too, and nothing is made.
+
+**`owner_only`** (`Settings::owner_only`, on by default) makes a SQLite file the database makes its
+owner's alone. On Unix the file has mode `0600` from the call that makes it (there is no moment at which
+others may open it), and SQLite gives the `-wal`, `-shm` and `-journal` it makes beside it, then or
+later, the file's mode and owner whatever the umask. Made by the superuser in another user's folder, the
+file is given to that user and group. A link to nothing in the file's place is `InvalidLocation`, and
+nothing is made through it; a link to a file opens the file. A file that is there keeps the permissions
+it has: `Database::file_access()` tells them at each call, `OwnerOnly`, `Others { mode }` (the bits of
+the file, its `-wal` and its `-shm` together) or `Unknown`, and the caller decides (narrow the file while
+nothing has it open: a log that is there keeps its own). Only Unix does it: on Windows a new file takes
+its folder's access list and `file_access` is `Unknown`. A URI filename (`sqlite:file:…`) is made by
+SQLite and the umask. `false` leaves every file to SQLite and the umask, as before.
 
 ## Transactions (`Transaction`)
 
@@ -1493,6 +1508,7 @@ Limits:
     pub session_settings: BTreeMap<String, String>,   // PostgreSQL only
     pub sqlite_pragmas: BTreeMap<String, String>,     // SQLite only
     pub read_only: bool,                              // false: see `read_only`
+    pub owner_only: bool,                             // true: a SQLite file it makes is its owner's alone (Unix)
 }
 impl Settings { pub fn non_defaults(&self) -> Vec<NonDefault>; }
 ```

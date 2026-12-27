@@ -22,6 +22,8 @@ a schema brings its own database up to date. See the
   lock. Each dialect may have its own DDL (full-text and spatial indexes differ).
 - **Reconnects** — a connection the server closed is replaced at its next use; a server that cannot
   be reached for now is told apart from a location that never could work.
+- **A file of its owner's** — on Unix a SQLite file the database makes, and the log beside it, may be
+  read by its owner alone; `file_access` says who may reach one that was there.
 - **Settings as data** — every setting has a default, is described field by field, and
   `non_defaults()` lists what departs from the defaults, never as a warning.
 - **TLS through rustls** — `verify-full` by default, with roots from a file, the platform or the
@@ -104,7 +106,7 @@ assert_eq!(found[0].setting, "statement_timeout");
 | Item | Purpose |
 | --- | --- |
 | `Location`, `location::redact` | where a database is; a location with its password hidden |
-| `Database`, `DatabaseBuilder` | open a database (read-only if asked), run `read`, `read_lone`, `write` and `transaction`, one `read_statement` with its column names, and `compact`; `stats` |
+| `Database`, `DatabaseBuilder` | open a database (read-only if asked), run `read`, `read_lone`, `write` and `transaction`, one `read_statement` with its column names, and `compact`; `stats`; `file_access`, who may reach a SQLite file |
 | `Transaction`, `Access`, `Isolation` | the statements of a transaction; what a transaction may do and how it is isolated |
 | `Schema`, `SchemaBuilder`, `Text` | tables, indexes, views, seeds and steps, with a text for each dialect |
 | `Settings` | timeouts, pool and password, as described data with `non_defaults()` |
