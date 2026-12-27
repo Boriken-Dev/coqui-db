@@ -96,6 +96,7 @@ impl Database {
     pub fn listen(&self, channels: &[&str]) -> Result<Listener>;           // PostgreSQL; Unsupported on SQLite
     pub fn listens(&self) -> bool;                                         // whether listen and notify work: PostgreSQL
     pub fn compact(&self) -> Result<()>;                                   // VACUUM; SQLite also empties its log
+    pub fn copy_to(&self, path: &Path) -> Result<()>;                      // SQLite, to a new file; Unsupported on PostgreSQL
 }
 
 #[non_exhaustive] pub struct Answer { pub columns: Vec<String>, pub rows: Vec<Row> }   // Debug, Clone, PartialEq
@@ -130,6 +131,18 @@ thread, waiting at most a second.
   so the log empties and the file shrinks, each on one connection with no transaction open;
   PostgreSQL runs `VACUUM`. It holds the database's lock for as long as the rewrite takes
   (`TimedOut` after `busy_timeout` on SQLite). `PermissionDenied` when read-only.
+- **`copy_to(path)`** copies a SQLite database to a new file while it is read and written: whole, and as
+  one moment had it. It is SQLite's online backup inside one read transaction, on a connection of its own
+  (a database in memory is read through the pool), so it ends however busy the writers are and, in WAL
+  mode, holds up none of them; the log grows until it is done. In another journal mode a writer waits for
+  it. There may be nothing at `path`, a link included (`Conflict`, left as it is). The copy is its owner's
+  alone on Unix (mode `0600` from the call that makes it; made by the superuser in another user's folder,
+  that user's) and takes its folder's access list on Windows. It is written as
+  `<path>.<16 hex digits>.part` and named when whole: a failure removes it, a process killed meanwhile
+  leaves the `.part` file, or an empty file at `path` when killed in the instant before the rename.
+  `InvalidLocation` for a folder that does not exist, `PermissionDenied` for one that may not be written,
+  `TimedOut` for a lock held past `busy_timeout`. It works on a database opened read-only. PostgreSQL is
+  `Unsupported`: use `pg_dump`.
 - **`transaction(access).isolation(level).run(work)`**: `Access::{Read, Write}` and
   `Isolation::{ReadCommitted, RepeatableRead, Serializable}`; SQLite takes any isolation and stays
   serializable.
@@ -1539,7 +1552,7 @@ impl From<Error> for std::io::Error   // AlreadyExists, TimedOut, PermissionDeni
                                       // ErrorKind order
 ```
 
-SQLite's own codes map as follows: a unique or key constraint is `Conflict`, busy and locked
+`Conflict` is also something at the path of a `copy_to`. SQLite's own codes map as follows: a unique or key constraint is `Conflict`, busy and locked
 `TimedOut`, `SQLITE_READONLY` (and PostgreSQL's read-only transaction) `PermissionDenied`, a file that
 is not a database or is damaged (`SQLITE_NOTADB`, `SQLITE_CORRUPT`) `InvalidData`, and a second
 statement where one was asked `Usage`.

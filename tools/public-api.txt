@@ -498,6 +498,7 @@ pub struct coqui_db::Database
 impl coqui_db::Database
 pub fn coqui_db::Database::builder(coqui_db::location::Location) -> coqui_db::DatabaseBuilder
 pub fn coqui_db::Database::compact(&self) -> coqui_db::Result<()>
+pub fn coqui_db::Database::copy_to(&self, &std::path::Path) -> coqui_db::Result<()>
 pub fn coqui_db::Database::dialect(&self) -> coqui_db::Dialect
 pub fn coqui_db::Database::file_access(&self) -> core::option::Option<coqui_db::FileAccess>
 pub fn coqui_db::Database::listen(&self, &[&str]) -> coqui_db::Result<coqui_db::Listener>

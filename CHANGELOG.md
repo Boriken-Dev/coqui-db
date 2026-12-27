@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`InvalidLocation`) where a file was made through it. A file that is there keeps its permissions, and
   `Database::file_access` tells them (`FileAccess`). On Windows a file takes its folder's access list, as
   before.
+- `Database::copy_to(path)` copies a SQLite database to a new file while it is written to: whole, as one
+  moment had it, its owner's alone on Unix, holding up no writer and ending however busy they are. There
+  may be nothing at `path` (`Conflict`), and a copy that fails leaves nothing. PostgreSQL answers
+  `Unsupported`: use `pg_dump`.
 - Records: `Store::open_schemas` and `Store::with_schemas` open a store on several schemas at once. The
   open asks one question for all of them (their versions and digests in one statement), and a check,
   `Store::check` or a read-only open, asks the bookkeeping once for all, so the round trips of an open

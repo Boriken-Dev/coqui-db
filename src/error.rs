@@ -16,12 +16,14 @@ use crate::value::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// A unique or primary key constraint refused a row.
+    /// A unique or primary key constraint refused a row, or there is something at the path a copy
+    /// of a database was to be made at.
     Conflict,
     /// The database was busy or locked, a statement or lock wait ran out, or no pooled
     /// connection was free in time.
     TimedOut,
-    /// The role may not do what was asked, or the database was opened read-only.
+    /// The role may not do what was asked, the database was opened read-only, or a file or
+    /// folder may not be written that has to be.
     PermissionDenied,
     /// A server that cannot be reached for now: an unresolvable or unroutable name, a refused
     /// or dropped connection, a server still starting or full. Trying again may work.
@@ -32,7 +34,7 @@ pub enum ErrorKind {
     /// port, an unknown `sslmode`, a certificate file that does not exist.
     InvalidLocation,
     /// This build or this database does not do what was asked: a database whose cargo feature
-    /// is off, or `LISTEN` on SQLite.
+    /// is off, `LISTEN` on SQLite, or a copy to a file on PostgreSQL.
     Unsupported,
     /// The database holds a schema newer than this build knows.
     SchemaNewer,

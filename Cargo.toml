@@ -42,7 +42,7 @@ coqui-builder = { git = "https://github.com/Boriken-Dev/coqui-builder", rev = "c
 thiserror = { version = "2", default-features = false }
 # A database logs the settings that differ from their defaults, at debug.
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
-rusqlite = { version = "0.41", optional = true, default-features = false, features = ["bundled", "cache"] }
+rusqlite = { version = "0.41", optional = true, default-features = false, features = ["backup", "bundled", "cache"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "time", "sync"] }
 tokio-postgres = { version = "0.7.18", optional = true, default-features = false, features = ["runtime"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }

@@ -4,6 +4,8 @@
 
 //! SQLite through `rusqlite`: opening a file, running statements, and reading values back.
 
+mod copy;
+
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use core::time::Duration;

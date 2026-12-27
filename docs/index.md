@@ -35,6 +35,8 @@ cargo add coqui-db --features sqlite,postgres
   infers as `BOOL`, `INT2`, `INT4`, `INT8`, `FLOAT8`, `TEXT`, `VARCHAR` or `BYTEA`; one it infers as
   `box`, `jsonb`, `timestamptz` or `float4` fails at bind time, so cast in the SQL (`$1::text::jsonb`,
   `$2::float8::real`) and read such a column back with `::text`.
+- **Copies.** `Database::copy_to` copies a SQLite database to a new file while it is written to: whole, of
+  one moment, its owner's alone on Unix. On PostgreSQL use `pg_dump`.
 - **Settings.** `Settings` is plain data with defaults; `non_defaults()` lists what differs.
   `session_setting` is PostgreSQL's `SET` on each connection; SQLite's per-connection settings are
   `sqlite_pragma(name, value)`. `read_only(true)` opens a database that can only be read.

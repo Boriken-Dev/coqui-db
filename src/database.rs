@@ -7,6 +7,7 @@
 pub(crate) mod pool;
 
 use core::time::Duration;
+use std::path::Path;
 
 use coqui_builder::{Datum, NonDefault, Shown};
 
@@ -535,6 +536,45 @@ impl Database {
             Backend::Postgres(backend) => {
                 self.counters.statement();
                 backend.compact()
+            }
+        }
+    }
+
+    /// Copies the database to a new file at `path` while it is read and written, whole and as one
+    /// moment had it: what is committed after the copy began is not in it.
+    ///
+    /// SQLite's online backup copies it page by page inside one read transaction, on a connection
+    /// of its own, so the copy ends however busy the writers are, takes no slot of the pool (but
+    /// for a database in memory) and, with the write-ahead log a database is opened with, holds up
+    /// no writer; the log grows meanwhile, since it cannot be emptied past the copy's moment. In
+    /// another journal mode a writer waits until the copy is made.
+    ///
+    /// The copy is its owner's alone, whatever the settings: on Unix mode `0600` from the call
+    /// that makes the file, and given to the folder's owner when the superuser makes it in another
+    /// user's; on Windows it takes its folder's access list. It is written beside
+    /// `path`, under that name and `.<16 hex digits>.part`, and gets its name once it is whole. A
+    /// failure removes it; a process killed meanwhile leaves the `.part` file, or an empty file at
+    /// `path` when killed in the instant before the rename, never half a copy there.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` on PostgreSQL, whose `pg_dump` does this. `Conflict` when there is anything at
+    /// `path`, a link included, which is left as it is. `InvalidLocation` when its folder does not
+    /// exist, `PermissionDenied` when the folder may not be written, `TimedOut` for a lock held
+    /// longer than the busy timeout, and the database's own otherwise.
+    pub fn copy_to(&self, path: &Path) -> Result<()> {
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(backend) => {
+                self.counters.statement();
+                backend.copy_to(path)
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) => {
+                let _ = path;
+                Err(Error::unsupported(
+                    "a PostgreSQL database is not copied to a file here: use pg_dump",
+                ))
             }
         }
     }
