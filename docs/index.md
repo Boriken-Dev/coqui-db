@@ -81,6 +81,17 @@ cargo add coqui-db --features sqlite,postgres
   A store attaches further schemas
   and writes their tables and its own in one transaction, beside SQL of its own (`RecordTx::sql`);
   `retire` drops a schema's tables on purpose, refusing any that hold rows unless told.
+- **Vectors.** `Table::vector` keeps a list of numbers of one length as 32-bit floats, the same bytes on
+  both stores, and `RecordTx::nearest` answers the rows nearest a vector asked about by cosine distance,
+  among those any filter keeps: exact, the same to the last bit on both stores, and with no extension of
+  either. `nearest_as` answers named columns with the distance. Every row the filter keeps is read, so
+  the time grows with them: 100,000 vectors of 512 numbers took 440 ms on SQLite and about 730 ms on
+  PostgreSQL, and a tenth of them 33 and 70 ms, measured locally on two machines. The vector is in the
+  row, so on SQLite another scan of the table passes over it (307 ms against 16 ms for the same rows): a
+  table often read without its vectors keeps them in a table of their own, under the same key. SQLite
+  reads the file again for each search with its default 2 MB cache: there, `sqlite_pragma("mmap_size", …)`
+  over the file took the 440 ms to 30, and a `cache_size` of 1 GB to 54. Tables named and sized at run
+  time share one Rust type, each with a schema of its own that `Store::attach` adds and `retire` drops.
 - **Testing.** `tools/test-postgres.sh` starts a plaintext and a TLS-only PostgreSQL in containers;
   the tests that need one are ignored unless `COQUI_SQL_TEST_POSTGRES_URL` and
   `COQUI_SQL_TEST_POSTGRES_TLS_URL` name them, and fail when run without.

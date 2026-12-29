@@ -484,6 +484,7 @@ impl<T> Table<T> {
     pub fn text_index_where(self, column: &str, search: TextSearch, only: &Filter) -> Self;   // of the rows `only` answers
     pub fn bounds_index(self, bounds: Bounds<'_>) -> Self;         // a box of four real columns, for within and intersects
     pub fn hash_index(self, column: &str) -> Self;                 // equality on a value of any length
+    pub fn vector(self, column: &str, vector: Vector) -> Self;     // a list of numbers as a vector, for RecordTx::nearest; after flatten
     pub fn name(&self) -> &str;
     pub fn columns(&self) -> &[Column];
     pub fn key_columns(&self) -> impl Iterator<Item = &Column>;
@@ -491,8 +492,15 @@ impl<T> Table<T> {
 pub struct Column;   // Debug, Clone, PartialEq
 impl Column { pub fn name(&self) -> &str; pub fn kind(&self) -> ColumnKind; pub fn is_nullable(&self) -> bool;
               pub fn default(&self) -> Option<&guatiao::Value>; pub fn is_field(&self) -> bool;
-              pub fn is_assigned(&self) -> bool; }
-#[non_exhaustive] pub enum ColumnKind { Int, Real, Text, Bytes, Bool, Timestamp, Nested, TimeSpec }   // Copy, Eq, Hash
+              pub fn is_assigned(&self) -> bool; pub fn vector(&self) -> Option<Vector>; }
+#[non_exhaustive] pub enum ColumnKind { Int, Real, Text, Bytes, Bool, Timestamp, Nested, TimeSpec, Vector }   // Copy, Eq, Hash
+pub struct Vector;   // Debug, Clone, Copy, PartialEq, Eq, Hash
+impl Vector {
+    pub const LONGEST: usize = 65_536;                             // numbers: 256 KiB in every row
+    pub const fn new(length: usize, distance: Distance) -> Vector;
+    pub const fn length(&self) -> usize;  pub const fn distance(&self) -> Distance;
+}
+#[non_exhaustive] pub enum Distance { Cosine }   // Copy, Eq, Hash: 1 - cos, in 0..=2
 #[non_exhaustive] pub enum TextSearch { Words, Simple }   // Copy, Eq, Hash: pre-split words, or each store's free-text parser
 pub struct Bounds<'a> { pub min_x: &'a str, pub max_x: &'a str, pub min_y: &'a str, pub max_y: &'a str }   // column names; Copy, Eq
 pub struct Area { pub min_x: f64, pub max_x: f64, pub min_y: f64, pub max_y: f64 }   // edges included; Copy, PartialEq
@@ -591,6 +599,12 @@ impl Query {
     pub fn order(self, order: Order) -> Query;  pub fn limit(self, rows: u64) -> Query;  pub fn offset(self, rows: u64) -> Query;
     pub fn union(self, other: Query) -> Query;  pub fn intersect(self, other: Query) -> Query;  pub fn except(self, other: Query) -> Query;
 }
+pub struct Nearest;   // Debug, Clone, PartialEq; #[must_use]; the rows whose vector is nearest one
+impl Nearest {
+    pub fn to(column: &str, to: &[f32]) -> Nearest;
+    pub fn filter(self, filter: Filter) -> Nearest;   // and-ed with an earlier one; before the limit
+    pub fn limit(self, rows: u64) -> Nearest;         // required: 1 to 32,766 over the key's SQL columns
+}
 
 // with `sqlite` or `postgres`:
 pub struct Store;   // Debug
@@ -630,6 +644,9 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn count<T>(&mut self, table: &Table<T>, filter: &Filter) -> Result<u64>;
     pub fn select<R: Cells>(&mut self, query: &Query) -> Result<Vec<R>>;   // each row read into a tuple of cells
     pub fn rows<T: FromWalk>(&mut self, table: &Table<T>, query: &Query) -> Result<Vec<Stored<T>>>;   // whole rows, as find
+    pub fn nearest<T: FromWalk>(&mut self, table: &Table<T>, nearest: &Nearest) -> Result<Vec<Near<T>>>;   // nearest first
+    pub fn nearest_as<R: Cells>(&mut self, table: &dyn AnyTable, nearest: &Nearest, columns: &[&str])
+        -> Result<Vec<(R, f64)>>;   // named columns and the distance, no vector decoded
     pub fn count_of(&mut self, query: &Query) -> Result<u64>;
     pub fn exists(&mut self, query: &Query) -> Result<bool>;
     pub fn update_where<T>(&mut self, table: &Table<T>, filter: &Filter, set: &[(&str, Expr)]) -> Result<u64>;   // rows written
@@ -643,6 +660,7 @@ impl<'a> RecordTx<'a> {   // Debug
     pub fn notify(&mut self, channel: &str, payload: &str) -> Result<()>;   // delivered once, at commit; no record write
 }
 #[non_exhaustive] pub struct Stored<T> { pub key: Vec<Value>, pub revision: i64, pub row: T }   // Debug, Clone, PartialEq
+#[non_exhaustive] pub struct Near<T> { pub row: Stored<T>, pub distance: f64 }   // Debug, Clone, PartialEq
 pub trait Cell {}    // sealed: i64, f64, bool, String, Vec<u8>, guatiao Timestamp, Value, Option<C: Cell>
 pub trait Cells {}   // sealed: a tuple of 1 to 12 cells, or Vec<Value>: one Value per column of the query, any width
 #[non_exhaustive] pub struct Assigned { pub key: i64, pub revision: i64 }   // Debug, Clone, Copy, PartialEq, Eq
@@ -674,7 +692,7 @@ inside a flattened field that may be left out is refused at `build` unless the f
 
 On SQL: `Int` is `INTEGER`/`BIGINT`, the instant kinds are as below, `Real`
 `REAL`/`DOUBLE PRECISION`, `Text` `TEXT`/`TEXT COLLATE "C"` (bytewise on both), `Bytes` and
-`Nested` `BLOB`/`BYTEA`, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
+`Nested` `BLOB`/`BYTEA`, a `Vector` the same with a CHECK of its length, `Bool` `INTEGER`/`BOOLEAN`. SQLite tables are `STRICT`. Every table has a
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
 revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version
 and digest, by its name: "One question", below), `coqui_db_revisions` (a counter per table, the schema that owns the table, and the version of
@@ -1457,6 +1475,77 @@ The step runs in the migration's transaction, so on PostgreSQL the table stays u
 EXCLUSIVE (a dropped column, the index build) until it commits: readers and writers of it wait out
 the build, which grows with its rows.
 
+**Vectors and the nearest.** `vector(column, Vector::new(length, Distance::Cosine))` keeps a field that
+is a list of numbers (a schema `number`: `Vec<f32>`, `Vec<f64>`; not a list of integers) as a vector: its
+numbers as little-endian `f32`s, four bytes each, the same bytes on both stores, in a `BLOB`/`BYTEA` with
+`CHECK (length("v") = 4 * length)` (`octet_length` on PostgreSQL), the product written out. No extension is
+asked for, looked for or needed, and a database whose schemas declare no vector is as it was.
+
+- **What is kept.** Each number is rounded to the nearest `f32` and otherwise kept as given, never scaled;
+  what is read back is those bits. A write is refused (`InvalidData`, naming the table, the row's key and the
+  column, nothing written) for a list of another length, a number that is not finite as an `f32`, and, for
+  `Distance::Cosine`, a vector of zeros, which has no direction. A field that may be null or left out is a
+  column that may be empty.
+- **Refused at `build`** (`Usage`): a length of 0 or over `Vector::LONGEST` (either store keeps a longer
+  value; a row is written whole and its vector read whole for each distance), a field that is not a list of
+  numbers, a default that is no such vector, and a vector column in a key, an index, a unique, a text, bounds
+  or hash index, or flattened. A vector inside a struct is declared by its made name, after `flatten`.
+- **Never compared.** A filter, order, query or `update_where` naming one is `Usage`, nothing sent;
+  `is_null` and `not_null` work.
+- **`nearest`** answers the rows whose vector is nearest the one asked about, each a `Near` with its
+  distance, nearest first and, at one distance, in key order ascending (text by its bytes). It is exact:
+  the database applies the filter (any `Filter`, `in_query` included), every row left is read as its key and
+  its vector, one at a time and never held together, and the distance is computed in this crate, so both
+  stores and every platform answer the same bits. A second statement reads the rows answered, by key, in
+  the same transaction. A row whose vector is empty is near nothing. `Usage` before anything is sent for a
+  column that is not a vector, a vector asked about that the column would refuse, and no limit or one out
+  of range. A stored vector that is none, which only SQL writes, is `InvalidData` naming its row.
+- **`nearest_as::<R>(&table, &nearest, &["id", "title"])`** answers those columns read into `R` as `select`
+  reads them, with the distance; it decodes no vector, so prefer it when the row's is not needed.
+- In a write transaction on PostgreSQL, another's commit between the two statements shows: a row it changed
+  is answered as it then is, one it removed is left out. `hold` the table first, or ask in a `Store::read`,
+  which is one snapshot.
+- **Steps.** `add_column` adds one that may be empty. Making a stored list a vector, a vector a list, or
+  changing the length is a `copy` from the table as it was; a row that is no such vector refuses it, naming
+  the row, and every row stays. Without the copy the store is `SchemaLacking`, naming the table, the column
+  and both lengths; the bytes of a list are never read as numbers. An adopted table's column needs the CHECK
+  above, spelled so on SQLite, where the table must be `STRICT` too.
+
+Tables whose name and length are known only at run time share one Rust type, each with a schema of its own
+attached to the open store, so each is made, kept and dropped alone:
+
+```rust
+let name = format!("embeddings_{source}_{length}");
+let table = Table::new::<Passage>(&name).key(&["id"])
+    .vector("embedding", Vector::new(length, Distance::Cosine));
+store.attach(&RecordSchema::builder(&name, 1).table(&table).build()?)?;
+let near = store.read(|tx| tx.nearest(&table, &Nearest::to("embedding", &asked).limit(10)))?;
+// One no longer used, from a store that has not attached it:
+other.retire(&name, Retire::EvenWithRows)?;
+```
+
+What it costs, measured locally on two machines, so an order of size and no promise (100,000 rows of 512
+numbers, about 415 MB on SQLite). There is no index: the time grows with the rows the filter keeps.
+
+| | SQLite, Windows ARM64 | SQLite, Linux x86-64 | PostgreSQL 17, Linux x86-64 |
+| --- | --- | --- | --- |
+| the nearest of every row | 440 ms | 221 ms | 707 to 749 ms |
+| the same with a `cache_size` of 1 GB | 54 ms | 111 ms | |
+| the same with `mmap_size` over the file | 30 ms | 109 ms | |
+| the nearest of the 1 in 10 a filter keeps | 33 ms | | 67 to 72 ms |
+| a scan that reads no vector | 307 ms | 207 ms | 19 ms |
+| that scan, the vectors in a table of their own | 16 ms | 13 ms | |
+
+- **A wide row slows every other scan of its table** on SQLite, which passes over the vectors to reach the
+  next row: a table often read without its vectors keeps them in a table of their own, under the same key.
+  PostgreSQL moves a value out of a row of over about 2,000 bytes by itself; shorter vectors stay in it.
+- **SQLite's cache is 2 MB** unless set, so each search reads the file again, from the system's cache at
+  best. `sqlite_pragma("mmap_size", "1073741824")` (bytes) reads through a map of the file and
+  `sqlite_pragma("cache_size", "-1000000")` (KiB, negative) keeps up to that much in each connection of the
+  pool.
+- A filter an index serves leaves fewer vectors to read. On PostgreSQL a search is one statement, held to
+  `statement_timeout` (15 s by default) while its rows are read.
+
 Limits:
 
 - `copy` reads the whole source table into memory and inserts its rows one statement at a time; two
@@ -1616,7 +1705,8 @@ pub fn rows(db: &Database, table: &str, columns: &[&str]) -> Result<Vec<Row>>;  
 pub fn layout(db: &Database) -> Result<Layout>;
 #[non_exhaustive] pub struct Layout { pub tables: BTreeMap<String, TableLayout> }   // Debug, Clone, PartialEq, Eq, Default
 #[non_exhaustive] pub struct TableLayout { pub columns: Vec<ColumnLayout>, pub key: Vec<String>, pub indexes: Vec<IndexLayout> }
-#[non_exhaustive] pub struct ColumnLayout { pub name: String, pub kind: Option<records::ColumnKind>, pub nullable: bool }
+#[non_exhaustive] pub struct ColumnLayout { pub name: String, pub kind: Option<records::ColumnKind>, pub nullable: bool,
+                                            pub length: Option<usize> }   // the numbers of a vector
 #[non_exhaustive] pub struct IndexLayout { pub kind: IndexKind, pub columns: Vec<String> }   // Ord, Hash
 #[non_exhaustive] pub enum IndexKind { Plain, Unique, Text, Bounds, Hash }   // Copy, Ord, Hash
 ```
@@ -1637,7 +1727,8 @@ each as often as it is held and never by name. A store brought up by steps and o
 same declarations answer equal layouts on the same kind of database; an index made by hand shows.
 Kinds by type: an integer is `Int` (a `Bool` and a `TimeSpec`'s two parts on SQLite too) unless
 SQLite's range CHECK makes it a `Timestamp`, PostgreSQL's `bool` `Bool`, `timestamptz` `Timestamp`;
-a nested field is `Bytes`. A text index is of its column and a bounds index of its four, in `Bounds`
+a nested field is `Bytes`, and bytes held to a length by a vector's CHECK are a `Vector` of that `length`.
+A text index is of its column and a bounds index of its four, in `Bounds`
 order, on both stores; SQLite keeps a hash index as a B-tree, which reads as `Plain`. A partial index
 reads as the index of its columns.
 
@@ -1685,6 +1776,7 @@ user may create schemas) and `COQUI_SQL_TEST_POSTGRES_TLS_URL` (a TLS-only serve
   matches nothing.
 - A record field that is a struct, list or map is one bytes column: filter it with `is_null` only,
   and give it no index. `Table::flatten` makes a struct's fields columns of their own; a list or a
-  map whose keys are data stays one column.
+  map whose keys are data stays one column, but for a list of numbers of one length, which
+  `Table::vector` makes searchable by distance.
 - A driver's message may quote what the statement said (PostgreSQL's `invalid input syntax for type
   integer: "…"`); the crate never adds a parameter or a password to one.

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Records: `Table::vector(column, Vector::new(length, Distance::Cosine))` keeps a list of numbers as a vector
+  (`ColumnKind::Vector`): `f32`s in a column of bytes held to their length, the same on SQLite and PostgreSQL,
+  with no extension. A write refuses a list of another length, a number that is not finite as an `f32` and a
+  vector of zeros, naming the table, the key and the column. `Step::add_column` adds one and `Step::copy`
+  makes one of a stored list or changes its length; a table kept at another length is `SchemaLacking`, naming
+  both. A schema with no vector opens as before, its digest unchanged.
+- Records: `RecordTx::nearest` answers the rows whose vector is nearest one asked about (`Nearest::to`, with
+  any `Filter` and a required limit), each with its distance (`Near`), nearest first and ties in key order:
+  exact, and the same bits on every store and platform. The rows are read one at a time and never held
+  together. `RecordTx::nearest_as` answers named columns and the distance, decoding no vector.
+- `testing::ColumnLayout::length`: how many numbers a vector column holds.
 - `Settings::owner_only` and `DatabaseBuilder::owner_only`, on by default: a SQLite file the database
   makes is its owner's alone on Unix (mode `0600` from the call that makes it), and so are the `-wal`,
   `-shm` and `-journal` SQLite makes beside it, whatever the umask. Made by the superuser in another
