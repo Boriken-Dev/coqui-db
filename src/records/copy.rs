@@ -15,7 +15,7 @@ use super::row::{self, KeyGiven, Layout};
 use super::sql::{
     Catalog, REVISIONS, add_counter, columns, counters, create_indexes, create_table, held_uniques,
     index_name, keeps_microseconds, last_assigned, made_name, make_uniques, names, quote,
-    refuse_case_twin, run_given, unique_sql_columns,
+    refuse_case_twin, run_given, unique_sql_columns, vector_unlike,
 };
 use super::table::{Def, is_instant, nanoseconds_column};
 use crate::dialect::Dialect;
@@ -211,6 +211,9 @@ pub(super) fn copy(
 /// `TimeSpec` when its nanoseconds column is there, else a `Timestamp` when the database keeps
 /// microseconds (PostgreSQL's `timestamptz`, SQLite's INTEGER with this crate's range check),
 /// else one column of an earlier layout, an integer of nanoseconds or a real number of seconds.
+///
+/// Refuses (`SchemaLacking`) a vector column the database keeps as anything but vectors of the
+/// length `from` declares, and a nested one it keeps vectors in: neither reads as the other.
 fn stored_layouts(tx: &mut Transaction<'_>, from: &Def) -> Result<(Vec<Layout>, Vec<String>)> {
     let dialect = tx.dialect();
     let have = columns(tx, &from.name)?;
@@ -218,6 +221,18 @@ fn stored_layouts(tx: &mut Transaction<'_>, from: &Def) -> Result<(Vec<Layout>, 
     let mut fields = Vec::with_capacity(from.columns.len());
     for column in &from.columns {
         let name = column.name();
+        if let Some(unlike) = have
+            .get(&name.to_ascii_lowercase())
+            .and_then(|stored| vector_unlike(&from.name, column, stored))
+        {
+            return Err(Error::new(
+                ErrorKind::SchemaLacking,
+                format!(
+                    "a copy from table {} declares it otherwise: {unlike}",
+                    from.name
+                ),
+            ));
+        }
         let layout = if !is_instant(column.kind()) {
             Layout::One
         } else if have.contains_key(&nanoseconds_column(name).to_ascii_lowercase()) {

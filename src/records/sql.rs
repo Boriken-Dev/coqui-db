@@ -21,12 +21,13 @@ use super::schema::{RecordSchema, Step, StepKind};
 use super::table::{
     Column, ColumnKind, Def, Index, REVISION, is_instant, nanoseconds_column, sql_columns,
 };
+use super::vector::{NUMBER, Vector};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::lex::{Brackets, Skipped, skip};
 use crate::schema::parse::Made;
-use crate::transaction::Transaction;
+use crate::transaction::{Scanned, Transaction};
 use crate::value::{Row, Value};
 /// The table holding a digest of each index and view a record schema declared, by its name.
 pub(crate) const OBJECTS: &str = "coqui_db_objects";
@@ -36,6 +37,13 @@ pub(crate) trait Sql {
     fn dialect(&self) -> Dialect;
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64>;
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>>;
+    /// Runs a query and gives `visit` each row as it is read: see [`Transaction::scan`].
+    fn scan(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        visit: &mut dyn FnMut(&dyn Scanned) -> Result<()>,
+    ) -> Result<Result<()>>;
     /// The database's clock, in nanoseconds since 1970-01-01T00:00:00Z.
     fn now(&mut self) -> Result<i64>;
     fn require_write(&self, reason: &str) -> Result<()>;
@@ -59,6 +67,14 @@ impl Sql for Transaction<'_> {
     }
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
         Transaction::query(self, sql, params)
+    }
+    fn scan(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        visit: &mut dyn FnMut(&dyn Scanned) -> Result<()>,
+    ) -> Result<Result<()>> {
+        Transaction::scan(self, sql, params, visit)
     }
     fn now(&mut self) -> Result<i64> {
         Transaction::clock(self)
@@ -95,8 +111,8 @@ pub(super) fn sql_type(kind: ColumnKind, dialect: Dialect) -> &'static str {
         ColumnKind::Real => "REAL",
         ColumnKind::Text if postgres => "TEXT COLLATE \"C\"",
         ColumnKind::Text => "TEXT",
-        ColumnKind::Bytes | ColumnKind::Nested if postgres => "BYTEA",
-        ColumnKind::Bytes | ColumnKind::Nested => "BLOB",
+        ColumnKind::Bytes | ColumnKind::Nested | ColumnKind::Vector if postgres => "BYTEA",
+        ColumnKind::Bytes | ColumnKind::Nested | ColumnKind::Vector => "BLOB",
     }
 }
 
@@ -154,6 +170,21 @@ fn micros_check(name: &str) -> String {
     )
 }
 
+/// `CHECK (…)` holding the vector column `name` to the bytes of `vector`. It is also what tells
+/// a vector's column from any other of bytes, and its length, when a store opens.
+fn length_check(name: &str, vector: Vector, dialect: Dialect) -> String {
+    let start = match dialect {
+        Dialect::Postgres => format!("CHECK (octet_length({}) = ", quote(name)),
+        _ => length_check_start(name),
+    };
+    format!("{start}{})", vector.bytes())
+}
+
+/// How SQLite's statement of a table starts the CHECK of the length of the vector column `name`.
+pub(super) fn length_check_start(name: &str) -> String {
+    format!("CHECK (length({}) = ", quote(name))
+}
+
 /// The type of SQL column `part` (0 the column's own, 1 a `TimeSpec`'s nanoseconds) of `column`.
 pub(super) fn part_type(column: &Column, part: usize, dialect: Dialect) -> &'static str {
     if part == 1 {
@@ -172,7 +203,9 @@ fn part_check(column: &Column, part: usize, dialect: Dialect) -> String {
         (ColumnKind::Timestamp, _) if dialect == Dialect::Sqlite => {
             format!(" {}", micros_check(column.name()))
         }
-        _ => String::new(),
+        _ => column.vector().map_or_else(String::new, |vector| {
+            format!(" {}", length_check(column.name(), vector, dialect))
+        }),
     }
 }
 
@@ -1253,8 +1286,8 @@ pub(super) fn accepted(kind: ColumnKind, dialect: Dialect) -> &'static [&'static
         ColumnKind::Real => &["REAL"],
         ColumnKind::Text if postgres => &["text", "varchar"],
         ColumnKind::Text => &["TEXT"],
-        ColumnKind::Bytes | ColumnKind::Nested if postgres => &["bytea"],
-        ColumnKind::Bytes | ColumnKind::Nested => &["BLOB"],
+        ColumnKind::Bytes | ColumnKind::Nested | ColumnKind::Vector if postgres => &["bytea"],
+        ColumnKind::Bytes | ColumnKind::Nested | ColumnKind::Vector => &["BLOB"],
     }
 }
 
@@ -1771,10 +1804,42 @@ fn instant_unlike(
         .collect()
 }
 
+/// Why `stored` does not keep the vectors `column` of `table` declares, or keeps vectors where it
+/// declares another value, if so. Both are bytes: only the CHECK of the length tells a vector.
+pub(super) fn vector_unlike(table: &str, column: &Column, stored: &StoredColumn) -> Option<String> {
+    let name = column.name();
+    let held = |bytes: usize| match bytes % NUMBER {
+        0 => format!("vectors of {} numbers", bytes / NUMBER),
+        _ => format!("values of {bytes} bytes"),
+    };
+    match (column.vector(), stored.length) {
+        (Some(vector), Some(bytes)) if bytes == vector.bytes() => None,
+        (Some(vector), Some(bytes)) => Some(format!(
+            "column {name} of table {table} holds {}, where vectors of {} numbers are declared (a \
+             copy converts it)",
+            held(bytes),
+            vector.length()
+        )),
+        (Some(vector), None) => Some(format!(
+            "column {name} of table {table} holds bytes without this crate's length check, which \
+             may be a list in its wire encoding, where vectors of {} numbers are declared (a copy \
+             converts it)",
+            vector.length()
+        )),
+        (None, Some(bytes)) if column.kind() == ColumnKind::Nested => Some(format!(
+            "column {name} of table {table} holds {}, where a nested value is declared (a copy \
+             converts it)",
+            held(bytes)
+        )),
+        (None, _) => None,
+    }
+}
+
 /// Refuses a database that lacks a table, column or index the schema declares, or keeps a
 /// column otherwise than declared: of another type, collation or nullability, or an instant in
-/// an earlier layout or as the other kind; on SQLite, a table holding an instant column must be
-/// `STRICT`. `held` is what the database holds of the schema's tables; nothing is asked of it.
+/// an earlier layout or as the other kind, or a vector of another length; on SQLite, a table
+/// holding an instant or vector column must be `STRICT`. `held` is what the database holds of the
+/// schema's tables; nothing is asked of it.
 fn check_present(schema: &RecordSchema, dialect: Dialect, held: &Held) -> Result<()> {
     let mut lacking = Vec::new();
     for def in &schema.tables {
@@ -1792,29 +1857,32 @@ fn check_present(schema: &RecordSchema, dialect: Dialect, held: &Held) -> Result
             }
             match have.get(&column.name().to_ascii_lowercase()) {
                 None => lacking.push(format!("column {} of table {}", column.name(), def.name)),
-                Some(stored) => lacking.extend(unlike(
-                    dialect,
-                    &def.name,
-                    column.name(),
-                    column.kind(),
-                    column.is_nullable(),
-                    def.is_key(index),
-                    stored,
-                )),
+                Some(stored) => lacking.extend(
+                    unlike(
+                        dialect,
+                        &def.name,
+                        column.name(),
+                        column.kind(),
+                        column.is_nullable(),
+                        def.is_key(index),
+                        stored,
+                    )
+                    .or_else(|| vector_unlike(&def.name, column, stored)),
+                ),
             }
         }
-        let instants: Vec<&str> = def
+        let typed: Vec<&str> = def
             .columns
             .iter()
-            .filter(|column| is_instant(column.kind()))
+            .filter(|column| is_instant(column.kind()) || column.vector().is_some())
             .map(Column::name)
             .collect();
-        if dialect == Dialect::Sqlite && !instants.is_empty() && !held.is_strict(&def.name) {
+        if dialect == Dialect::Sqlite && !typed.is_empty() && !held.is_strict(&def.name) {
             lacking.push(format!(
-                "table {} is not STRICT, which its instant columns ({}) need: SQL could write a \
-                 real number there",
+                "table {} is not STRICT, which its instant and vector columns ({}) need: SQL could \
+                 write a value of another type there",
                 def.name,
-                instants.join(", ")
+                typed.join(", ")
             ));
         }
         if let Some(name) = unassigned(def, dialect, held, have) {

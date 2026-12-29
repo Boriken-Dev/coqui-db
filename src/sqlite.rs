@@ -340,6 +340,43 @@ pub(crate) fn query(
     rows_of(&mut statement, params)
 }
 
+#[cfg(feature = "records")]
+impl crate::transaction::Scanned for rusqlite::Row<'_> {
+    fn bytes(&self, index: usize) -> Option<&[u8]> {
+        match self.get_ref(index) {
+            Ok(rusqlite::types::ValueRef::Blob(bytes)) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn value(&self, index: usize) -> Result<Value> {
+        self.get_ref(index).map(value).map_err(error)
+    }
+}
+
+/// One query, each row given to `visit` as SQLite steps to it: `visit`'s failure, the inner
+/// result, ends it.
+#[cfg(feature = "records")]
+pub(crate) fn scan(
+    transaction: &rusqlite::Transaction<'_>,
+    sql: &str,
+    params: &[Value],
+    visit: &mut dyn FnMut(&dyn crate::transaction::Scanned) -> Result<()>,
+) -> Result<Result<()>> {
+    let mut statement = transaction
+        .prepare_cached(&parameters(sql))
+        .map_err(error)?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(params))
+        .map_err(error)?;
+    while let Some(row) = rows.next().map_err(error)? {
+        if let Err(refused) = visit(row) {
+            return Ok(Err(refused));
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// One statement that writes nothing, its column names and its rows. A statement that would
 /// change the database, or a second one, is `Usage`.
 pub(crate) fn answer(

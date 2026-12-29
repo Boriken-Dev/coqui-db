@@ -211,9 +211,9 @@ impl Order {
         for key in &self.keys {
             match &key.by {
                 By::Column(column) => {
-                    if column_kind(def, column)? == ColumnKind::Nested {
+                    if let Some(what) = column_kind(def, column)?.whole() {
                         return Err(Error::usage(format!(
-                            "table {}: nested column {column} has no order",
+                            "table {}: {what} column {column} has no order",
                             def.name
                         )));
                     }
@@ -253,9 +253,9 @@ impl Order {
         let mut keys = Vec::with_capacity(self.keys.len() + def.key.len());
         let mut add = |column: &str, descending: bool| -> Result<()> {
             let kind = column_kind(def, column)?;
-            if kind == ColumnKind::Nested {
+            if let Some(what) = kind.whole() {
                 return Err(Error::usage(format!(
-                    "table {}: nested column {column} has no order",
+                    "table {}: {what} column {column} has no order",
                     def.name
                 )));
             }

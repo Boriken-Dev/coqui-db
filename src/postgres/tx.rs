@@ -134,6 +134,34 @@ impl<'a> Tx<'a> {
         .collect()
     }
 
+    /// One query, each row given to `visit` as it arrives: `visit`'s failure, the inner result,
+    /// ends it, and the connection passes over what is left. The driver reads no further ahead
+    /// than its own buffer, so the server waits for `visit`.
+    #[cfg(feature = "records")]
+    pub(crate) fn scan(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        visit: &mut dyn FnMut(&dyn crate::transaction::Scanned) -> Result<()>,
+    ) -> Result<Result<()>> {
+        use futures_core::Stream as _;
+        let typed = inferred(params);
+        let rows = match self {
+            Self::Open(open) => run!(open, error, |client| client
+                .query_typed_raw(sql, typed.iter().cloned())),
+            Self::Lone(client) => {
+                block_on(client.query_typed_raw(sql, typed.iter().cloned())).map_err(error)
+            }
+        }?;
+        let mut rows = core::pin::pin!(rows);
+        while let Some(row) = block_on(core::future::poll_fn(|cx| rows.as_mut().poll_next(cx))) {
+            if let Err(refused) = visit(&row.map_err(error)?) {
+                return Ok(Err(refused));
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// The rows of one statement in one round trip, a failure mapped by `failed`.
     fn rows(
         &mut self,

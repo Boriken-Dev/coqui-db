@@ -13,7 +13,7 @@ use super::sql::Sql;
 use super::table::Def;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
-use crate::transaction::Transaction;
+use crate::transaction::{Scanned, Transaction};
 use crate::value::{Row, Value};
 
 /// A transaction that notes a statement the database failed for contention.
@@ -44,6 +44,15 @@ impl Sql for Watched<'_> {
     }
     fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
         let result = self.sql.query(sql, params);
+        self.note(result)
+    }
+    fn scan(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        visit: &mut dyn FnMut(&dyn Scanned) -> Result<()>,
+    ) -> Result<Result<()>> {
+        let result = self.sql.scan(sql, params, visit);
         self.note(result)
     }
     fn now(&mut self) -> Result<i64> {
@@ -194,15 +203,31 @@ impl<'a> Exec<'a> {
         Ok(self.statement(statement)?.rows)
     }
 
-    /// Runs one statement, its parameters filled.
-    pub(crate) fn statement(&mut self, statement: &Statement) -> Result<Answer> {
+    /// The values of `statement`'s parameters.
+    fn values(&mut self, statement: &Statement) -> Result<Vec<Value>> {
         let Self { sql, state, .. } = self;
         let mut now = || sql.now();
-        let values = statement
+        statement
             .params
             .iter()
             .map(|param| param.fill(&mut now, state))
-            .collect::<Result<Vec<Value>>>()?;
+            .collect()
+    }
+
+    /// Runs one query, its parameters filled, and gives `visit` each row as it is read; `visit`'s
+    /// failure ends it.
+    pub(crate) fn scan(
+        &mut self,
+        statement: &Statement,
+        visit: &mut dyn FnMut(&dyn Scanned) -> Result<()>,
+    ) -> Result<()> {
+        let values = self.values(statement)?;
+        self.sql.scan(&statement.sql, &values, visit)?
+    }
+
+    /// Runs one statement, its parameters filled.
+    pub(crate) fn statement(&mut self, statement: &Statement) -> Result<Answer> {
+        let values = self.values(statement)?;
         if statement.rows {
             let rows = self.sql.query(&statement.sql, &values)?;
             let changed = u64::try_from(rows.len()).unwrap_or(u64::MAX);

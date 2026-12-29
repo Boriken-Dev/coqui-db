@@ -14,7 +14,7 @@ use core::convert::Infallible;
 use core::marker::PhantomData;
 
 use guatiao::value::visit::{
-    Build, FromWalk, ListVisitor, MapVisitor, MapWalker, Seed, Visitor, Walk, Walker,
+    Build, FromWalk, ListVisitor, ListWalker, MapVisitor, MapWalker, Seed, Visitor, Walk, Walker,
 };
 use guatiao::value::wire::{self, Decoder};
 use guatiao::{MapError, Timestamp, ValueError};
@@ -22,6 +22,7 @@ use guatiao::{MapError, Timestamp, ValueError};
 use super::flat::Slot;
 use super::instant::{self, INSTANTS};
 use super::table::{Column, ColumnKind, Def};
+use super::vector::{self, NUMBER, Vector};
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -97,6 +98,7 @@ pub(crate) fn encode<T: Walk + ?Sized>(
     let mut state = State {
         cells: vec![None; def.columns.len()],
         groups: vec![Presence::Absent; def.groups.len()],
+        refused: None,
     };
     row.walk(Record {
         def,
@@ -104,7 +106,11 @@ pub(crate) fn encode<T: Walk + ?Sized>(
     })
     .and_then(|()| settle(def, &mut state))
     .map_err(|refusal| refusal.into_error(def))?;
-    let State { mut cells, groups } = state;
+    let State {
+        mut cells,
+        groups,
+        refused,
+    } = state;
     let outside: Vec<usize> = def
         .key
         .iter()
@@ -247,7 +253,13 @@ pub(crate) fn encode<T: Walk + ?Sized>(
             }
         }
     }
-    Ok(out)
+    match refused {
+        None => Ok(out),
+        Some(reason) if matches!(key, KeyGiven::Assigned) => {
+            Err(Error::invalid_data(format!("table {}: {reason}", def.name)))
+        }
+        Some(reason) => Err(row_refused(def, &out, reason)),
+    }
 }
 
 /// The record `cells`, one per column of `def` as [`from_stored`] reads them, as a `T`. An empty
@@ -274,7 +286,36 @@ pub(crate) fn decode<T: FromWalk>(def: &Def, cells: &[Value]) -> Result<T> {
 /// `InvalidData` for the stored row `cells` of `def`, naming the table and the row by its key
 /// (as [`shown_key`] shows it) before `reason`, and carrying the whole key.
 fn row_refused(def: &Def, cells: &[Value], reason: impl core::fmt::Display) -> Error {
-    let key = key_of(def, cells);
+    keyed_refused(def, key_of(def, cells), reason)
+}
+
+/// As [`row_refused`], for the row of `def` whose key's SQL columns hold `stored`, in order, as
+/// a query reads them.
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(crate) fn stored_refused(
+    def: &Def,
+    stored: Vec<Value>,
+    reason: impl core::fmt::Display,
+) -> Error {
+    let mut stored = stored.into_iter();
+    let mut next = || stored.next().unwrap_or(Value::Null);
+    let key = def
+        .key
+        .iter()
+        .map(|index| {
+            let column = &def.columns[*index];
+            match column.kind() {
+                ColumnKind::TimeSpec => instant_of_timespec(column.name(), next(), next()),
+                ColumnKind::Timestamp => instant_of_micros(column.name(), next()),
+                _ => Ok(next()),
+            }
+            .unwrap_or(Value::Null)
+        })
+        .collect();
+    keyed_refused(def, key, reason)
+}
+
+fn keyed_refused(def: &Def, key: Vec<Value>, reason: impl core::fmt::Display) -> Error {
     Error::invalid_data(format!(
         "table {}, row keyed {}: {reason}",
         def.name,
@@ -313,6 +354,15 @@ pub(crate) fn default_cell(def: &Def, index: usize) -> Result<Value> {
     }
 }
 
+/// Why column `index`'s default is no value of it, if it has one that is not.
+pub(crate) fn default_refused(def: &Def, index: usize) -> Option<String> {
+    let refused = cell_of(def, index, def.columns[index].default()?).err()?;
+    Some(match refused {
+        Refusal::Value(error) => error.to_string(),
+        Refusal::Field(reason) | Refusal::Vector(reason) => reason,
+    })
+}
+
 /// The key of a row, `cells` in column order.
 pub(crate) fn key_of(def: &Def, cells: &[Value]) -> Vec<Value> {
     def.key.iter().map(|index| cells[*index].clone()).collect()
@@ -327,6 +377,7 @@ fn kind_name(kind: ColumnKind) -> &'static str {
         ColumnKind::Bool => "true or false",
         ColumnKind::Timestamp | ColumnKind::TimeSpec => "an RFC 3339 date-time",
         ColumnKind::Nested => "a value",
+        ColumnKind::Vector => "a list of numbers",
     }
 }
 
@@ -519,6 +570,8 @@ fn instant_of_single(name: &str, value: Value) -> core::result::Result<Value, St
 enum Refusal {
     Value(ValueError),
     Field(String),
+    /// What a vector column does not take: said once the row's key is known.
+    Vector(String),
 }
 
 impl From<ValueError> for Refusal {
@@ -534,7 +587,9 @@ impl Refusal {
                 "table {}: the record could not be written: {error}",
                 def.name
             )),
-            Self::Field(reason) => Error::invalid_data(format!("table {}: {reason}", def.name)),
+            Self::Field(reason) | Self::Vector(reason) => {
+                Error::invalid_data(format!("table {}: {reason}", def.name))
+            }
         }
     }
 }
@@ -573,6 +628,8 @@ impl<O> MapVisitor for Never<O> {
 struct State {
     cells: Vec<Option<Value>>,
     groups: Vec<Presence>,
+    /// Why a vector column does not take its field, the first of them.
+    refused: Option<String>,
 }
 
 /// Whether a record holds a flattened field.
@@ -746,7 +803,13 @@ impl MapVisitor for Fields<'_, '_> {
                         self.def.columns[index].name()
                     )));
                 }
-                self.state.cells[index] = cell_of(self.def, index, value)?;
+                self.state.cells[index] = match cell_of(self.def, index, value) {
+                    Err(Refusal::Vector(reason)) => {
+                        self.state.refused.get_or_insert(reason);
+                        Some(Value::Null)
+                    }
+                    cell => cell?,
+                };
                 Ok(())
             }
             Some(Slot::Group(group)) => {
@@ -792,6 +855,9 @@ fn cell_of<W: Walk + ?Sized>(
         }
         return Ok(Some(Value::Bytes(bytes)));
     }
+    if let Some(vector) = column.vector() {
+        return vector_cell(column, vector, value);
+    }
     let scalar = value.walk(ScalarOf)?;
     let refused = |what: &str| {
         Refusal::Field(format!(
@@ -827,6 +893,122 @@ fn cell_of<W: Walk + ?Sized>(
         (_, other) => return Err(refused(other.what())),
     };
     Ok(Some(cell))
+}
+
+/// The bytes of the vector column `column` for a field's `value`; `None` when it is absent.
+fn vector_cell<W: Walk + ?Sized>(
+    column: &Column,
+    vector: Vector,
+    value: &W,
+) -> core::result::Result<Option<Value>, Refusal> {
+    let refused = |reason: String| Refusal::Vector(format!("column {} {reason}", column.name()));
+    match value.walk(NumbersOf)? {
+        Listed::Numbers(numbers, None) => match vector.refuses(&numbers) {
+            None => Ok(Some(Value::Bytes(vector::to_bytes(&numbers)))),
+            Some(reason) => Err(refused(reason)),
+        },
+        Listed::Numbers(_, Some(reason)) => Err(refused(reason)),
+        Listed::Other(Scalar::Absent) => Ok(None),
+        Listed::Other(Scalar::Null) if column.is_nullable() => Ok(Some(Value::Null)),
+        Listed::Other(Scalar::Null) => Err(Refusal::Field(format!(
+            "field {} is null and its column may not be empty",
+            column.name()
+        ))),
+        Listed::Other(other) => Err(refused(format!(
+            "is {} where a list of {} numbers was needed",
+            other.what(),
+            vector.length()
+        ))),
+    }
+}
+
+/// A field's value as a list of numbers, or what it is instead.
+enum Listed {
+    /// The numbers, and why one of them is none an `f32` keeps.
+    Numbers(Vec<f32>, Option<String>),
+    Other(Scalar),
+}
+
+/// Reads a field as [`Listed`]. A list that no vector is made of is still read to its end, so
+/// the rest of the row, its key among it, can be told.
+struct NumbersOf;
+
+impl Visitor for NumbersOf {
+    type Ok = Listed;
+    type Error = Refusal;
+    type List = Numbers;
+    type Map = Skipped<Listed>;
+
+    fn absent(self) -> core::result::Result<Listed, Refusal> {
+        Ok(Listed::Other(Scalar::Absent))
+    }
+    fn null(self) -> core::result::Result<Listed, Refusal> {
+        Ok(Listed::Other(Scalar::Null))
+    }
+    fn bool(self, value: bool) -> core::result::Result<Listed, Refusal> {
+        Ok(Listed::Other(Scalar::Bool(value)))
+    }
+    fn number(self, _: &str) -> core::result::Result<Listed, Refusal> {
+        Ok(Listed::Other(Scalar::Container("a number")))
+    }
+    fn string(self, _: &str) -> core::result::Result<Listed, Refusal> {
+        Ok(Listed::Other(Scalar::Container("text")))
+    }
+    fn bytes(self, _: &[u8]) -> core::result::Result<Listed, Refusal> {
+        Ok(Listed::Other(Scalar::Container("bytes")))
+    }
+    fn list(self, length: Option<usize>) -> core::result::Result<Numbers, Refusal> {
+        Ok(Numbers {
+            numbers: Vec::with_capacity(length.unwrap_or(0).min(Vector::LONGEST)),
+            refused: None,
+        })
+    }
+    fn map(self, _: Option<usize>) -> core::result::Result<Skipped<Listed>, Refusal> {
+        Ok(Skipped(
+            Listed::Other(Scalar::Container("a map")),
+            PhantomData,
+        ))
+    }
+}
+
+/// The numbers of a list, each the `f32` nearest the number as it is written: a list of `f32`s,
+/// of `f64`s and of values read at run time keep the same bits.
+struct Numbers {
+    numbers: Vec<f32>,
+    refused: Option<String>,
+}
+
+impl ListVisitor for Numbers {
+    type Ok = Listed;
+    type Error = Refusal;
+
+    fn item<W: Walk + ?Sized>(&mut self, item: &W) -> core::result::Result<(), Refusal> {
+        let at = self.numbers.len();
+        let read = match item.walk(ScalarOf) {
+            Ok(Scalar::Number(text)) => match text.parse::<f32>() {
+                Ok(number) if number.is_finite() => Ok(number),
+                _ => Err(format!("holds a number no finite 32-bit float is, at {at}")),
+            },
+            Ok(other) => Err(format!(
+                "holds {} where a number was needed, at {at}",
+                other.what()
+            )),
+            // The one value a number's walk refuses is one that is not finite.
+            Err(_) => Err(format!("holds a number that is not finite, at {at}")),
+        };
+        self.numbers.push(match read {
+            Ok(number) => number,
+            Err(reason) => {
+                self.refused.get_or_insert(reason);
+                0.0
+            }
+        });
+        Ok(())
+    }
+
+    fn end(self) -> core::result::Result<Listed, Refusal> {
+        Ok(Listed::Numbers(self.numbers, self.refused))
+    }
 }
 
 /// A field's value when it is not a container.
@@ -891,7 +1073,7 @@ impl Visitor for ScalarOf {
 
 /// A container a column of one value cannot hold: its elements are passed over, and what it
 /// was is answered so the refusal can name it.
-struct Skipped<O>(Scalar, PhantomData<O>);
+struct Skipped<O>(O, PhantomData<O>);
 
 impl ListVisitor for Skipped<Scalar> {
     type Ok = Scalar;
@@ -906,15 +1088,15 @@ impl ListVisitor for Skipped<Scalar> {
     }
 }
 
-impl MapVisitor for Skipped<Scalar> {
-    type Ok = Scalar;
+impl<O> MapVisitor for Skipped<O> {
+    type Ok = O;
     type Error = Refusal;
 
     fn entry<W: Walk + ?Sized>(&mut self, _: &str, _: &W) -> core::result::Result<(), Refusal> {
         Ok(())
     }
 
-    fn end(self) -> core::result::Result<Scalar, Refusal> {
+    fn end(self) -> core::result::Result<O, Refusal> {
         Ok(self.0)
     }
 }
@@ -1059,6 +1241,16 @@ impl MapWalker for StoredFields<'_> {
             (ColumnKind::Timestamp | ColumnKind::TimeSpec, Value::Text(at)) => {
                 seed.read(Cell::Text(at))
             }
+            (ColumnKind::Vector, Value::Bytes(bytes)) => {
+                let numbers = column
+                    .vector()
+                    .ok_or_else(|| "has no length declared".to_owned())
+                    .and_then(|vector| vector::from_bytes(bytes, vector));
+                match numbers {
+                    Ok(numbers) => seed.read(Cell::Vector(numbers)),
+                    Err(reason) => Err(self.fail(format!("column {name} {reason}"))),
+                }
+            }
             _ => Err(self.fail(format!(
                 "column {name} holds a value of another kind than {}",
                 kind_name(column.kind())
@@ -1079,6 +1271,23 @@ enum Cell<'a> {
     Text(&'a str),
     Bytes(&'a [u8]),
     Bool(bool),
+    Vector(&'a [[u8; NUMBER]]),
+}
+
+/// The numbers of a stored vector, one after another.
+struct StoredNumbers<'a>(core::slice::Iter<'a, [u8; NUMBER]>);
+
+impl ListWalker for StoredNumbers<'_> {
+    fn len_hint(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+
+    fn next_seed<S: Seed>(&mut self, seed: S) -> core::result::Result<Option<S::Out>, MapError> {
+        self.0
+            .next()
+            .map(|number| seed.read(Cell::Real(f64::from(vector::read(*number)))))
+            .transpose()
+    }
 }
 
 impl Walker for Cell<'_> {
@@ -1089,6 +1298,7 @@ impl Walker for Cell<'_> {
             Self::Text(text) => build.string(text),
             Self::Bytes(bytes) => build.bytes(bytes),
             Self::Bool(value) => build.bool(value),
+            Self::Vector(numbers) => build.list(StoredNumbers(numbers.iter())),
         }
     }
 }

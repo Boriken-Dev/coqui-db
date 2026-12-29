@@ -17,12 +17,14 @@ mod filter;
 mod flat;
 mod group;
 mod instant;
+mod nearest;
 mod order;
 mod plan;
 mod query;
 mod row;
 mod schema;
 mod table;
+mod vector;
 mod words;
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -46,6 +48,8 @@ mod render;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod retire;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod scan;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod select;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 mod sql;
@@ -54,6 +58,8 @@ mod store;
 
 #[cfg(feature = "testing")]
 pub(crate) use derived::sqlite_indexed;
+#[cfg(feature = "testing")]
+pub(crate) use held::vector_lengths;
 #[cfg(feature = "testing")]
 pub(crate) use sql::keeps_microseconds;
 
@@ -66,12 +72,16 @@ pub use filter::Filter;
 pub use instant::floor_microseconds;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use leases::{LeaseRecord, Leases};
+pub use nearest::Nearest;
 pub use order::Order;
 pub use query::Query;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use retire::{Retire, Retired};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub use scan::Near;
 pub use schema::{RecordSchema, RecordSchemaBuilder, Step};
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use store::{AnyTable, Assigned, RecordTx, Store, Stored};
 pub use table::{Area, Bounds, Column, ColumnKind, REVISION, Table, TextSearch};
+pub use vector::{Distance, Vector};
 pub use words::Words;

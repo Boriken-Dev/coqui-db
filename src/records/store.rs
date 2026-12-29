@@ -13,12 +13,14 @@ use super::claims::ClaimParts;
 use super::exec::{Exec, key_conflict, unique_conflict};
 use super::expr::{Expr, check_set};
 use super::filter::Filter;
+use super::nearest::Nearest;
 use super::order::Order;
 use super::plan::{Param, Plan, PlanStep, Statement, no_counter};
-use super::query::{Body, Query};
+use super::query::{Body, Query, column_outputs};
 use super::render::{self, OnConflict};
 use super::retire::{self, Retire, Retired};
 use super::row::{self, KeyGiven};
+use super::scan::{self, Near};
 use super::schema::RecordSchema;
 use super::select;
 use super::sql::{self, Sql};
@@ -561,6 +563,95 @@ impl<'a> RecordTx<'a> {
         self.known_query(query)?;
         let rows = self.answer(select::rows(def, query, select, self.exec.dialect()))?;
         stored_rows(def, rows)
+    }
+
+    /// The rows of `table` whose vector is nearest the one `nearest` asks about, each with its
+    /// distance: the nearest first, rows at one distance in key order, text by its bytes. The
+    /// answer is exact and the same on every store, the distance to its last bit.
+    ///
+    /// Every row the filter keeps is read as its key and its vector, one at a time, and compared
+    /// here, so the time grows with those rows and the memory only with the limit; a second
+    /// statement then reads the rows answered whole. In a [`Store::read`] both see one snapshot.
+    /// In a write transaction on PostgreSQL, a row another transaction commits a change to between
+    /// the two is answered as it then is and one it removes is left out, unless
+    /// [`hold`](Self::hold) took the table first.
+    ///
+    /// ```no_run
+    /// # use coqui_db::records::{Filter, Nearest, RecordTx, Table};
+    /// # fn run(tx: &mut RecordTx<'_>, items: &Table, asked: &[f32]) -> coqui_db::Result<()> {
+    /// let nearest = Nearest::to("embedding", asked)
+    ///     .filter(Filter::eq("kind", "note"))
+    ///     .limit(10);
+    /// for near in tx.nearest(items, &nearest)? {
+    ///     println!("{:?} at {}", near.row.key, near.distance);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `Usage`, before anything is sent, for a question [`Nearest`] refuses or a filter the store
+    /// cannot run; `InvalidData`, naming the row, for a stored vector the column would not take,
+    /// which only SQL writes, and for a row that does not read as `T`.
+    pub fn nearest<T: FromWalk>(
+        &mut self,
+        table: &Table<T>,
+        nearest: &Nearest,
+    ) -> Result<Vec<Near<T>>> {
+        let def = self.def(table)?;
+        let read = render::select_list(def, self.exec.dialect());
+        self.near(def, nearest, &read)?
+            .into_iter()
+            .map(|(row, distance)| {
+                Ok(Near {
+                    row: stored_row(def, row)?,
+                    distance,
+                })
+            })
+            .collect()
+    }
+
+    /// As [`nearest`](Self::nearest), each row answered as its `columns` read into `R`, a tuple
+    /// with a [`Cell`](super::Cell) per column as [`select`](Self::select) reads them, and its
+    /// distance: `tx.nearest_as::<(String,)>(&items, &nearest, &["name"])`. No vector is read
+    /// into a record, so this costs less than whole rows. `columns` may name
+    /// [`REVISION`](super::REVISION).
+    ///
+    /// # Errors
+    ///
+    /// As [`nearest`](Self::nearest), and `Usage` for no column, one named twice, a nested or
+    /// vector column, and a cell that does not take its column.
+    pub fn nearest_as<R: Cells>(
+        &mut self,
+        table: &dyn AnyTable,
+        nearest: &Nearest,
+        columns: &[&str],
+    ) -> Result<Vec<(R, f64)>> {
+        let name = table.declared_name(self.exec.schemas)?;
+        let def = self
+            .exec
+            .schemas
+            .iter()
+            .find_map(|schema| schema.def(&name))
+            .ok_or_else(|| Error::usage(format!("table {name} is in no schema of the store")))?;
+        let outputs = column_outputs(def, columns.iter().map(|&name| name.to_owned()).collect())?;
+        cell::fits::<R>(&outputs)?;
+        let read = select::decoded(def, &outputs, self.exec.dialect());
+        let (rows, distances): (Vec<Row>, Vec<f64>) =
+            self.near(def, nearest, &read)?.into_iter().unzip();
+        Ok(cell::decode(&outputs, rows)?
+            .into_iter()
+            .zip(distances)
+            .collect())
+    }
+
+    /// What `read` reads of each row nearest what `nearest` asks of `def`, and its distance.
+    fn near(&mut self, def: &Def, nearest: &Nearest, read: &str) -> Result<Vec<(Row, f64)>> {
+        let (column, limit) = nearest.check(def)?;
+        self.known_filter(def, &nearest.filter)?;
+        let found = scan::exact(&mut self.exec, def, nearest, column, limit)?;
+        scan::whole(&mut self.exec, def, found, read)
     }
 
     /// How many rows `query` answers.
@@ -1516,8 +1607,8 @@ fn settable(def: &Def, name: &str) -> Result<usize> {
     if def.is_key(index) {
         return refused("is part of the key: put writes a row of another key");
     }
-    if def.columns[index].kind() == ColumnKind::Nested {
-        return refused("is nested: put rewrites it");
+    if let Some(what) = def.columns[index].kind().whole() {
+        return refused(&format!("is {what}: put rewrites it"));
     }
     Ok(index)
 }
@@ -1549,14 +1640,14 @@ fn split(def: &Def, row: Row) -> Result<(Vec<Value>, i64)> {
 }
 
 fn stored_rows<T: FromWalk>(def: &Def, rows: Vec<Row>) -> Result<Vec<Stored<T>>> {
-    rows.into_iter()
-        .map(|stored| {
-            let (cells, revision) = split(def, stored)?;
-            Ok(Stored {
-                key: row::key_of(def, &cells),
-                revision,
-                row: row::decode(def, &cells)?,
-            })
-        })
-        .collect()
+    rows.into_iter().map(|row| stored_row(def, row)).collect()
+}
+
+fn stored_row<T: FromWalk>(def: &Def, row: Row) -> Result<Stored<T>> {
+    let (cells, revision) = split(def, row)?;
+    Ok(Stored {
+        key: row::key_of(def, &cells),
+        revision,
+        row: row::decode(def, &cells)?,
+    })
 }

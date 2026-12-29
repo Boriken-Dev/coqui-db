@@ -49,8 +49,11 @@ pub struct ColumnLayout {
     /// makes a column of. Several kinds share a type, so the answer is the kind the type
     /// stands for: on SQLite an integer is [`ColumnKind::Int`] (a `Bool` and a `TimeSpec`'s
     /// two parts too) unless it is a `Timestamp`'s, held by the range CHECK the store gives
-    /// one; a nested field is [`ColumnKind::Bytes`] on both stores.
+    /// one; a nested field is [`ColumnKind::Bytes`] on both stores, and a column of bytes held
+    /// to one length by the CHECK the store gives a vector is a [`ColumnKind::Vector`].
     pub kind: Option<ColumnKind>,
+    /// How many numbers a vector column holds; `None` for any other.
+    pub length: Option<usize>,
     /// Whether the column may be empty (`NULL`).
     pub nullable: bool,
 }
@@ -148,8 +151,10 @@ fn columns(tx: &mut Transaction<'_>, table: &str) -> Result<Vec<ColumnLayout>> {
         .iter()
         .map(|row| Ok((row.text(0)?, row.int(1)? != 0)))
         .collect::<Result<_>>()?;
+    let vectors = crate::records::vector_lengths(tx, table)?;
     let mut found = Vec::new();
     for (name, declared) in table_columns(tx, table)? {
+        let length = vectors.get(&name.to_ascii_lowercase()).copied();
         let kind = match tx.dialect() {
             Dialect::Postgres => postgres_kind(&declared),
             _ => match sqlite_kind(&declared) {
@@ -159,7 +164,13 @@ fn columns(tx: &mut Transaction<'_>, table: &str) -> Result<Vec<ColumnLayout>> {
                 kind => kind,
             },
         };
+        let kind = if length.is_some() {
+            Some(ColumnKind::Vector)
+        } else {
+            kind
+        };
         found.push(ColumnLayout {
+            length,
             nullable: nullable.get(&name).copied().unwrap_or(true),
             name,
             kind,

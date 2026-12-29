@@ -67,6 +67,15 @@ impl Counters {
     }
 }
 
+/// A row being read, while the database still holds it: what [`Transaction::scan`] gives.
+#[cfg(feature = "records")]
+pub(crate) trait Scanned {
+    /// The bytes of column `index`, not copied; `None` when it is empty or of another type.
+    fn bytes(&self, index: usize) -> Option<&[u8]>;
+    /// The value of column `index`.
+    fn value(&self, index: usize) -> Result<Value>;
+}
+
 pub(crate) enum Inner<'a> {
     #[cfg(feature = "sqlite")]
     Sqlite(rusqlite::Transaction<'a>),
@@ -199,6 +208,26 @@ impl Transaction<'_> {
             Inner::Sqlite(transaction) => crate::sqlite::query(transaction, sql, params),
             #[cfg(feature = "postgres")]
             Inner::Postgres(transaction) => transaction.query(sql, params),
+        };
+        self.noted(result)
+    }
+
+    /// Runs one query and gives `visit` each row as it is read, so an answer of any size is never
+    /// held whole. The outer result is the database's, as [`query`](Self::query) gives it; the
+    /// inner one is `visit`'s failure, which ends the read and leaves the transaction as it was.
+    #[cfg(feature = "records")]
+    pub(crate) fn scan(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        visit: &mut dyn FnMut(&dyn Scanned) -> Result<()>,
+    ) -> Result<Result<()>> {
+        self.counted()?;
+        let result = match &mut self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(transaction) => crate::sqlite::scan(transaction, sql, params, visit),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(transaction) => transaction.scan(sql, params, visit),
         };
         self.noted(result)
     }

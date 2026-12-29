@@ -9,7 +9,7 @@ mod support;
 use core::time::Duration;
 use std::time::Instant;
 
-use coqui_db::records::{Claims, RecordSchema, Store, Table};
+use coqui_db::records::{Claims, Distance, Nearest, RecordSchema, Store, Table, Vector};
 use coqui_db::testing::TestSchema;
 use coqui_db::{Database, Location, Settings, Value};
 use guatiao::{FromValue, Schema, Timestamp, ToValue};
@@ -29,12 +29,24 @@ struct Job {
     until: Option<Timestamp>,
 }
 
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+struct Spot {
+    id: i64,
+    near: Vec<f32>,
+}
+
 fn notes() -> Table<Note> {
     Table::new::<Note>("notes").key(&["id"])
 }
 
 fn jobs() -> Table<Job> {
     Table::new::<Job>("jobs").key(&["id"])
+}
+
+fn spots() -> Table<Spot> {
+    Table::new::<Spot>("spots")
+        .key(&["id"])
+        .vector("near", Vector::new(2, Distance::Cosine))
 }
 
 fn note(id: i64) -> Note {
@@ -62,6 +74,7 @@ fn one() -> RecordSchema {
     RecordSchema::builder("rt_one", 1)
         .table(&notes())
         .table(&jobs())
+        .table(&spots())
         .build()
         .unwrap()
 }
@@ -159,6 +172,20 @@ fn cases(delay: Duration) -> Vec<(&'static str, u64, Duration)> {
     found.push(("a hold and a record put", trips, took));
     let (trips, took) = rig.count(|| store.read(|tx| tx.get(&notes(), &[Value::Int(1)])).unwrap());
     found.push(("a record get", trips, took));
+    // Made by the server: a put of each row would cross the relay as often.
+    store
+        .write(|tx| {
+            tx.sql(|tx| {
+                tx.batch(
+                    "INSERT INTO spots (\"id\", \"near\") \
+                     SELECT n, '\\x0000803f0000803f'::bytea FROM generate_series(1, 3000) AS n",
+                )
+            })
+        })
+        .unwrap();
+    let nearest = Nearest::to("near", &[1.0, 0.0]).limit(10);
+    let (trips, took) = rig.count(|| store.read(|tx| tx.nearest(&spots(), &nearest)).unwrap());
+    found.push(("the nearest of 3,000 rows", trips, took));
     for id in 1..=2 {
         store
             .write(|tx| {
@@ -230,7 +257,7 @@ fn each_case_costs_the_round_trips_it_is_held_to() {
 }
 
 /// The most round trips each case may take, on the wire: a rollback no one waits for is one.
-const HELD_TO: [(&str, u64); 12] = [
+const HELD_TO: [(&str, u64); 13] = [
     ("a connection", 2),
     ("a lone read", 1),
     ("a read in a transaction", 2),
@@ -239,6 +266,7 @@ const HELD_TO: [(&str, u64); 12] = [
     ("a record put", 3),
     ("a hold and a record put", 4),
     ("a record get", 2),
+    ("the nearest of 3,000 rows", 3),
     ("a claim", 5),
     ("opening seven schemas one by one", 9),
     ("opening seven schemas as a list", 3),

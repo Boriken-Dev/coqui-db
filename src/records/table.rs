@@ -11,6 +11,8 @@ use guatiao::schema::{FieldRef, KindRef as Kind, SchemaRef};
 
 use super::filter::{Filter, Node};
 use super::flat::{self, Group};
+use super::row;
+use super::vector::Vector;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -56,6 +58,23 @@ pub enum ColumnKind {
     /// is how a guatiao `Timestamp` describes itself, is one unless
     /// [`Table::native_timestamp`] says otherwise.
     TimeSpec,
+    /// A list of numbers of one length, searched by distance: [`Table::vector`] makes a
+    /// `Nested` list of a schema's `number`s one. On every store it is the numbers as
+    /// little-endian `f32`s one after another, four bytes each, in a column of bytes with a
+    /// CHECK of its length.
+    Vector,
+}
+
+impl ColumnKind {
+    /// What a message calls a column read and written whole, never compared or sorted by, for
+    /// the kinds that are.
+    pub(crate) fn whole(self) -> Option<&'static str> {
+        match self {
+            Self::Nested => Some("nested"),
+            Self::Vector => Some("vector"),
+            _ => None,
+        }
+    }
 }
 
 /// One column of a table: a field of the record's schema, or a key column the caller named.
@@ -76,6 +95,9 @@ pub struct Column {
     pub(crate) group: Option<usize>,
     /// For a nested field that is a map of fixed fields, its schema: what flattening reads.
     pub(crate) nested: Option<guatiao::Value>,
+    /// Whether the field is a list of numbers, which may be declared a vector.
+    pub(crate) numbers: bool,
+    pub(crate) vector: Option<Vector>,
 }
 
 impl Column {
@@ -118,6 +140,12 @@ impl Column {
     pub fn is_assigned(&self) -> bool {
         self.assigned
     }
+
+    /// The length and distance of a vector column; `None` for any other.
+    #[must_use]
+    pub fn vector(&self) -> Option<Vector> {
+        self.vector
+    }
 }
 
 /// The columns a record's schema maps to, one per field in the schema's order.
@@ -146,6 +174,7 @@ pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
         (ColumnKind::Nested, Kind::Map(schema)) => Some(schema.clone()),
         _ => None,
     };
+    let numbers = matches!(field.kind().items(), Kind::Float { .. });
     let default = field.default().cloned();
     let optional = field.is_nullable() || (!field.is_required() && default.is_none());
     Column {
@@ -159,6 +188,8 @@ pub(crate) fn column_of(field: FieldRef<'_>) -> Column {
         assigned: false,
         group: None,
         nested,
+        numbers,
+        vector: None,
     }
 }
 
@@ -588,6 +619,8 @@ impl<T> Table<T> {
                 assigned,
                 group: None,
                 nested: None,
+                numbers: false,
+                vector: None,
             },
         );
         for key in &mut self.def.key {
@@ -672,6 +705,53 @@ impl<T> Table<T> {
         self
     }
 
+    /// Keeps the field `column`, a list of numbers (`Vec<f32>`, `Vec<f64>`), as a vector of
+    /// `vector`'s length, which [`RecordTx::nearest`](crate::records::RecordTx::nearest)
+    /// searches by its distance.
+    ///
+    /// The column holds each number as a little-endian `f32`, on every store the same bytes, and
+    /// a list written is refused (`InvalidData`, naming the table, the key and the column) unless
+    /// it has that length, each number is finite as an `f32` and, for
+    /// [`Distance::Cosine`](super::Distance::Cosine), one is not zero. A number is rounded to
+    /// the nearest `f32` and otherwise kept as given, never scaled. A field that may be left out
+    /// or null is a column that may be empty, and an empty one is near nothing. Refused when the
+    /// table is checked (`Usage`): a length of 0 or over [`Vector::LONGEST`], a field that is not
+    /// a list of numbers, and a default that is no such vector. No key, index or unique
+    /// constraint names one, and a filter only by [`Filter::is_null`] and [`Filter::not_null`].
+    ///
+    /// A column of a flattened field is named as flattening names it, so this comes after
+    /// [`flatten`](Self::flatten). Making a list a store already holds a vector, or changing a
+    /// vector's length, changes the column: the store refuses the schema (`SchemaLacking`) until
+    /// a [`Step::copy`](super::Step::copy) from the table as it was moves the rows.
+    ///
+    /// The vector is in the row, so reading other rows' other columns passes over it: a table
+    /// often read without its vectors is faster with them in a table of their own.
+    pub fn vector(mut self, column: &str, vector: Vector) -> Self {
+        let Some(index) = self.def.position(column) else {
+            self.fail(format!("vector names column {column}, which it lacks"));
+            return self;
+        };
+        if !self.def.columns[index].numbers {
+            self.fail(format!(
+                "vector names column {column}, which is not a list of numbers"
+            ));
+        } else if vector.length() == 0 || vector.length() > Vector::LONGEST {
+            self.fail(format!(
+                "vector column {column} holds 1 to {} numbers, not {}",
+                Vector::LONGEST,
+                vector.length()
+            ));
+        } else {
+            let made = &mut self.def.columns[index];
+            made.kind = ColumnKind::Vector;
+            made.vector = Some(vector);
+            if let Some(reason) = row::default_refused(&self.def, index) {
+                self.fail(format!("a default: {reason}"));
+            }
+        }
+        self
+    }
+
     /// No two rows hold the same values in `columns`, in order: a unique constraint outside the
     /// key, which the database calls `name`.
     ///
@@ -679,8 +759,8 @@ impl<T> Table<T> {
     /// may leave it empty; one column that may not be empty; several columns, none of which may
     /// be empty. [`REVISION`] may be among them: every write of one transaction stamps the same
     /// revision. Refused when the table is checked (`Usage`): a nullable column among several, a
-    /// nested column, columns that hold the whole key (unique already), a column the table lacks,
-    /// a name given twice in one schema, or one starting with `coqui_db_`.
+    /// nested or vector column, columns that hold the whole key (unique already), a column the
+    /// table lacks, a name given twice in one schema, or one starting with `coqui_db_`.
     ///
     /// PostgreSQL keeps it as a constraint (`ALTER TABLE … ADD CONSTRAINT name UNIQUE (…)`),
     /// SQLite as a unique index of that name; either is an index a query on its leading columns
@@ -714,9 +794,9 @@ impl<T> Table<T> {
         self
     }
 
-    /// An index on `columns`, in order. A nested column cannot be indexed; [`REVISION`] can, so
-    /// a page ordered by revision past a cursor (`.index(&["to", REVISION, "id"])` for one
-    /// addressee's) reads the index rather than sorting the table.
+    /// An index on `columns`, in order. A nested or vector column cannot be indexed; [`REVISION`]
+    /// can, so a page ordered by revision past a cursor (`.index(&["to", REVISION, "id"])` for
+    /// one addressee's) reads the index rather than sorting the table.
     pub fn index(self, columns: &[&str]) -> Self {
         self.add_index(columns, None, &[])
     }
@@ -772,11 +852,15 @@ impl<T> Table<T> {
         }
         let mut names = Vec::with_capacity(columns.len());
         for &name in columns {
-            match self.def.position(name) {
-                Some(index) if self.def.columns[index].kind == ColumnKind::Nested => {
-                    self.fail(format!("column {name} is nested and cannot be indexed"));
+            let whole = self
+                .def
+                .position(name)
+                .map(|index| self.def.columns[index].kind.whole());
+            match whole {
+                Some(Some(what)) => {
+                    self.fail(format!("column {name} is {what} and cannot be indexed"));
                 }
-                Some(_) => names.push(name.to_owned()),
+                Some(None) => names.push(name.to_owned()),
                 None if name == REVISION => names.push(name.to_owned()),
                 None => self.fail(format!("an index names column {name}, which it lacks")),
             }
@@ -901,7 +985,8 @@ impl<T> Table<T> {
 
     /// An index of `column` for equality, which a value of any length fits: PostgreSQL's
     /// `USING hash`, and on SQLite a B-tree of the column. [`Filter::eq`] and
-    /// [`Filter::in_list`] on it use it. A nested or time spec column is refused (`Usage`).
+    /// [`Filter::in_list`] on it use it. A nested, vector or time spec column is refused
+    /// (`Usage`).
     pub fn hash_index(mut self, column: &str) -> Self {
         match self.def.position(column) {
             Some(index)
@@ -912,6 +997,11 @@ impl<T> Table<T> {
             {
                 self.fail(format!(
                     "a hash index is of one SQL column, and {column} is not kept in one"
+                ));
+            }
+            Some(index) if self.def.columns[index].kind == ColumnKind::Vector => {
+                self.fail(format!(
+                    "a hash index is for equality, and {column} is a vector, never compared"
                 ));
             }
             Some(_) => {
@@ -995,6 +1085,14 @@ pub(crate) fn sql_columns(column: &Column) -> Vec<String> {
     }
 }
 
+/// How many SQL columns keep `column`.
+pub(crate) fn sql_width(column: &Column) -> usize {
+    match column.kind {
+        ColumnKind::TimeSpec => 2,
+        _ => 1,
+    }
+}
+
 /// Whether `kind` holds an instant.
 pub(crate) fn is_instant(kind: ColumnKind) -> bool {
     matches!(kind, ColumnKind::TimeSpec | ColumnKind::Timestamp)
@@ -1047,9 +1145,9 @@ fn check_unique(def: &Def, unique: &Unique) -> core::result::Result<(), String> 
             return Err(format!("column {name} is named twice"));
         }
         let column = &def.columns[index];
-        if column.kind == ColumnKind::Nested {
+        if let Some(what) = column.kind.whole() {
             return Err(format!(
-                "column {name} is nested, and has no order to compare"
+                "column {name} is {what}, and has no order to compare"
             ));
         }
         if column.nullable && unique.columns.len() > 1 {

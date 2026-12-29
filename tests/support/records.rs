@@ -20,6 +20,7 @@ mod opens;
 mod queries;
 mod read_only;
 mod revisions;
+mod vectors;
 mod writes;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use copies::*;
@@ -41,6 +42,8 @@ pub use queries::*;
 pub use read_only::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use revisions::*;
+#[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
+pub use vectors::*;
 #[allow(unused_imports, reason = "only tests/records.rs runs the suite")]
 pub use writes::*;
 

@@ -35,6 +35,9 @@ pub coqui_db::records::ColumnKind::Real
 pub coqui_db::records::ColumnKind::Text
 pub coqui_db::records::ColumnKind::TimeSpec
 pub coqui_db::records::ColumnKind::Timestamp
+pub coqui_db::records::ColumnKind::Vector
+#[non_exhaustive] pub enum coqui_db::records::Distance
+pub coqui_db::records::Distance::Cosine
 pub enum coqui_db::records::Retire
 pub coqui_db::records::Retire::EvenWithRows
 pub coqui_db::records::Retire::IfEmpty
@@ -99,6 +102,7 @@ pub fn coqui_db::records::Column::is_field(&self) -> bool
 pub fn coqui_db::records::Column::is_nullable(&self) -> bool
 pub fn coqui_db::records::Column::kind(&self) -> coqui_db::records::ColumnKind
 pub fn coqui_db::records::Column::name(&self) -> &str
+pub fn coqui_db::records::Column::vector(&self) -> core::option::Option<coqui_db::records::Vector>
 pub struct coqui_db::records::Expr(_)
 impl coqui_db::records::Expr
 pub fn coqui_db::records::Expr::add(self, coqui_db::records::Expr) -> Self
@@ -178,6 +182,14 @@ pub fn coqui_db::records::Leases::new(&str) -> coqui_db::Result<Self>
 pub fn coqui_db::records::Leases::release(&self, &mut coqui_db::records::RecordTx<'_>, &str, &str) -> coqui_db::Result<bool>
 pub fn coqui_db::records::Leases::renew(&self, &mut coqui_db::records::RecordTx<'_>, &str, &str, core::time::Duration) -> coqui_db::Result<core::option::Option<coqui_db::Lease>>
 pub fn coqui_db::records::Leases::table(&self) -> &coqui_db::records::Table<coqui_db::records::LeaseRecord>
+#[non_exhaustive] pub struct coqui_db::records::Near<T>
+pub coqui_db::records::Near::distance: f64
+pub coqui_db::records::Near::row: coqui_db::records::Stored<T>
+pub struct coqui_db::records::Nearest
+impl coqui_db::records::Nearest
+pub fn coqui_db::records::Nearest::filter(self, coqui_db::records::Filter) -> Self
+pub fn coqui_db::records::Nearest::limit(self, u64) -> Self
+pub fn coqui_db::records::Nearest::to(&str, &[f32]) -> Self
 pub struct coqui_db::records::Order
 impl coqui_db::records::Order
 pub fn coqui_db::records::Order::asc(&str) -> Self
@@ -239,6 +251,8 @@ pub fn coqui_db::records::RecordTx<'a>::increment<T: guatiao::value::visit::Walk
 pub fn coqui_db::records::RecordTx<'a>::insert<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
 pub fn coqui_db::records::RecordTx<'a>::insert_assigned<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<coqui_db::records::Assigned>
 pub fn coqui_db::records::RecordTx<'a>::insert_at<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &[coqui_db::Value], &T) -> coqui_db::Result<i64>
+pub fn coqui_db::records::RecordTx<'a>::nearest<T: guatiao::value::visit::FromWalk>(&mut self, &coqui_db::records::Table<T>, &coqui_db::records::Nearest) -> coqui_db::Result<alloc::vec::Vec<coqui_db::records::Near<T>>>
+pub fn coqui_db::records::RecordTx<'a>::nearest_as<R: coqui_db::records::Cells>(&mut self, &dyn coqui_db::records::AnyTable, &coqui_db::records::Nearest, &[&str]) -> coqui_db::Result<alloc::vec::Vec<(R, f64)>>
 pub fn coqui_db::records::RecordTx<'a>::notify(&mut self, &str, &str) -> coqui_db::Result<()>
 pub fn coqui_db::records::RecordTx<'a>::now(&mut self) -> coqui_db::Result<guatiao::value::time::timestamp::Timestamp>
 pub fn coqui_db::records::RecordTx<'a>::put<T: guatiao::value::visit::Walk>(&mut self, &coqui_db::records::Table<T>, &T) -> coqui_db::Result<i64>
@@ -311,11 +325,18 @@ pub fn coqui_db::records::Table<T>::native_timestamp(self, &str) -> Self
 pub fn coqui_db::records::Table<T>::text_index(self, &str, coqui_db::records::TextSearch) -> Self
 pub fn coqui_db::records::Table<T>::text_index_where(self, &str, coqui_db::records::TextSearch, &coqui_db::records::Filter) -> Self
 pub fn coqui_db::records::Table<T>::unique(self, &str, &[&str]) -> Self
+pub fn coqui_db::records::Table<T>::vector(self, &str, coqui_db::records::Vector) -> Self
 impl<T> coqui_db::records::AnyTable for coqui_db::records::Table<T>
 impl<T> core::clone::Clone for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::clone(&self) -> Self
 impl<T> core::fmt::Debug for coqui_db::records::Table<T>
 pub fn coqui_db::records::Table<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct coqui_db::records::Vector
+impl coqui_db::records::Vector
+pub const coqui_db::records::Vector::LONGEST: usize
+pub const fn coqui_db::records::Vector::distance(&self) -> coqui_db::records::Distance
+pub const fn coqui_db::records::Vector::length(&self) -> usize
+pub const fn coqui_db::records::Vector::new(usize, coqui_db::records::Distance) -> Self
 pub struct coqui_db::records::Words
 impl coqui_db::records::Words
 pub fn coqui_db::records::Words::all(&str) -> coqui_db::Result<coqui_db::records::Words>
@@ -361,6 +382,7 @@ pub coqui_db::testing::IndexKind::Text
 pub coqui_db::testing::IndexKind::Unique
 #[non_exhaustive] pub struct coqui_db::testing::ColumnLayout
 pub coqui_db::testing::ColumnLayout::kind: core::option::Option<coqui_db::records::ColumnKind>
+pub coqui_db::testing::ColumnLayout::length: core::option::Option<usize>
 pub coqui_db::testing::ColumnLayout::name: alloc::string::String
 pub coqui_db::testing::ColumnLayout::nullable: bool
 #[non_exhaustive] pub struct coqui_db::testing::IndexLayout

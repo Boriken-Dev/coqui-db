@@ -7,6 +7,9 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
+use super::sql::length_check_start;
+#[cfg(feature = "testing")]
+use super::vector::NUMBER;
 use crate::dialect::Dialect;
 use crate::error::Result;
 use crate::transaction::Transaction;
@@ -119,6 +122,8 @@ pub(super) struct StoredColumn {
     pub(super) collation: String,
     /// PostgreSQL: whether it is an identity or has a sequence of its own.
     pub(super) sequenced: bool,
+    /// The bytes a CHECK holds each value of a column of bytes to, as a vector's has.
+    pub(super) length: Option<usize>,
 }
 
 /// A table's columns, by their names in lower case.
@@ -199,7 +204,11 @@ pub(super) fn columns_of(
         "SELECT c.relname::text, a.attname::text, t.typname::text, a.attnotnull, \
          COALESCE(co.collname::text, ''), a.atttypmod, \
          CASE WHEN t.typname IN ('int8', 'int4', 'int2') THEN pg_get_serial_sequence(\
-           format('%I.%I', n.nspname, c.relname), a.attname::text) IS NOT NULL ELSE false END \
+           format('%I.%I', n.nspname, c.relname), a.attname::text) IS NOT NULL ELSE false END, \
+         CASE WHEN t.typname = 'bytea' THEN (\
+           SELECT string_agg(pg_get_constraintdef(k.oid), chr(31)) \
+           FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'c' \
+           AND k.convalidated AND k.conkey = ARRAY[a.attnum]) END \
          FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -209,7 +218,8 @@ pub(super) fn columns_of(
          AND c.relname::text = ANY (string_to_array($1, chr(31))) \
          AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped"
     } else {
-        "SELECT m.name, c.name, c.type, c.\"notnull\", '', -1, 0 \
+        "SELECT m.name, c.name, c.type, c.\"notnull\", '', -1, 0, \
+         CASE WHEN c.type = 'BLOB' COLLATE NOCASE THEN m.sql END \
          FROM sqlite_master m JOIN pragma_table_info(m.name) c \
          WHERE m.type = 'table' AND instr($1, char(31) || lower(m.name) || char(31)) > 0"
     };
@@ -217,6 +227,13 @@ pub(super) fn columns_of(
     for row in tx.query_once(sql, &[listed(tables, tx.dialect())])? {
         let declared = row.text(2)?;
         let modifier = row.int(5)?;
+        let name = row.text(1)?;
+        let checks = row.opt_text(7)?.unwrap_or_default();
+        let length = if postgres {
+            checks.split(BETWEEN).find_map(postgres_length)
+        } else {
+            sqlite_length(&checks, &name)
+        };
         let column = StoredColumn {
             kind: match declared.as_str() {
                 // -1 is the type's own precision, six digits.
@@ -229,13 +246,46 @@ pub(super) fn columns_of(
             not_null: row.int(3)? != 0,
             collation: row.text(4)?,
             sequenced: row.int(6)? != 0,
+            length,
         };
         found
             .entry(row.text(0)?.to_ascii_lowercase())
             .or_default()
-            .insert(row.text(1)?.to_ascii_lowercase(), column);
+            .insert(name.to_ascii_lowercase(), column);
     }
     Ok(found)
+}
+
+/// The bytes the PostgreSQL constraint of one column, as `pg_get_constraintdef` writes it, holds
+/// the column to, when it is a check of its length.
+fn postgres_length(constraint: &str) -> Option<usize> {
+    let (_, length) = constraint
+        .strip_prefix("CHECK ((octet_length(")?
+        .strip_suffix("))")?
+        .rsplit_once(") = ")?;
+    length.parse().ok()
+}
+
+/// The bytes the SQLite table made by `statement` holds its column `name` to, when it has the
+/// check of a length this crate gives a vector.
+fn sqlite_length(statement: &str, name: &str) -> Option<usize> {
+    let (_, rest) = statement.split_once(&length_check_start(name))?;
+    rest.split_once(')')?.0.parse().ok()
+}
+
+/// How many numbers each vector column of `table` holds, by its name in lower case.
+#[cfg(feature = "testing")]
+pub(crate) fn vector_lengths(
+    tx: &mut Transaction<'_>,
+    table: &str,
+) -> Result<BTreeMap<String, usize>> {
+    Ok(columns(tx, table)?
+        .into_iter()
+        .filter_map(|(name, column)| match column.length? {
+            bytes if bytes > 0 && bytes.is_multiple_of(NUMBER) => Some((name, bytes / NUMBER)),
+            _ => None,
+        })
+        .collect())
 }
 
 /// The columns of the table `table`, by their names in lower case.

@@ -193,34 +193,49 @@ fn type_of(value: &Value) -> Type {
 }
 
 fn row(row: &tokio_postgres::Row) -> Result<Row> {
-    let mut values = Vec::with_capacity(row.len());
-    for (index, column) in row.columns().iter().enumerate() {
-        let ty = column.type_();
-        let value = if *ty == Type::INT8 {
-            row.try_get::<_, Option<i64>>(index)
-                .map(|value| value.map(Value::Int))
-        } else if *ty == Type::INT4 {
-            row.try_get::<_, Option<i32>>(index)
-                .map(|value| value.map(|value| Value::Int(i64::from(value))))
-        } else if *ty == Type::INT2 {
-            row.try_get::<_, Option<i16>>(index)
-                .map(|value| value.map(|value| Value::Int(i64::from(value))))
-        } else if *ty == Type::BOOL {
-            row.try_get::<_, Option<bool>>(index)
-                .map(|value| value.map(|value| Value::Int(i64::from(value))))
-        } else if *ty == Type::FLOAT8 {
-            row.try_get::<_, Option<f64>>(index)
-                .map(|value| value.map(Value::Real))
-        } else if *ty == Type::BYTEA {
-            row.try_get::<_, Option<Vec<u8>>>(index)
-                .map(|value| value.map(Value::Bytes))
-        } else {
-            row.try_get::<_, Option<String>>(index)
-                .map(|value| value.map(Value::Text))
-        };
-        values.push(value.map_err(error)?.unwrap_or(Value::Null));
+    (0..row.len())
+        .map(|index| cell(row, index))
+        .collect::<Result<_>>()
+        .map(Row::new)
+}
+
+/// The value of column `index` of `row`.
+fn cell(row: &tokio_postgres::Row, index: usize) -> Result<Value> {
+    let ty = row.columns()[index].type_();
+    let value = if *ty == Type::INT8 {
+        row.try_get::<_, Option<i64>>(index)
+            .map(|value| value.map(Value::Int))
+    } else if *ty == Type::INT4 {
+        row.try_get::<_, Option<i32>>(index)
+            .map(|value| value.map(|value| Value::Int(i64::from(value))))
+    } else if *ty == Type::INT2 {
+        row.try_get::<_, Option<i16>>(index)
+            .map(|value| value.map(|value| Value::Int(i64::from(value))))
+    } else if *ty == Type::BOOL {
+        row.try_get::<_, Option<bool>>(index)
+            .map(|value| value.map(|value| Value::Int(i64::from(value))))
+    } else if *ty == Type::FLOAT8 {
+        row.try_get::<_, Option<f64>>(index)
+            .map(|value| value.map(Value::Real))
+    } else if *ty == Type::BYTEA {
+        row.try_get::<_, Option<Vec<u8>>>(index)
+            .map(|value| value.map(Value::Bytes))
+    } else {
+        row.try_get::<_, Option<String>>(index)
+            .map(|value| value.map(Value::Text))
+    };
+    Ok(value.map_err(error)?.unwrap_or(Value::Null))
+}
+
+#[cfg(feature = "records")]
+impl crate::transaction::Scanned for tokio_postgres::Row {
+    fn bytes(&self, index: usize) -> Option<&[u8]> {
+        self.try_get::<_, Option<&[u8]>>(index).ok().flatten()
     }
-    Ok(Row::new(values))
+
+    fn value(&self, index: usize) -> Result<Value> {
+        cell(self, index)
+    }
 }
 
 /// Whether `failure` says the connection is gone: closed, or ended by the server (a connection

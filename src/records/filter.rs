@@ -91,7 +91,7 @@ pub(crate) struct Cursor {
 /// the values stored: with `f` the value floored to its microsecond, `lt` and `le` are `<= f`,
 /// `gt` and `ge` are `> f`, `eq` matches no row, `ne` every row whose column is not empty, and
 /// `in_list` leaves such a value out. [`floor_microseconds`](super::floor_microseconds) is
-/// what a write keeps. A nested column takes [`is_null`](Self::is_null) and
+/// what a write keeps. A nested or vector column takes [`is_null`](Self::is_null) and
 /// [`not_null`](Self::not_null) only. Text and bytes compare by their bytes, the same on every
 /// store. A condition on a column is false for a row where the column is empty, except
 /// `is_null`; [`not`](Self::not) answers every row its filter does not, those included.
@@ -420,7 +420,10 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>, negated: bool) -> Res
         Node::All => Ok(()),
         Node::Compare(column, _, value) => check_value(def, column, value),
         Node::In(column, values) => {
-            column_kind(def, column)?;
+            let kind = column_kind(def, column)?;
+            if kind == ColumnKind::Vector {
+                return Err(whole_refused(def, column, kind));
+            }
             values
                 .iter()
                 .try_for_each(|value| check_value(def, column, value))
@@ -442,12 +445,8 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>, negated: bool) -> Res
         }
         Node::InSelect(column, select, params) => {
             match column_kind(def, column)? {
-                ColumnKind::Nested => {
-                    return Err(Error::usage(format!(
-                        "table {}: a nested column takes is_null and not_null only, and {column} \
-                         is one",
-                        def.name
-                    )));
+                kind @ (ColumnKind::Nested | ColumnKind::Vector) => {
+                    return Err(whole_refused(def, column, kind));
                 }
                 ColumnKind::TimeSpec => {
                     return Err(Error::usage(format!(
@@ -542,11 +541,8 @@ fn check_in_query(
     }
     for (column, output) in columns.iter().zip(&outputs) {
         let kind = column_kind(def, column)?;
-        if kind == ColumnKind::Nested {
-            return Err(Error::usage(format!(
-                "table {}: a nested column takes is_null and not_null only, and {column} is one",
-                def.name
-            )));
+        if kind.whole().is_some() {
+            return Err(whole_refused(def, column, kind));
         }
         if kind != output.kind {
             return Err(Error::usage(format!(
@@ -612,6 +608,15 @@ fn check_parameters(def: &Def, found: &[clause::Parameter], given: usize) -> Res
     Ok(())
 }
 
+/// `Usage` for `column`, of a `kind` read and written whole, in a comparison.
+fn whole_refused(def: &Def, column: &str, kind: ColumnKind) -> Error {
+    Error::usage(format!(
+        "table {}: a {} column takes is_null and not_null only, and {column} is one",
+        def.name,
+        kind.whole().unwrap_or("nested")
+    ))
+}
+
 fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
     let kind = column_kind(def, column)?;
     let fits = match (kind, value) {
@@ -639,6 +644,7 @@ fn check_value(def: &Def, column: &str, value: &Value) -> Result<()> {
             def.name,
             match kind {
                 ColumnKind::Nested => "a nested column takes is_null and not_null only",
+                ColumnKind::Vector => "a vector column takes is_null and not_null only",
                 ColumnKind::Timestamp | ColumnKind::TimeSpec => {
                     "give a Timestamp or RFC 3339 text: an instant column takes an instant, never \
                      a number"

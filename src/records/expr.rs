@@ -461,10 +461,10 @@ fn lower(def: &Def, term: &Term) -> Result<Checked> {
     Ok(match term {
         Term::Column(name) => {
             let kind = column_kind(def, name)?;
-            if kind == ColumnKind::Nested {
+            if let Some(what) = kind.whole() {
                 return Err(refused(
                     def,
-                    format!("nested column {name} is in no expression"),
+                    format!("{what} column {name} is in no expression"),
                 ));
             }
             let nullable = name != REVISION

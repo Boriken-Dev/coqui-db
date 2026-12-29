@@ -560,6 +560,8 @@ fn made(name: &str, kind: ColumnKind, nullable: bool) -> Column {
         assigned: false,
         group: None,
         nested: None,
+        numbers: false,
+        vector: None,
     }
 }
 

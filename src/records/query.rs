@@ -174,35 +174,7 @@ impl Select {
         if self.exprs.is_some() {
             return self.expression_outputs(def);
         }
-        let names = self.names(def);
-        if names.is_empty() {
-            return Err(Error::usage(format!(
-                "a query of table {} answers no column",
-                def.name
-            )));
-        }
-        let mut outputs: Vec<Output> = Vec::with_capacity(names.len());
-        for name in names {
-            let kind = column_kind(def, &name)?;
-            if kind == ColumnKind::Nested {
-                return Err(Error::usage(format!(
-                    "table {}: nested column {name} is read whole, with rows",
-                    def.name
-                )));
-            }
-            if outputs.iter().any(|output| output.name == name) {
-                return Err(Error::usage(format!(
-                    "a query of table {} answers column {name} twice",
-                    def.name
-                )));
-            }
-            outputs.push(Output {
-                empty: nullable(def, &name).then(|| name.clone()),
-                name,
-                kind,
-            });
-        }
-        Ok(outputs)
+        column_outputs(def, self.names(def))
     }
 
     fn expression_outputs(&self, def: &Def) -> Result<Vec<Output>> {
@@ -231,6 +203,38 @@ impl Select {
         }
         Ok(outputs)
     }
+}
+
+/// The columns `names` of `def` as a query answers them: each read alone, and named once.
+pub(crate) fn column_outputs(def: &Def, names: Vec<String>) -> Result<Vec<Output>> {
+    if names.is_empty() {
+        return Err(Error::usage(format!(
+            "a query of table {} answers no column",
+            def.name
+        )));
+    }
+    let mut outputs: Vec<Output> = Vec::with_capacity(names.len());
+    for name in names {
+        let kind = column_kind(def, &name)?;
+        if let Some(what) = kind.whole() {
+            return Err(Error::usage(format!(
+                "table {}: {what} column {name} is read whole, with rows",
+                def.name
+            )));
+        }
+        if outputs.iter().any(|output| output.name == name) {
+            return Err(Error::usage(format!(
+                "a query of table {} answers column {name} twice",
+                def.name
+            )));
+        }
+        outputs.push(Output {
+            empty: nullable(def, &name).then(|| name.clone()),
+            name,
+            kind,
+        });
+    }
+    Ok(outputs)
 }
 
 impl Query {

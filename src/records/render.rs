@@ -61,7 +61,7 @@ pub(crate) fn part_place(column: &Column, n: usize, dialect: Dialect) -> String 
 
 /// What a query reads SQL column `name` of `column` with: PostgreSQL's `Timestamp` as its
 /// microseconds since 1970.
-fn part_select(column: &Column, name: &str, dialect: Dialect) -> String {
+pub(crate) fn part_select(column: &Column, name: &str, dialect: Dialect) -> String {
     if column.kind() == ColumnKind::Timestamp && dialect == Dialect::Postgres {
         instant::postgres_micros(&quote(name))
     } else {

@@ -99,6 +99,10 @@ fn table(hash: &mut Fnv1a, def: &Def, owner: &str, dialect: Dialect) {
         hash.part(&format!("{:?}", column.kind()));
         hash.part(sql_type(column.kind(), dialect));
         hash.part(&accepted(column.kind(), dialect).join(" "));
+        // The length is in the table's statement.
+        if let Some(vector) = column.vector() {
+            hash.part(&format!("{:?}", vector.distance()));
+        }
     }
     for index in &def.indexes {
         hash.part(&index_statement(def, index, dialect));
@@ -291,7 +295,7 @@ pub(super) fn forget_others(tx: &mut Transaction<'_>, name: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::records::{Bounds, Filter, Step, Table, TextSearch};
+    use crate::records::{Bounds, Distance, Filter, Step, Table, TextSearch, Vector};
 
     #[derive(guatiao::ToValue, guatiao::FromValue, guatiao::Schema)]
     struct Place {
@@ -303,6 +307,12 @@ mod tests {
         x1: f64,
         y0: f64,
         y1: f64,
+    }
+
+    #[derive(guatiao::ToValue, guatiao::FromValue, guatiao::Schema)]
+    struct Spot {
+        id: String,
+        near: Vec<f32>,
     }
 
     fn places() -> Table<Place> {
@@ -409,6 +419,20 @@ mod tests {
                 .unwrap()
         };
         declared.push(("the schema's name", named("maps", 3)));
+        let spots = |length: Option<usize>| {
+            let table = Table::new::<Spot>("places").key(&["id"]);
+            let table = match length {
+                Some(length) => table.vector("near", Vector::new(length, Distance::Cosine)),
+                None => table,
+            };
+            RecordSchema::builder("map", 3)
+                .table(&table)
+                .build()
+                .unwrap()
+        };
+        declared.push(("a list", spots(None)));
+        declared.push(("a vector", spots(Some(3))));
+        declared.push(("its length", spots(Some(4))));
         declared.push(("the version", named("map", 4)));
         #[expect(deprecated, reason = "objects are still made and checked")]
         declared.push((

@@ -95,7 +95,7 @@ mod records {
     use super::*;
 
     use coqui_db::records::{
-        Bounds, ColumnKind, RecordSchema, Step, Store, Table, TextSearch, Words,
+        Bounds, ColumnKind, Distance, RecordSchema, Step, Store, Table, TextSearch, Vector, Words,
     };
     use coqui_db::testing::{IndexKind, layout, rows};
     use coqui_db::{Settings, Value};
@@ -125,6 +125,7 @@ mod records {
         #[map(default)]
         y1: f64,
         seen: Option<Timestamp>,
+        near: Option<Vec<f32>>,
     }
 
     fn v1() -> Table<Item> {
@@ -146,11 +147,12 @@ mod records {
                 max_y: "y1",
             })
             .hash_index("name")
+            .vector("near", Vector::new(3, Distance::Cosine))
     }
 
     fn schema_v2() -> RecordSchema {
         let mut schema = RecordSchema::builder("layout_test", 2).table(&v2());
-        for column in ["note", "words", "x0", "x1", "y0", "y1", "seen"] {
+        for column in ["note", "words", "x0", "x1", "y0", "y1", "seen", "near"] {
             schema = schema.step(2, Step::add_column("items", column));
         }
         schema
@@ -221,6 +223,11 @@ mod records {
         );
         assert_eq!(column("score").kind, Some(ColumnKind::Real));
         assert_eq!(column("seen").kind, Some(ColumnKind::Timestamp));
+        assert_eq!(
+            (column("near").kind, column("near").length),
+            (Some(ColumnKind::Vector), Some(3))
+        );
+        assert_eq!(column("name").length, None);
         let names: Vec<&str> = items
             .columns
             .iter()
@@ -286,6 +293,7 @@ mod records {
                             y0: 0.0,
                             y1: 1.0,
                             seen: Some(seen),
+                            near: None,
                         },
                     )?;
                 }

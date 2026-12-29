@@ -12,7 +12,7 @@ use super::group::{self, Lifted};
 use super::instant;
 use super::order::{By, Order};
 use super::plan::{Param, Statement};
-use super::query::{Body, Query, Select, SetOp};
+use super::query::{Body, Output, Query, Select, SetOp};
 use super::render::{self, Sorted, column_parts, quote};
 use super::table::{ColumnKind, Def};
 use crate::dialect::Dialect;
@@ -595,6 +595,15 @@ fn by_position(order: &Order, columns: &[(String, ColumnKind, bool)], tie: bool)
         }
     }
     terms
+}
+
+/// What a query reads the columns `outputs` of `def` with, as `cell::decode` takes them.
+pub(crate) fn decoded(def: &Def, outputs: &[Output], dialect: Dialect) -> String {
+    let parts: Vec<String> = outputs
+        .iter()
+        .flat_map(|output| answered(def, &output.name, Read::Decoded, dialect))
+        .collect();
+    parts.join(", ")
 }
 
 /// What a read of the column `name` of `def` answers: its SQL columns as stored, or decoded.
