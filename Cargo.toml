@@ -53,7 +53,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 rustls-native-certs = { version = "0.8", optional = true }
 uuid = { version = "1", optional = true, default-features = false, features = ["std", "v4"] }
 # The revision AI6 names, so a settings type reads the same in both.
-guatiao = { git = "https://github.com/Boriken-Dev/guatiao", rev = "79c9a64b01e60d3d44edd3fdc5939d329a4fec40", optional = true }
+guatiao = { git = "https://github.com/Boriken-Dev/guatiao", rev = "59714ff29dde2e8a1213852ddb50d562cb200518", optional = true }
 
 [dev-dependencies]
 # The directories SQLite tests keep their files in.
