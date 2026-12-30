@@ -595,8 +595,7 @@ fn ungrouped_node(node: &Node, answer: &Def, def: &Def) -> Result<()> {
         | Node::Prefix(column, _)
         | Node::Contains(column, _)
         | Node::Suffix(column, _)
-        | Node::Matches(column, _)
-        | Node::InSelect(column, ..) => ungrouped_name(column, answer, def),
+        | Node::Matches(column, _) => ungrouped_name(column, answer, def),
         Node::Area(..) => Err(refused(
             def,
             "an area filter is of a table's rows, never of groups",

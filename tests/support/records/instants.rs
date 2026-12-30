@@ -238,7 +238,6 @@ pub fn a_time_spec_is_kept_to_the_nanosecond_in_two_columns_and_a_key(maker: &dy
 /// A `TimeSpec` compares and sorts as its seconds, then its nanoseconds, across second
 /// boundaries and before 1970, given a guatiao `Timestamp` or RFC 3339 text; a number says no
 /// unit and is refused.
-#[allow(deprecated, reason = "in_select is kept working until it is removed")]
 pub fn a_time_spec_compares_and_orders_as_its_seconds_then_nanoseconds(maker: &dyn Maker) {
     let table = Table::new::<Stamp>("close_stamps").key(&["key"]);
     let store = maker.store(&named("close", 1, &[&table])).unwrap();
@@ -341,15 +340,6 @@ pub fn a_time_spec_compares_and_orders_as_its_seconds_then_nanoseconds(maker: &d
         ErrorKind::Usage,
         &["give a Timestamp or RFC 3339 text"],
     );
-    let refused = store
-        .read(|tx| {
-            tx.count(
-                &table,
-                &Filter::in_select("at", "SELECT 1", Vec::<Value>::new()),
-            )
-        })
-        .unwrap_err();
-    assert_refused(&refused, ErrorKind::Usage, &["in_select", "at"]);
 }
 
 /// An index on a `TimeSpec` is on its two columns, in order, and each store uses it for the row

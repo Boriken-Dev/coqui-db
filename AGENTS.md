@@ -561,7 +561,6 @@ impl Filter {
     pub fn at_or_past(order: &Order, cursor: &[Value]) -> Filter;  // the cursor's row too
     pub fn matches(column: &str, words: Words) -> Filter;          // by the column's text index
     pub fn within(area: Area) -> Filter;  pub fn intersects(area: Area) -> Filter;   // by the table's bounds index
-    #[deprecated] pub fn in_select<V: Into<Value>>(column: &str, select: &str, params: impl IntoIterator<Item = V>) -> Filter;
     pub fn and(self, other: Filter) -> Filter;  pub fn or(self, other: Filter) -> Filter;
     pub fn not(self) -> Filter;   // every row the filter does not answer, rows with empty columns included
 }
@@ -715,7 +714,7 @@ after them in `<name>_nsec`, held by `CHECK ("at_nsec" >= 0 AND "at_nsec" < 1000
 one is both columns empty, and a stored row with only one of them empty is `InvalidData` naming the
 row. It compares and orders as the row (`"at"`, `"at_nsec"`): an index or key naming it is on both
 columns in that order, and both stores use it for the row comparison a filter writes (SQLite reads
-row values since 3.15). `in_select` on one is `Usage`; `in_query` compares both columns.
+row values since 3.15). `in_query` compares both columns.
 A `Timestamp` is the store's own type, to the microsecond on both so they agree: PostgreSQL's
 `timestamptz`; SQLite's `INTEGER` of microseconds since 1970-01-01T00:00:00Z, held by `CHECK ("at"
 BETWEEN -62167219200000000 AND 253402300799999999)`. `native_timestamp(column)` declares one,
@@ -776,8 +775,8 @@ Kinds: an instant (a column, `now()`, a `Timestamp` value or RFC 3339 text), a s
 Instant plus or minus a span is an instant; a number added to an instant is `Usage` (it says no
 unit). `coalesce` takes the first that is not empty, of one kind. A `TimeSpec` stays exact to the
 nanosecond through the arithmetic; a `Timestamp` adds a span floored to the microsecond, and
-compares with a finer value as filters do (above). Nested columns and `in_select` are not
-expressions. Checked before anything is sent (`Usage`, naming the column).
+compares with a finer value as filters do (above). Nested columns are not expressions. Checked
+before anything is sent (`Usage`, naming the column).
 
 A table's revision moves on once per writing transaction, at its first write, and every row the
 transaction writes carries it; a write that ends in `Conflict` may still have moved it.
@@ -1003,26 +1002,6 @@ an index is made with the table, by `Step::add_index`, at adoption once the revi
 added, and carried by a `copy` into a table that declares it. At adoption the index is built in the
 transaction that adds the column, so on PostgreSQL under that table's exclusive lock. An adopted
 table's rows are at revision 0: a feed that starts past revision 0 skips them.
-
-`in_select(column, select, params)`, deprecated for `in_query`, is SQL `column IN (select)`: a set of any size, read by the
-database, so none of it is sent as a parameter (an `in_list` of tens of thousands of values passes
-the stores' parameter limits). `select` is one column of the SQL of the store the filter runs on,
-run as given in the filter's transaction (it may read any table, record tables included); its
-parameters are `$1`…`$n` for `params`, each named and none beyond, and the store numbers them after
-the rest of the filter's, so it combines with `and`, `or` and other `in_select`s. The text sits
-inside the store's own `IN (`…`\n)`, so it must read one way only there: it is held to a plain
-subset, checked against the store each time the filter runs (`find`, `count`, `delete_where`), and
-anything else is `Usage`. Both stores: ASCII, no control character but tab and line break; `'…'`
-strings and `"…"` names with a doubled quote as the only escape; no comments, backslash, `` ` `` or
-`;`; `$` only as a `$n` parameter between other words (`a$1` is refused); balanced parentheses. So
-`E'\''`, `U&'…'`, dollar quotes and `--` notes are refused by design: each store's lexer has corners
-(PostgreSQL ends `--` at a carriage return, SQLite reads `:a(…)` as one token) that would let such
-text end the clause. SQLite: no `?`, `:`, `@`, `#` or `[ ]`. PostgreSQL: `::` casts, `[ ]`, and `@`
-only in `@@`, `@>` and `<@` (`to_tsvector('simple', words) @@ plainto_tsquery('simple', $1)`); no
-other `:`, no `?` or `#`. Two valid forms fall outside it too: an array slice `a[1:2]` (its lone
-`:`), which has no form inside it, and a quote right after a word (`')'AND"key"`), which needs a
-space before the quote. A nested column is `Usage`; a mistake in the query itself is the
-database's error.
 
 `Store::open` and `with_database` bring the store up to the schema in one write transaction
 (serialized by an advisory lock on PostgreSQL), unless it already is ("One question", below). One
@@ -1387,7 +1366,7 @@ A `files:` location is `Unsupported` here.
 
 **Partial indexes.** `index_where(columns, only)` indexes only the rows the filter `only` answers.
 The filter is checked against the table at `build` like any (`Usage`), and written into the index
-with its values in place, so `in_query`, `in_select`, a cursor, a number that is not finite and
+with its values in place, so `in_query`, a cursor, a number that is not finite and
 text holding NUL are refused. A query uses it when its conditions imply `only`'s: PostgreSQL proves it from the
 values sent; SQLite asks that the same term appear in the query (`flag = 0` for
 `Filter::eq("flag", false)`). The index's name hashes its columns and `only`, so changing the

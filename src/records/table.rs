@@ -815,13 +815,12 @@ impl<T> Table<T> {
     /// whole one, which a query whose conditions include `only`'s can use.
     ///
     /// `only` is a filter of this table as [`Filter`] describes it, written into the index as
-    /// SQL with its values in place (a number that is not finite is refused);
-    /// a filter comparing with a query ([`Filter::in_query`], [`Filter::in_select`]) and a
-    /// cursor ([`Filter::past`]) are refused. `columns` may name [`REVISION`], as for
-    /// [`index`](Self::index). Each store reads it its own way, so a query uses the
-    /// index when its own conditions name the same columns and values (SQLite asks that they
-    /// appear in the query as they do in `only`). The index's name holds a hash of `only`:
-    /// changing it makes another index, for a step to add.
+    /// SQL with its values in place (a number that is not finite is refused); a filter comparing
+    /// with a query ([`Filter::in_query`]) and a cursor ([`Filter::past`]) are refused. `columns`
+    /// may name [`REVISION`], as for [`index`](Self::index). Each store reads it its own way, so
+    /// a query uses the index when its own conditions name the same columns and values (SQLite
+    /// asks that they appear in the query as they do in `only`). The index's name holds a hash of
+    /// `only`: changing it makes another index, for a step to add.
     pub fn index_where(self, columns: &[&str], only: &Filter) -> Self {
         let only = match &only.0 {
             Node::All => None,
@@ -1187,7 +1186,6 @@ fn fixed(node: &Node) -> core::result::Result<(), String> {
         _ => Ok(()),
     };
     match node {
-        Node::InSelect(..) => Err("an in_select filter is refused".to_owned()),
         Node::InQuery(..) => Err("an in_query filter is refused".to_owned()),
         Node::Past(_) => Err("a cursor is refused".to_owned()),
         Node::Not(inner) => fixed(inner),

@@ -9,7 +9,6 @@
     allow(dead_code, reason = "only a store reads a filter")
 )]
 
-use super::clause;
 use super::expr::{self, Term};
 use super::order::{Order, nullable};
 use super::query::Query;
@@ -41,7 +40,6 @@ pub(crate) enum Node {
     Prefix(String, String),
     Contains(String, String),
     Suffix(String, String),
-    InSelect(String, String, Vec<Value>),
     /// Columns compared with the rows a query answers, as a row when there are several.
     InQuery(Vec<String>, Box<Query>),
     /// Two expressions compared, as [`Expr::eq`](super::Expr::eq) and the others make them.
@@ -216,44 +214,6 @@ impl Filter {
         Self(Node::InQuery(
             columns.iter().map(|&column| column.to_owned()).collect(),
             Box::new(query),
-        ))
-    }
-
-    /// Rows whose `column` is one of the values the query `select` answers: SQL `column IN
-    /// (select)`, so a set of any size is never sent as parameters.
-    ///
-    /// `select` is a query of one column, in the SQL of the store the filter runs on, with
-    /// `$1`, `$2` and on for `params`, each named at least once and none beyond. The store
-    /// numbers them after the filter's own, so the filter combines with any other. It runs as
-    /// given, in the transaction the filter runs in: it may read any table, a record table
-    /// included, and a mistake in it is the database's error. A nested column is `Usage`.
-    ///
-    /// The text sits inside the store's own `IN ( )`, so it is held to a plain subset of SQL
-    /// that the store reads one way only, checked against the store each time the filter runs;
-    /// anything outside it is `Usage`. On both stores: ASCII, with no control character but a
-    /// tab and a line break; strings `'…'` and quoted names `"…"`, a doubled quote their only
-    /// escape; no comments, no backslash, no `` ` ``, no `;`; a `$` only as a `$n` parameter
-    /// between other words (not `a$1`); parentheses that balance. So `E'\''`, `U&'…'`, `$$…$$`
-    /// and `-- note` are refused by design. On SQLite, no `?`, `:`, `@`, `#` or `[ ]`, each of
-    /// which starts a parameter or a quoted name there. On PostgreSQL, `::` casts, `[ ]` and the
-    /// operators `@@`, `@>` and `<@`, and no other `:` or `@`, no `?` and no `#`.
-    ///
-    /// Deprecated: [`in_query`](Self::in_query) takes a typed [`Query`], which needs no SQL.
-    ///
-    /// ```compile_fail
-    /// #![deny(deprecated)]
-    /// let _ = coqui_db::records::Filter::in_select("id", "SELECT 1", Vec::<coqui_db::Value>::new());
-    /// ```
-    #[deprecated(note = "use Filter::in_query, which takes a typed Query and needs no SQL")]
-    pub fn in_select<V: Into<Value>>(
-        column: &str,
-        select: &str,
-        params: impl IntoIterator<Item = V>,
-    ) -> Self {
-        Self(Node::InSelect(
-            column.to_owned(),
-            select.to_owned(),
-            params.into_iter().map(Into::into).collect(),
         ))
     }
 
@@ -443,33 +403,6 @@ fn check(node: &Node, def: &Def, dialect: Option<Dialect>, negated: bool) -> Res
                 ))),
             }
         }
-        Node::InSelect(column, select, params) => {
-            match column_kind(def, column)? {
-                kind @ (ColumnKind::Nested | ColumnKind::Vector) => {
-                    return Err(whole_refused(def, column, kind));
-                }
-                ColumnKind::TimeSpec => {
-                    return Err(Error::usage(format!(
-                        "table {}: in_select compares one column, and time spec {column} is kept \
-                         in two, its seconds and its nanoseconds",
-                        def.name
-                    )));
-                }
-                _ => {}
-            }
-            // The text sits inside the store's own SQL: it is read as that store reads it. With
-            // no store (a partial index), it is refused elsewhere.
-            if let Some(dialect) = dialect {
-                let found = clause::parameters(select, dialect).map_err(|why| {
-                    Error::usage(format!(
-                        "table {}: an in_select query is refused on {dialect}: {why}",
-                        def.name
-                    ))
-                })?;
-                check_parameters(def, &found, params.len())?;
-            }
-            Ok(())
-        }
         Node::InQuery(columns, query) => check_in_query(def, columns, query, dialect, negated),
         Node::Expr(_, left, right) => expr::check_compare(def, left, right).map(|_| ()),
         Node::Past(cursor) => cursor.check(def),
@@ -585,27 +518,6 @@ impl Cursor {
             .zip(&self.values)
             .try_for_each(|(key, value)| check_value(def, &key.column, value))
     }
-}
-
-fn check_parameters(def: &Def, found: &[clause::Parameter], given: usize) -> Result<()> {
-    let named: Vec<u64> = found.iter().map(|parameter| parameter.number).collect();
-    let given = u64::try_from(given).unwrap_or(u64::MAX);
-    if let Some(number) = named
-        .iter()
-        .find(|number| **number == 0 || **number > given)
-    {
-        return Err(Error::usage(format!(
-            "table {}: an in_select query names ${number}, and {given} parameters are given",
-            def.name
-        )));
-    }
-    if let Some(unnamed) = (1..=given).find(|number| !named.contains(number)) {
-        return Err(Error::usage(format!(
-            "table {}: an in_select query never names ${unnamed}, which is given",
-            def.name
-        )));
-    }
-    Ok(())
 }
 
 /// `Usage` for `column`, of a `kind` read and written whole, in a comparison.

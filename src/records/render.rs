@@ -12,7 +12,6 @@
 
 use alloc::collections::BTreeSet;
 
-use super::clause;
 use super::derived;
 use super::expr::{self, Kind, Lowered, Render};
 use super::filter::{Cursor, Filter, Node, Op, Spatial, column_kind};
@@ -1733,20 +1732,6 @@ fn render(def: &Def, node: &Node, dialect: Dialect, place: &mut Place<'_>, scope
                 }
                 _ => format!("substr({}, -length({at})) = {at}", quote(column)),
             }
-        }
-        Node::InSelect(column, select, given) => {
-            // Refused in an index, the one place values are written, and by the filter's check
-            // when outside what a clause of this store takes.
-            let (Place::Sent(params), Ok(found)) = (place, clause::parameters(select, dialect))
-            else {
-                return "1 = 0".to_owned();
-            };
-            let by = u64::try_from(params.len()).unwrap_or(u64::MAX);
-            let select = clause::shifted(select, &found, by);
-            params.extend(given.iter().cloned().map(Param::Value));
-            // The closing parenthesis on a line of its own: a second guard, after the check that
-            // refuses comments, against a `--` that would hide it.
-            format!("{} IN ({select}\n)", quote(column))
         }
         Node::Expr(op, left, right) => {
             // Refused in an index, the one place values are written, and checked before.

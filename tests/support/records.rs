@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use coqui_db::records::{
-    Assigned, ColumnKind, Filter, Order, REVISION, RecordSchema, RecordTx, Retire, Step, Store,
-    Stored, Table,
+    Assigned, ColumnKind, Filter, Order, Query, REVISION, RecordSchema, RecordTx, Retire, Step,
+    Store, Stored, Table,
 };
 use coqui_db::{Error, ErrorKind, Settings, Text, Value};
 use guatiao::schema::SchemaRef;
@@ -634,6 +634,16 @@ pub fn a_filter_naming_an_unknown_column_is_usage_before_anything_is_sent(maker:
             Order::by_key(),
         ),
         ("a bool as 2", Filter::eq("flag", 2), Order::by_key()),
+        (
+            "unknown column compared with a query",
+            Filter::in_query("nope", Query::table(&table)),
+            Order::by_key(),
+        ),
+        (
+            "a nested column compared with a query",
+            Filter::in_query("extra", Query::table(&table)),
+            Order::by_key(),
+        ),
         ("unknown order", Filter::all(), Order::asc("nope")),
         ("nested order", Filter::all(), Order::desc("extra")),
     ];
@@ -3217,128 +3227,6 @@ fn flat_index_names(maker: &dyn Maker) -> Vec<String> {
         .collect()
 }
 
-fn job_keys(rows: &[Stored<JobV1>]) -> Vec<&str> {
-    rows.iter().map(|row| row.row.key.as_str()).collect()
-}
-
-/// A table of 75,000 keys made by SQL, more than either store takes as parameters.
-fn wanted_sql(database: &coqui_db::Database) -> &'static str {
-    match database.dialect() {
-        coqui_db::Dialect::Postgres => {
-            "CREATE TABLE wanted AS SELECT 'k' || g AS k, g AS w FROM generate_series(0, 74999) g"
-        }
-        _ => {
-            "CREATE TABLE wanted AS WITH RECURSIVE s(g) AS \
-             (SELECT 0 UNION ALL SELECT g + 1 FROM s WHERE g < 74999) \
-             SELECT 'k' || g AS k, g AS w FROM s"
-        }
-    }
-}
-
-#[allow(deprecated, reason = "in_select is kept working until it is removed")]
-pub fn in_select_asks_sql_for_the_values_and_composes(maker: &dyn Maker) {
-    let jobs = jobs_table("jobs");
-    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
-    let database = maker.database().unwrap();
-    database
-        .write(|tx| tx.batch(wanted_sql(&database)))
-        .unwrap();
-    store
-        .write(|tx| {
-            for (key, n) in [
-                ("k3", 3),
-                ("k12", 3),
-                ("k70000", 3),
-                ("k74999", 4),
-                ("x", 3),
-            ] {
-                tx.insert(&jobs, &job(key, n))?;
-            }
-            Ok::<_, Error>(())
-        })
-        .unwrap();
-    let find = |filter: &Filter| {
-        store
-            .read(|tx| tx.find(&jobs, filter, &Order::by_key(), usize::MAX))
-            .unwrap()
-    };
-
-    let every = Filter::in_select("key", "SELECT k FROM wanted", Vec::<Value>::new());
-    assert_eq!(job_keys(&find(&every)), ["k12", "k3", "k70000", "k74999"]);
-    assert_eq!(store.read(|tx| tx.count(&jobs, &every)).unwrap(), 4);
-
-    // The filter's own value is $1 when sent; the query's $1 and $2 follow it.
-    let composed = Filter::eq("n", 3)
-        .and(Filter::in_select(
-            "key",
-            "SELECT k FROM wanted WHERE w >= $1 AND k <> $2 AND k <> '$1'",
-            [Value::Int(5), text("k12")],
-        ))
-        .or(Filter::in_list("key", ["x"]));
-    assert_eq!(job_keys(&find(&composed)), ["k70000", "x"]);
-    let twice = Filter::in_select(
-        "n",
-        "SELECT w FROM wanted WHERE w = $1 OR w = $1 + 1",
-        [Value::Int(3)],
-    )
-    .and(Filter::in_select(
-        "key",
-        "SELECT k FROM wanted WHERE w < $1",
-        [Value::Int(50_000)],
-    ));
-    assert_eq!(job_keys(&find(&twice)), ["k12", "k3"]);
-
-    let removed = store
-        .write(|tx| {
-            tx.delete_where(
-                &jobs,
-                &Filter::in_select("key", "SELECT k FROM wanted WHERE w > $1", [70_000]),
-            )
-        })
-        .unwrap();
-    assert_eq!(removed, 1);
-    assert_eq!(job_keys(&find(&every)), ["k12", "k3", "k70000"]);
-
-    for (filter, said) in [
-        (
-            Filter::in_select("key", "SELECT k FROM wanted WHERE w = $2", [1]),
-            "names $2",
-        ),
-        (
-            Filter::in_select(
-                "key",
-                "SELECT k FROM wanted WHERE w = $0",
-                Vec::<Value>::new(),
-            ),
-            "names $0",
-        ),
-        (
-            Filter::in_select("key", "SELECT k FROM wanted WHERE k = '$1'", [1]),
-            "never names $1",
-        ),
-        (
-            Filter::in_select("nope", "SELECT k FROM wanted", Vec::<Value>::new()),
-            "no column nope",
-        ),
-    ] {
-        let refused = store.read(|tx| tx.find(&jobs, &filter, &Order::by_key(), 9));
-        let refused = refused.unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
-        assert!(refused.to_string().contains(said), "{said}: {refused}");
-    }
-    let nest = Table::new::<Nest>("nests").key(&["key"]);
-    let store = maker.store(&named("nests", 1, &[&nest])).unwrap();
-    let refused = store
-        .read(|tx| {
-            tx.count(
-                &nest,
-                &Filter::in_select("inner", "SELECT 1", Vec::<Value>::new()),
-            )
-        })
-        .unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
-}
-
 /// The indexes of `table` that hold some rows only, as `(name, definition)`.
 fn partial_indexes(database: &coqui_db::Database, table: &str) -> Vec<(String, String)> {
     let sql = match database.dialect() {
@@ -3400,7 +3288,6 @@ fn partial_items(only: &Filter) -> Table<Item> {
         )
 }
 
-#[allow(deprecated, reason = "in_select is kept working until it is removed")]
 pub fn a_partial_index_holds_the_rows_its_filter_answers(maker: &dyn Maker) {
     let table = partial_items(&Filter::eq("flag", false));
     let store = maker.store(&schema_of(1, &[&table])).unwrap();
@@ -3486,8 +3373,8 @@ pub fn a_partial_index_holds_the_rows_its_filter_answers(maker: &dyn Maker) {
 
     for (only, said) in [
         (
-            Filter::in_select("n", "SELECT 1", Vec::<Value>::new()),
-            "in_select",
+            Filter::in_query("n", Query::table(&jobs_table("jobs")).columns(&["n"])),
+            "in_query filter is refused",
         ),
         (Filter::gt("x", f64::NAN), "NaN"),
         (Filter::eq("nope", 1), "nope"),
@@ -3774,207 +3661,6 @@ pub fn a_declared_object_changes_only_with_the_version(maker: &dyn Maker) {
         assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
         assert!(refused.to_string().contains(said), "{said}: {refused}");
     }
-}
-
-#[allow(deprecated, reason = "in_select is kept working until it is removed")]
-pub fn in_select_text_stays_inside_its_parentheses(maker: &dyn Maker) {
-    let jobs = jobs_table("jobs");
-    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
-    store
-        .write(|tx| {
-            for (key, n) in [("a", 1), ("b", 2), ("c", 3)] {
-                tx.insert(&jobs, &job(key, n))?;
-            }
-            Ok::<_, Error>(())
-        })
-        .unwrap();
-    let none = Vec::<Value>::new;
-    let all = |store: &Store| store.read(|tx| tx.count(&jobs, &Filter::all())).unwrap();
-
-    // Text that closes the IN ( it is put in would turn a narrow filter into one of every row.
-    let escaped = Filter::eq("key", "nope").and(Filter::in_select(
-        "key",
-        "SELECT \"key\" FROM jobs WHERE 1 = 0) OR (1 = 1",
-        none(),
-    ));
-    let refused = store
-        .read(|tx| tx.find(&jobs, &escaped, &Order::by_key(), 9))
-        .unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
-    assert!(refused.to_string().contains("parenthes"), "{refused}");
-    let refused = store
-        .write(|tx| tx.delete_where(&jobs, &escaped))
-        .unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
-    assert_eq!(all(&store), 3, "no row removed");
-
-    for (select, said) in [
-        ("SELECT \"key\" FROM jobs WHERE (n > 1", "parenthes"),
-        ("SELECT \"key\" FROM jobs WHERE n > 1)", "parenthes"),
-        ("SELECT \"key\" FROM jobs; DELETE FROM jobs", ";"),
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = 'a", "ends inside"),
-        ("SELECT \"key\" FROM jobs /* open", "comment"),
-        ("SELECT \"key\" FROM jobs -- to the end", "comment"),
-        // `\'` inside E'' and a nested comment would hide a `)` from a plain reading.
-        (
-            "SELECT \"key\" FROM jobs WHERE \"key\" = E'\\' ' ) OR (1 = 1 --'\n",
-            "E''",
-        ),
-        (
-            "SELECT \"key\" FROM jobs /* /* */ '*/ ) OR (1 = 1 --'\n",
-            "comment",
-        ),
-    ] {
-        let filter = Filter::in_select("key", select, none());
-        let refused = store
-            .read(|tx| tx.find(&jobs, &filter, &Order::by_key(), 9))
-            .unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Usage, "{select}: {refused}");
-        assert!(refused.to_string().contains(said), "{select}: {refused}");
-    }
-    assert_eq!(all(&store), 3, "no row removed");
-
-    // Parentheses that close, and a `)`, `;` or `--` in a string or a quoted name, are kept.
-    let kept = Filter::in_select(
-        "key",
-        "SELECT \"key\" AS \")\"\"(\" FROM jobs WHERE (n > 1) AND \"key\" <> ')' AND \"key\" <> ';'\n\
-         \tAND \"key\" <> '-- /*' AND \"key\" <> 'it''s'",
-        none(),
-    );
-    let found = store
-        .read(|tx| tx.find(&jobs, &kept, &Order::by_key(), 9))
-        .unwrap();
-    assert_eq!(job_keys(&found), ["b", "c"]);
-}
-
-#[allow(deprecated, reason = "in_select is kept working until it is removed")]
-pub fn in_select_text_is_held_to_what_its_store_reads_one_way(maker: &dyn Maker) {
-    let postgres = maker.database().unwrap().dialect() == coqui_db::Dialect::Postgres;
-    let jobs = jobs_table("jobs");
-    let store = maker.store(&schema_of(1, &[&jobs])).unwrap();
-    store
-        .write(|tx| {
-            for (key, n) in [("a", 1), ("b", 2), ("c", 3)] {
-                tx.insert(&jobs, &job(key, n))?;
-            }
-            Ok::<_, Error>(())
-        })
-        .unwrap();
-    let all = || store.read(|tx| tx.count(&jobs, &Filter::all())).unwrap();
-    let found = |filter: &Filter| {
-        store
-            .read(|tx| tx.find(&jobs, filter, &Order::by_key(), 9))
-            .map(|found| {
-                job_keys(&found)
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-    };
-    let refused = |select: &str, params: Vec<Value>, said: &str| {
-        let filter = Filter::eq("key", "a").and(Filter::in_select("key", select, params));
-        let error = found(&filter).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Usage, "{select}: {error}");
-        assert!(error.to_string().contains("in_select"), "{select}: {error}");
-        assert!(error.to_string().contains(said), "{select}: {error}");
-        let error = store
-            .write(|tx| tx.delete_where(&jobs, &filter))
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Usage, "{select}: {error}");
-        assert_eq!(all(), 3, "{select}: no row removed");
-    };
-
-    // Texts that end their IN ( under one store's reading of a corner, refused on both.
-    refused(
-        "SELECT \"key\" FROM jobs WHERE 1 = 0 --\r) OR (1 = 1 --\n",
-        vec![],
-        "comment",
-    );
-    refused(
-        "SELECT \"key\" FROM jobs WHERE \"key\" = $\u{e9}$($\u{e9}$) OR (1 = 1 OR \"key\" = $\u{e9}$)$\u{e9}$",
-        vec![],
-        "$",
-    );
-    refused(
-        "SELECT \"key\" FROM jobs WHERE \"key\" = :a($1')) OR ((1 = 1 --'\n)",
-        vec![text("x")],
-        ":",
-    );
-    refused(
-        "SELECT \"key\" FROM jobs WHERE \"key\" = @a($1')) OR ((1 = 1 --'\n)",
-        vec![text("x")],
-        "@",
-    );
-    // SQLite reads `::` inside a variable's name, so the `(` after it is still the variable's.
-    refused(
-        "SELECT \"key\" FROM jobs WHERE \"key\" = :n::a($1')) OR ((1 = 1 --'\n)",
-        vec![text("x")],
-        ":",
-    );
-    refused("SELECT CASE WHEN 1 = 1 THEN$1 END", vec![], "$");
-    for (select, said) in [
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = E'a'", "E''"),
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = U&'a'", "E''"),
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = $$a$$", "$"),
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = '\u{e9}'", "ASCII"),
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = 'a'\r", "control"),
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = ?", "?"),
-        ("SELECT \"key\" FROM jobs WHERE \"key\" = `a`", "`"),
-    ] {
-        refused(select, vec![], said);
-    }
-
-    // What both read alike is kept: compound queries, strings, quoted names, parameters.
-    let compound = Filter::in_select(
-        "key",
-        "SELECT \"key\" FROM jobs WHERE n > $1 UNION SELECT 'a' EXCEPT SELECT \"key\" FROM jobs \
-         WHERE \"key\" = $2",
-        [Value::Int(1), text("c")],
-    );
-    assert_eq!(found(&compound).unwrap(), ["a", "b"]);
-    let both = Filter::in_select(
-        "key",
-        "SELECT \"key\" AS \"a \"\"b\"\"\" FROM jobs WHERE \"key\" <> 'it''s' \
-         INTERSECT SELECT \"key\" FROM jobs WHERE n < $1",
-        [Value::Int(3)],
-    );
-    assert_eq!(found(&both).unwrap(), ["a", "b"]);
-
-    // Each store's own operators, where only that store reads them.
-    let search = Filter::in_select(
-        "key",
-        "SELECT \"key\" FROM jobs WHERE to_tsvector('simple', \"key\") @@ plainto_tsquery('simple', $1)",
-        [text("b")],
-    );
-    let cast = Filter::in_select(
-        "key",
-        "SELECT \"key\"::text FROM jobs WHERE n::bigint > $1::bigint",
-        [Value::Int(1)],
-    );
-    let contained = Filter::in_select(
-        "key",
-        "SELECT \"key\" FROM jobs WHERE ARRAY[n] <@ ARRAY[1, 3]::bigint[] AND ARRAY[1, 2, 3]::bigint[] @> ARRAY[n]",
-        Vec::<Value>::new(),
-    );
-    if postgres {
-        assert_eq!(found(&search).unwrap(), ["b"]);
-        assert_eq!(found(&cast).unwrap(), ["b", "c"]);
-        assert_eq!(found(&contained).unwrap(), ["a", "c"]);
-        refused("SELECT \"key\" FROM jobs WHERE \"key\" = :a", vec![], ":");
-        refused("SELECT \"key\" FROM jobs WHERE \"key\" ? 'a'", vec![], "?");
-    } else {
-        for filter in [&search, &cast, &contained] {
-            let error = found(filter).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Usage, "{error}");
-        }
-        refused(
-            "SELECT \"key\" FROM jobs WHERE \"key\" = n::a($1')) OR ((1 = 1 --'\n)",
-            vec![text("x")],
-            ":",
-        );
-        refused("SELECT \"key\" FROM jobs WHERE \"key\" = [a]", vec![], "[");
-    }
-    assert_eq!(all(), 3);
 }
 
 #[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]

@@ -158,14 +158,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   copy step takes an assigned key across by position, between the record and beside it.
 - `Table::flatten` keeps a nested struct field as a column per field (`<column>_<field>`), so
   filters, orders and indexes reach inside it; flattening one a store holds is a copy step.
-- `Filter::in_select` answers the rows whose column is among the values an SQL query selects, its
-  parameters numbered after the filter's own, so a set of any size never crosses as parameters.
-  The text sits inside the store's own `IN (…)`, so it must read there as the store reads it: it
-  is held to a plain subset of SQL that the store it runs on reads one way only (ASCII; `'…'`
-  strings and `"…"` names, a doubled quote their only escape; `$n` parameters; no comments,
-  backslash, dollar quotes, `;` or unbalanced parentheses; on SQLite no `?`, `:`, `@`, `#` or
-  `[ ]`; on PostgreSQL `::`, `@@`, `@>` and `<@`), and anything else is `Usage`. `E'\''`, `U&'…'`
-  and the like are refused by design: write `''`.
 - Partial indexes, `Table::index_where(columns, &filter)`, and indexes and views declared in SQL
   beside a record schema's tables, `RecordSchemaBuilder::objects(Text)`: made where missing at each
   open, dropped by a copy that remakes a table under them and made again after it. A copy refuses
@@ -349,9 +341,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Deprecated
 
-- `Filter::in_select`: `Filter::in_query` takes a typed `Query` and needs no SQL.
 - `RecordSchemaBuilder::objects`: declare `Table::text_index`, `bounds_index` or `hash_index`, and
   take an object made by it over with `Step::replacing`.
+
+### Removed
+
+- `records::Filter::in_select`, the filter comparing a column with the values of an SQL text: use
+  `Filter::in_query` (or `tuple_in_query`), which takes a typed `Query`.
 
 ### Fixed
 

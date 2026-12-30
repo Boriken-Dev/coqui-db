@@ -518,6 +518,15 @@ pub fn in_query_compares_with_what_a_query_answers(maker: &dyn Maker) {
         ids(Filter::gt("id", 1).and(Filter::in_query("id", term(&tables, "x")))),
         [4]
     );
+    // The filter's values, those of each query and a list beside them are numbered apart.
+    let low = term(&tables, "x").filter(Filter::lt("item", 5));
+    assert_eq!(
+        ids(Filter::gt("id", 1)
+            .and(Filter::in_query("id", term(&tables, "x")))
+            .and(Filter::in_query("id", term(&tables, "y").union(low)))
+            .or(Filter::in_list("id", [5]))),
+        [4, 5]
+    );
     // An instant compares as itself: a time spec's two columns, a native instant's one.
     tables
         .store
