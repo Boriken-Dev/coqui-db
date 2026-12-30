@@ -1,15 +1,13 @@
-//! Record stores of PostgreSQL opened where the digest of a schema cannot be kept: by a role that
-//! may not write it, and while others read the table it is a new column of.
+//! Record stores of PostgreSQL opened where the digest of a schema cannot be kept, by a role that
+//! may not write it, or vouches for nothing.
 
 #![cfg(all(feature = "records", feature = "testing"))]
 
 mod support;
 
-use std::time::{Duration, Instant};
-
 use coqui_db::records::{RecordSchema, Store, Table};
 use coqui_db::testing::{TestSchema, admin};
-use coqui_db::{Error, ErrorKind, Location, Settings};
+use coqui_db::{ErrorKind, Location, Settings};
 use support::{POSTGRES_URL, Role, required};
 
 #[derive(guatiao::ToValue, guatiao::FromValue, guatiao::Schema, Debug, Clone, PartialEq)]
@@ -31,11 +29,6 @@ fn asked(location: &Location, schema: &RecordSchema) -> coqui_db::Result<u64> {
     Ok(store.database().unwrap().stats().statements)
 }
 
-/// Leaves the version table as a build that keeps no digest made it.
-fn before_digests(location: &Location) {
-    admin(location, "ALTER TABLE coqui_db_schema DROP COLUMN digest").unwrap();
-}
-
 #[test]
 #[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
 fn a_role_that_may_not_write_the_version_table_opens_the_store_every_time() {
@@ -46,16 +39,12 @@ fn a_role_that_may_not_write_the_version_table_opens_the_store_every_time() {
     let role = Role::new(&server, place.name());
     role.grant("SELECT");
     assert_eq!(asked(&role.location(), &notes).unwrap(), 1);
-    // With no digest kept, or no column for it, the store is checked whole by every open.
+    // With no digest kept, the store is checked whole by every open.
     admin(
         &place.location(),
         "UPDATE coqui_db_schema SET digest = NULL",
     )
     .unwrap();
-    for _ in 0..2 {
-        assert!(asked(&role.location(), &notes).unwrap() > 1);
-    }
-    before_digests(&place.location());
     for _ in 0..2 {
         assert!(asked(&role.location(), &notes).unwrap() > 1);
     }
@@ -65,31 +54,6 @@ fn a_role_that_may_not_write_the_version_table_opens_the_store_every_time() {
     // The owner's open keeps it, for the role too.
     assert!(asked(&place.location(), &notes).unwrap() > 1);
     assert_eq!(asked(&role.location(), &notes).unwrap(), 1);
-}
-
-#[test]
-#[ignore = "needs COQUI_SQL_TEST_POSTGRES_URL"]
-fn an_open_does_not_wait_for_readers_of_the_version_table() {
-    let server = required(POSTGRES_URL);
-    let place = TestSchema::create(&server).unwrap();
-    let location = place.location();
-    let notes = schema("notes");
-    asked(&location, &notes).unwrap();
-    before_digests(&location);
-    let reader = coqui_db::Database::builder(location.clone())
-        .open()
-        .unwrap();
-    reader
-        .read(|tx| {
-            tx.query("SELECT version FROM coqui_db_schema", &[])?;
-            let started = Instant::now();
-            assert!(asked(&location, &notes)? > 1);
-            assert!(started.elapsed() < Duration::from_secs(5));
-            Ok::<_, Error>(())
-        })
-        .unwrap();
-    assert!(asked(&location, &notes).unwrap() > 1, "it was not kept");
-    assert_eq!(asked(&location, &notes).unwrap(), 1);
 }
 
 /// A dump brings the digest along; the table it is restored to is another, so the first open

@@ -312,8 +312,7 @@ impl Schema {
     }
 
     /// Refuses a database whose tables lack a column the schema makes them with. A column this
-    /// build does not know is left alone, as an earlier build opening a later one's database
-    /// finds.
+    /// build does not know is left alone, as a build opening a database a later one wrote finds.
     fn check_columns(&self, tx: &mut Transaction<'_>, statements: &[Statement]) -> Result<()> {
         let tables = Self::table_columns(tx)?;
         let mut lacking = Vec::new();

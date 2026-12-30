@@ -54,8 +54,8 @@ on_each_store!(
     two_declarations_of_one_version_are_each_checked_after_the_other,
     a_changed_declaration_with_its_step_opens_and_is_then_one_question,
     a_newer_version_is_refused_by_the_one_question,
-    a_store_of_an_earlier_build_is_checked_whole_once,
-    a_digest_an_earlier_build_left_behind_vouches_for_nothing,
+    a_digest_left_at_another_version_vouches_for_nothing,
+    a_database_of_an_old_form_is_refused_and_left_as_it_is,
     a_read_only_open_takes_the_digest_and_never_writes_one,
     a_table_changed_by_hand_is_found_by_the_check_and_not_by_an_open,
     a_check_finds_a_unique_under_another_name_and_a_missing_index,
@@ -136,9 +136,7 @@ on_each_store!(
     the_store_clock_is_one_instant_per_transaction,
     an_instant_with_one_of_its_two_columns_empty_is_refused,
     a_column_named_as_an_instant_nanoseconds_is_refused,
-    an_old_instant_layout_is_schema_lacking_until_a_copy,
-    a_copy_converts_nanoseconds_since_1970_into_either_kind,
-    a_copy_converts_unix_seconds_into_either_kind,
+    an_instant_kept_in_one_column_is_schema_lacking,
     a_copy_converts_between_the_two_kinds,
     a_copy_refusing_an_instant_names_its_row_and_value,
     a_refusal_naming_a_row_carries_its_whole_key,
@@ -213,7 +211,7 @@ on_each_store!(
     instant_arithmetic_keeps_nanoseconds_and_refuses_reals,
     take_answers_rows_in_the_order_given,
     hold_itself_refuses_a_schema_a_newer_build_migrated,
-    counters_carry_their_schema_version_and_an_older_database_gains_it,
+    counters_carry_their_schema_version,
     a_write_beside_a_running_migration_is_refused_or_kept,
     a_migration_beside_a_hold_waits_or_refuses,
     a_held_claim_from_two_connections_has_one_winner,
@@ -222,7 +220,6 @@ on_each_store!(
     two_takes_share_the_mail_and_never_take_one_twice,
     a_held_count_then_insert_keeps_its_cap,
     two_held_elections_have_one_winner,
-    a_migration_by_an_earlier_build_is_still_refused,
 );
 
 #[test]
@@ -268,7 +265,7 @@ macro_rules! on_sqlite {
 
 on_sqlite!(
     vacuum_changes_no_answer_and_no_mapping_id_is_reused,
-    a_real_in_an_instant_column_is_refused_outside_a_copy,
+    a_real_in_an_instant_column_is_refused,
     a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy,
     an_integer_is_read_as_microseconds_only_with_its_range_check,
     a_sqlite_write_holds_the_lock_from_begin,

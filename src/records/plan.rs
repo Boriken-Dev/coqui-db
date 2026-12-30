@@ -357,24 +357,14 @@ impl<'a> TxState<'a> {
         }
     }
 
-    /// Notes the counters a `hold` took: `rows` are each table's name, counter and owning
-    /// schema's stored version, as the database answered them.
-    pub(crate) fn held(
-        &mut self,
-        tables: &[String],
-        rows: &[(String, i64, Option<i64>)],
-    ) -> Result<()> {
+    /// Notes the counters a `hold` took: `rows` are each table's name, counter and the version
+    /// of its owning schema that it carries, as the database answered them.
+    pub(crate) fn held(&mut self, tables: &[String], rows: &[(String, i64, i64)]) -> Result<()> {
         for table in tables {
             let Some((_, revision, version)) = rows.iter().find(|(name, ..)| name == table) else {
                 return Err(no_counter(table));
             };
-            let version = version.ok_or_else(|| {
-                Error::new(
-                    ErrorKind::SchemaLacking,
-                    format!("the record schema owning table {table} has no version kept"),
-                )
-            })?;
-            self.check_version(table, version)?;
+            self.check_version(table, *version)?;
             self.counters
                 .insert(table.clone(), Counter::Locked(*revision));
         }
@@ -382,7 +372,7 @@ impl<'a> TxState<'a> {
         Ok(())
     }
 
-    /// Notes `table`'s counter taken at `revision`, its owning schema stored at `version`.
+    /// Notes `table`'s counter taken at `revision`, of version `version` of its owning schema.
     pub(crate) fn locked(&mut self, table: &str, revision: i64, version: i64) -> Result<()> {
         self.check_version(table, version)?;
         self.counters
@@ -390,7 +380,7 @@ impl<'a> TxState<'a> {
         Ok(())
     }
 
-    /// Notes `table`'s counter moved to `revision`, its owning schema stored at `version`.
+    /// Notes `table`'s counter moved to `revision`, of version `version` of its owning schema.
     pub(crate) fn moved(&mut self, table: &str, revision: i64, version: i64) -> Result<()> {
         if let Some(Counter::Locked(locked)) = self.counter(table)
             && locked.checked_add(1) != Some(revision)
@@ -517,7 +507,7 @@ mod tests {
         state
             .held(
                 &["b".to_owned(), "c".to_owned()],
-                &[("c".to_owned(), 4, Some(1)), ("b".to_owned(), 2, Some(1))],
+                &[("c".to_owned(), 4, 1), ("b".to_owned(), 2, 1)],
             )
             .unwrap();
         assert_eq!(state.stamp("b"), Some(3));

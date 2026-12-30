@@ -80,7 +80,7 @@ fn plus_micros(at: Timestamp, micros: i64) -> Timestamp {
     )
 }
 
-/// The nanoseconds since 1970 an earlier layout kept for `at`.
+/// The nanoseconds from 1970 to `at`.
 fn nanos(at: Timestamp) -> i64 {
     let whole = i128::from(at.seconds()) * 1_000_000_000 + i128::from(at.nanoseconds());
     i64::try_from(whole).expect("an instant 64 bits of nanoseconds hold")
@@ -922,64 +922,6 @@ pub fn a_column_named_as_an_instant_nanoseconds_is_refused(_maker: &dyn Maker) {
     }
 }
 
-/// How an earlier build kept an instant in one column.
-#[derive(Clone, Copy, Debug)]
-enum Old {
-    /// An integer of nanoseconds since 1970-01-01T00:00:00Z.
-    Nanos,
-    /// A double of Unix seconds.
-    Seconds,
-}
-
-impl Old {
-    fn value(self, at: Timestamp) -> Value {
-        match self {
-            Old::Nanos => Value::Int(nanos(at)),
-            Old::Seconds => {
-                Value::Real(at.seconds() as f64 + f64::from(at.nanoseconds() / 1_000) / 1e6)
-            }
-        }
-    }
-}
-
-/// The table `table` declares, at version 1 of the schema `schema`, as an earlier build left
-/// it: each instant in one column as `old` kept it, holding `rows`.
-fn old_table(
-    maker: &dyn Maker,
-    schema: &str,
-    table: &Table<Seen>,
-    old: Old,
-    rows: &[(i64, Value, Value)],
-) {
-    drop(maker.store(&named(schema, 1, &[table])).unwrap());
-    let database = maker.database().unwrap();
-    let name = table_name(table);
-    let (int, instant, strict) = match (database.dialect(), old) {
-        (coqui_db::Dialect::Postgres, Old::Nanos) => ("BIGINT", "BIGINT", ""),
-        (coqui_db::Dialect::Postgres, Old::Seconds) => ("BIGINT", "DOUBLE PRECISION", ""),
-        (_, Old::Nanos) => ("INTEGER", "INTEGER", " STRICT"),
-        (_, Old::Seconds) => ("INTEGER", "REAL", " STRICT"),
-    };
-    database
-        .write(|tx| {
-            tx.batch(&format!("DROP TABLE {name}"))?;
-            tx.batch(&format!(
-                "CREATE TABLE {name} (\"key\" {int} NOT NULL, \"at\" {instant} NOT NULL, \
-                 \"maybe\" {instant}, coqui_db_revision {int} NOT NULL DEFAULT 0, \
-                 PRIMARY KEY (\"key\")){strict}"
-            ))?;
-            for (key, at, maybe) in rows {
-                tx.execute(
-                    &format!("INSERT INTO {name} (\"key\", \"at\", \"maybe\") VALUES ($1, $2, $3)"),
-                    &[Value::Int(*key), at.clone(), maybe.clone()],
-                )?;
-            }
-            Ok::<_, Error>(())
-        })
-        .unwrap();
-    without_digests(maker);
-}
-
 /// The name of the table `table` declares.
 fn table_name(table: &Table<Seen>) -> String {
     table.name().to_owned()
@@ -1003,174 +945,58 @@ fn rows_of_seen(store: &Store, table: &Table<Seen>) -> Vec<Seen> {
         .collect()
 }
 
-/// A table keeping its instants as an earlier build did, in one column, is not read as either
-/// kind: the store refuses it, naming each column, until a copy converts it. On SQLite an
-/// integer is refused as a `Timestamp` too, since nothing in its type tells microseconds from
-/// nanoseconds.
-pub fn an_old_instant_layout_is_schema_lacking_until_a_copy(maker: &dyn Maker) {
-    for (old, native) in [
-        (Old::Nanos, false),
-        (Old::Nanos, true),
-        (Old::Seconds, false),
-        (Old::Seconds, true),
-    ] {
-        let name = format!("old_{old:?}_{native}").to_ascii_lowercase();
-        let table = if native {
-            timestamp_table(&name)
-        } else {
-            timespec_table(&name)
-        };
-        let rows = [(1, old.value(at(1_766_000_000, 123_456_000)), Value::Null)];
-        old_table(maker, &name, &table, old, &rows);
-        let refused = maker.store(&named(&name, 1, &[&table])).unwrap_err();
-        assert_refused(
-            &refused,
-            ErrorKind::SchemaLacking,
-            &[
-                &format!("column at of table {name}"),
-                &format!("column maybe of table {name}"),
-                "a copy converts it",
-            ],
-        );
-        let store = maker.store(&copied(&name, &table, &table)).unwrap();
-        assert_eq!(
-            rows_of_seen(&store, &table),
-            [Seen {
-                key: 1,
-                at: at(1_766_000_000, 123_456_000),
-                maybe: None,
-            }]
-        );
-    }
-}
-
-/// A copy reads the nanoseconds since 1970 an earlier build kept: exactly into a `TimeSpec`,
-/// floored to the microsecond into a `Timestamp` (toward the past, before 1970 too).
-pub fn a_copy_converts_nanoseconds_since_1970_into_either_kind(maker: &dyn Maker) {
-    let rows = [
-        (1, at(1_766_000_000, 123_456_789), None),
-        (2, at(-2, 500_000_000), Some(at(-1, 999_999_999))),
-        (3, at(0, 1), Some(at(-9_223_372_037, 145_224_192))),
-        (4, at(9_223_372_036, 854_775_807), Some(at(0, 0))),
-    ];
-    let old: Vec<(i64, Value, Value)> = rows
-        .iter()
-        .map(|(key, at, maybe)| {
-            (
-                *key,
-                Old::Nanos.value(*at),
-                maybe.map_or(Value::Null, |maybe| Old::Nanos.value(maybe)),
-            )
-        })
-        .collect();
-    for native in [false, true] {
-        let name = if native { "ns_natives" } else { "ns_spans" };
-        let table = if native {
-            timestamp_table(name)
-        } else {
-            timespec_table(name)
-        };
-        old_table(maker, name, &table, Old::Nanos, &old);
-        let store = maker.store(&copied(name, &table, &table)).unwrap();
-        let expected: Vec<Seen> = rows
-            .iter()
-            .map(|(key, at, maybe)| {
-                let kept = |at: Timestamp| if native { floor_microseconds(at) } else { at };
-                Seen {
-                    key: *key,
-                    at: kept(*at),
-                    maybe: maybe.map(kept),
-                }
-            })
-            .collect();
-        assert_eq!(rows_of_seen(&store, &table), expected, "{name}");
-        let database = store.database().unwrap();
-        if native {
-            assert_eq!(expected[1].maybe, Some(at(-1, 999_999_000)));
-        } else {
-            assert_eq!(
-                first_row(
-                    database,
-                    "SELECT \"at\", \"at_nsec\", \"maybe\", \"maybe_nsec\" FROM ns_spans \
-                     WHERE \"key\" = 2",
-                    &[]
-                ),
-                [
-                    Value::Int(-2),
-                    Value::Int(500_000_000),
-                    Value::Int(-1),
-                    Value::Int(999_999_999)
-                ]
+/// A table keeping each instant in one column, as a number, is not read as either kind: the
+/// store refuses it, naming each column, and so does a copy from the table as declared.
+pub fn an_instant_kept_in_one_column_is_schema_lacking(maker: &dyn Maker) {
+    let database = maker.database().unwrap();
+    let (int, real, strict) = if is_postgres(&database) {
+        ("BIGINT", "DOUBLE PRECISION", "")
+    } else {
+        ("INTEGER", "REAL", " STRICT")
+    };
+    for (unit, instant) in [("nanos", int), ("seconds", real)] {
+        for native in [false, true] {
+            let name = format!("one_{unit}_{native}");
+            let table = if native {
+                timestamp_table(&name)
+            } else {
+                timespec_table(&name)
+            };
+            drop(maker.store(&named(&name, 1, &[&table])).unwrap());
+            database
+                .write(|tx| {
+                    tx.batch(&format!("DROP TABLE {name}"))?;
+                    tx.batch(&format!(
+                        "CREATE TABLE {name} (\"key\" {int} NOT NULL, \"at\" {instant} NOT NULL, \
+                         \"maybe\" {instant}, coqui_db_revision {int} NOT NULL DEFAULT 0, \
+                         PRIMARY KEY (\"key\")){strict}"
+                    ))?;
+                    tx.execute(
+                        &format!("INSERT INTO {name} (\"key\", \"at\") VALUES (1, 5)"),
+                        &[],
+                    )
+                })
+                .unwrap();
+            without_digests(maker);
+            let refused = maker.store(&named(&name, 1, &[&table])).unwrap_err();
+            assert_refused(
+                &refused,
+                ErrorKind::SchemaLacking,
+                &[
+                    &format!("column at of table {name}"),
+                    &format!("column maybe of table {name}"),
+                    "a copy converts it from a `from`",
+                ],
+            );
+            let refused = maker.store(&copied(&name, &table, &table)).unwrap_err();
+            assert_refused(
+                &refused,
+                ErrorKind::SchemaLacking,
+                &[&format!("column at of table {name}"), "holds no instant"],
             );
             assert_eq!(
-                first_row(
-                    database,
-                    "SELECT \"maybe\", \"maybe_nsec\" FROM ns_spans WHERE \"key\" = 1",
-                    &[]
-                ),
-                [Value::Null, Value::Null]
-            );
-        }
-    }
-}
-
-/// A copy reads the double of Unix seconds an earlier build kept to its nearest microsecond,
-/// the second floored (-1.5 is 1969-12-31T23:59:58.5Z), into either kind; an empty one is
-/// empty in both columns of a `TimeSpec`.
-pub fn a_copy_converts_unix_seconds_into_either_kind(maker: &dyn Maker) {
-    let rows = [
-        (1, Value::Real(-1.5), Value::Null, at(-2, 500_000_000), None),
-        (
-            2,
-            Value::Real(10_413_792_000.5),
-            Value::Real(-11_676_096_000.0),
-            at(year_2300().seconds(), 500_000_000),
-            Some(year_1600()),
-        ),
-        (
-            3,
-            Value::Real(1_766_000_000.123_456),
-            Value::Real(0.000_001),
-            at(1_766_000_000, 123_456_000),
-            Some(at(0, 1_000)),
-        ),
-    ];
-    let old: Vec<(i64, Value, Value)> = rows
-        .iter()
-        .map(|(key, at, maybe, _, _)| (*key, at.clone(), maybe.clone()))
-        .collect();
-    let expected: Vec<Seen> = rows
-        .iter()
-        .map(|(key, _, _, at, maybe)| Seen {
-            key: *key,
-            at: *at,
-            maybe: *maybe,
-        })
-        .collect();
-    for native in [false, true] {
-        let name = if native { "s_natives" } else { "s_spans" };
-        let table = if native {
-            timestamp_table(name)
-        } else {
-            timespec_table(name)
-        };
-        old_table(maker, name, &table, Old::Seconds, &old);
-        let store = maker.store(&copied(name, &table, &table)).unwrap();
-        assert_eq!(rows_of_seen(&store, &table), expected, "{name}");
-        if !native {
-            assert_eq!(
-                first_row(
-                    store.database().unwrap(),
-                    "SELECT \"at\", \"at_nsec\", \"maybe\", \"maybe_nsec\" FROM s_spans \
-                     WHERE \"key\" = 1",
-                    &[]
-                ),
-                [
-                    Value::Int(-2),
-                    Value::Int(500_000_000),
-                    Value::Null,
-                    Value::Null
-                ]
+                first_row(&database, &format!("SELECT count(\"at\") FROM {name}"), &[]),
+                [Value::Int(1)]
             );
         }
     }
@@ -1229,29 +1055,42 @@ pub fn a_copy_converts_between_the_two_kinds(maker: &dyn Maker) {
     assert_eq!(index_columns(&database, &index), ["at", "at_nsec"]);
 }
 
-/// An instant a copy cannot convert is refused naming the table, the row's key, the column and
-/// the value, every row kept: a double that is no instant, and one past 9999.
+/// An instant a copy cannot read is refused naming the table, the row's key, the column and the
+/// value, every row kept: one past 9999, into either kind.
 pub fn a_copy_refusing_an_instant_names_its_row_and_value(maker: &dyn Maker) {
-    for (native, (key, value, said)) in [false, true].into_iter().zip([
-        (5, Value::Real(f64::INFINITY), "inf Unix seconds"),
-        (
-            6,
-            Value::Real(253_402_300_800.0),
-            "outside the instants a record keeps",
-        ),
-    ]) {
+    for (native, key) in [(false, 5), (true, 6)] {
         let name = format!("refused_{key}");
+        let spans = timespec_table(&name);
+        let store = maker.store(&named(&name, 1, &[&spans])).unwrap();
+        store
+            .write(|tx| {
+                for key in [1, key] {
+                    let row = Seen {
+                        key,
+                        at: at(1_766_000_000, 0),
+                        maybe: None,
+                    };
+                    tx.insert(&spans, &row)?;
+                }
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        drop(store);
+        let database = maker.database().unwrap();
+        database
+            .write(|tx| {
+                tx.execute(
+                    &format!("UPDATE {name} SET \"at\" = 253402300800 WHERE \"key\" = {key}"),
+                    &[],
+                )
+            })
+            .unwrap();
         let table = if native {
             timestamp_table(&name)
         } else {
             timespec_table(&name)
         };
-        let rows = [
-            (1, Value::Real(1_766_000_000.0), Value::Null),
-            (key, value, Value::Null),
-        ];
-        old_table(maker, &name, &table, Old::Seconds, &rows);
-        let refused = maker.store(&copied(&name, &table, &table)).unwrap_err();
+        let refused = maker.store(&copied(&name, &spans, &table)).unwrap_err();
         assert_refused(
             &refused,
             ErrorKind::InvalidData,
@@ -1259,10 +1098,10 @@ pub fn a_copy_refusing_an_instant_names_its_row_and_value(maker: &dyn Maker) {
                 &format!("table {name}"),
                 &format!("row keyed {key}"),
                 "column at",
-                said,
+                "253402300800 seconds",
+                "outside the instants a record keeps",
             ],
         );
-        let database = maker.database().unwrap();
         assert_eq!(
             first_row(&database, &format!("SELECT count(*) FROM {name}"), &[]),
             [Value::Int(2)]
@@ -1398,8 +1237,8 @@ pub fn plain_sql_writes_both_kinds_from_the_clock_and_from_parameters(maker: &dy
 }
 
 /// A table that is not STRICT takes a real number from SQL into an INTEGER column. The store
-/// reads it as nothing: not as seconds, which would mix two units in one column.
-pub fn a_real_in_an_instant_column_is_refused_outside_a_copy(maker: &dyn Maker) {
+/// reads it as no instant: not as seconds, which would mix two units in one column.
+pub fn a_real_in_an_instant_column_is_refused(maker: &dyn Maker) {
     let spans = timespec_table("mixed_spans");
     let natives = timestamp_table("mixed_natives");
     let store = maker
@@ -1465,18 +1304,14 @@ pub fn a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy(make
         .write(|tx| {
             tx.batch(
                 "CREATE TABLE seen_loose (\"key\" INTEGER NOT NULL, \"at\" INTEGER NOT NULL, \
-                 \"maybe\" INTEGER, PRIMARY KEY (\"key\"))",
+                 \"at_nsec\" INTEGER NOT NULL, \"maybe\" INTEGER, \"maybe_nsec\" INTEGER, \
+                 PRIMARY KEY (\"key\"))",
             )?;
             tx.execute(
-                "INSERT INTO seen_loose (\"key\", \"at\") VALUES (1, 1766000000123456789)",
+                "INSERT INTO seen_loose (\"key\", \"at\", \"at_nsec\") \
+                 VALUES (1, 1766000000, 123456789)",
                 &[],
-            )?;
-            // What plain SQL can still do to such a table: a real number in an INTEGER column.
-            tx.execute(
-                "INSERT INTO seen_loose (\"key\", \"at\") VALUES (2, 2.25)",
-                &[],
-            )?;
-            Ok::<_, Error>(())
+            )
         })
         .unwrap();
     let adopted = RecordSchema::builder("loose", 1)
@@ -1491,7 +1326,7 @@ pub fn a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy(make
         &[
             "table seen_loose is not STRICT",
             "(at, maybe)",
-            "a copy converts it",
+            "a copy remakes a table",
         ],
     );
 
@@ -1504,19 +1339,11 @@ pub fn a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy(make
     let store = maker.store(&copied).unwrap();
     assert_eq!(
         rows_of_seen(&store, &table),
-        [
-            Seen {
-                key: 1,
-                at: at(1_766_000_000, 123_456_789),
-                maybe: None,
-            },
-            // The copy reads a real number as the Unix seconds an older layout kept.
-            Seen {
-                key: 2,
-                at: at(2, 250_000_000),
-                maybe: None,
-            },
-        ]
+        [Seen {
+            key: 1,
+            at: at(1_766_000_000, 123_456_789),
+            maybe: None,
+        }]
     );
     let probe = store
         .database()
@@ -1530,9 +1357,32 @@ pub fn a_table_not_strict_holding_an_instant_is_schema_lacking_until_a_copy(make
     drop(maker.store(&copied).unwrap());
 }
 
-/// SQLite keeps a `Timestamp` as an INTEGER, as an earlier build kept nanoseconds, so the type
-/// alone cannot tell them apart: an INTEGER is adopted as microseconds only with the range check
-/// this crate declares on one, and a copy reads one without it as nanoseconds.
+/// An instant another program counts in nanoseconds.
+#[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]
+pub struct Counted {
+    pub key: i64,
+    pub at: i64,
+    pub maybe: Option<i64>,
+}
+
+fn nanoseconds_to_instants(old: guatiao::Value) -> Result<guatiao::Value, MapError> {
+    let old = Counted::from_value(&old)?;
+    let instant = |nanoseconds: i64| {
+        let after = u32::try_from(nanoseconds.rem_euclid(1_000_000_000)).expect("under a second");
+        at(nanoseconds.div_euclid(1_000_000_000), after)
+    };
+    Seen {
+        key: old.key,
+        at: instant(old.at),
+        maybe: old.maybe.map(instant),
+    }
+    .to_value()
+    .map_err(|_| MapError::bad_value("a record"))
+}
+
+/// SQLite keeps a `Timestamp` as an INTEGER, which could as well count another unit, so the type
+/// alone says nothing: an INTEGER is adopted as microseconds only with the range check this
+/// crate declares on one. A copy converts one without it from a `from` that declares a number.
 pub fn an_integer_is_read_as_microseconds_only_with_its_range_check(maker: &dyn Maker) {
     let plain = timestamp_table("seen_plain");
     let checked = timestamp_table("seen_checked");
@@ -1565,31 +1415,43 @@ pub fn an_integer_is_read_as_microseconds_only_with_its_range_check(maker: &dyn 
             Ok::<_, Error>(())
         })
         .unwrap();
-    let adopted = |table: &Table<Seen>, version: i64| {
+    let adopted = |table: &Table<Seen>| {
         let name = table_name(table);
-        let schema = RecordSchema::builder(&name, version)
+        RecordSchema::builder(&name, 1)
             .table(table)
-            .existing(1, &[&name]);
-        if version == 1 {
-            schema.build().unwrap()
-        } else {
-            schema
-                .step(2, Step::copy(table, &name, Ok))
-                .build()
-                .unwrap()
-        }
+            .existing(1, &[&name])
+            .build()
+            .unwrap()
     };
-    let refused = maker.store(&adopted(&plain, 1)).unwrap_err();
+    let refused = maker.store(&adopted(&plain)).unwrap_err();
     assert_refused(
         &refused,
         ErrorKind::SchemaLacking,
         &[
             "column at of table seen_plain",
-            "may be the nanoseconds since 1970",
+            "may count another unit than microseconds",
             "a copy converts it",
         ],
     );
-    let store = maker.store(&adopted(&plain, 2)).unwrap();
+    let converted = |step: Step| {
+        RecordSchema::builder("seen_plain", 2)
+            .table(&plain)
+            .existing(1, &["seen_plain"])
+            .step(2, step)
+            .build()
+            .unwrap()
+    };
+    let refused = maker
+        .store(&converted(Step::copy(&plain, "seen_plain", Ok)))
+        .unwrap_err();
+    assert_refused(
+        &refused,
+        ErrorKind::SchemaLacking,
+        &["column at of table seen_plain", "holds no instant"],
+    );
+    let numbers = Table::new::<Counted>("seen_plain").key(&["key"]);
+    let step = Step::copy(&numbers, "seen_plain", nanoseconds_to_instants);
+    let store = maker.store(&converted(step)).unwrap();
     assert_eq!(
         rows_of_seen(&store, &plain),
         [Seen {
@@ -1599,7 +1461,7 @@ pub fn an_integer_is_read_as_microseconds_only_with_its_range_check(maker: &dyn 
         }]
     );
     drop(store);
-    let store = maker.store(&adopted(&checked, 1)).unwrap();
+    let store = maker.store(&adopted(&checked)).unwrap();
     assert_eq!(
         rows_of_seen(&store, &checked),
         [Seen {
@@ -1837,45 +1699,23 @@ pub fn a_refusal_naming_a_row_carries_its_whole_key(maker: &dyn Maker) {
         assert_names_the_secret_row(&refused, &[&format!("copying table {name}"), said]);
     }
 
-    // An earlier layout: Unix seconds in one column, which a copy reads.
-    let old = Table::new::<Held>("held_old").key(&["key"]);
-    drop(maker.store(&named("held_old", 1, &[&old])).unwrap());
-    let (real, strict) = if is_postgres(&database) {
-        ("DOUBLE PRECISION", "")
-    } else {
-        ("REAL", " STRICT")
-    };
-    let bytes = if is_postgres(&database) {
-        "BYTEA"
-    } else {
-        "BLOB"
-    };
+    // A copy of a row whose instant is past what a record keeps.
+    let past = Table::new::<Held>("held_past").key(&["key"]);
+    drop(held(maker, "held_past", &past));
     database
-        .write(|tx| {
-            tx.batch("DROP TABLE held_old")?;
-            tx.batch(&format!(
-                "CREATE TABLE held_old (\"key\" TEXT NOT NULL, \"at\" {real} NOT NULL, \
-                 \"maybe\" {real}, \"tags\" {bytes} NOT NULL, \
-                 coqui_db_revision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\"key\")){strict}"
-            ))?;
-            tx.execute(
-                "INSERT INTO held_old (\"key\", \"at\", \"tags\") VALUES ($1, $2, $3)",
-                &[
-                    text(SECRET_KEY),
-                    Value::Real(f64::INFINITY),
-                    Value::Bytes(vec![0xff]),
-                ],
-            )
-        })
+        .write(|tx| tx.execute("UPDATE held_past SET \"at\" = 253402300800", &[]))
         .unwrap();
     let refused = maker
         .store(
-            &RecordSchema::builder("held_old", 2)
-                .table(&old)
-                .step(2, Step::copy(&old, "held_old", Ok))
+            &RecordSchema::builder("held_past", 2)
+                .table(&past)
+                .step(2, Step::copy(&past, "held_past", Ok))
                 .build()
                 .unwrap(),
         )
         .unwrap_err();
-    assert_names_the_secret_row(&refused, &["table held_old", "column at", "inf"]);
+    assert_names_the_secret_row(
+        &refused,
+        &["table held_past", "column at", "253402300800 seconds"],
+    );
 }

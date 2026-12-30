@@ -761,7 +761,7 @@ Plain SQL, for each kind (`$n` parameters as the store binds them):
   rounded instant, so 1734567890999999 µs shows `…:51`; `datetime("at" / 1000000, 'unixepoch')`
   (integer division, toward zero) shows the second it falls in, from 1970 on.
 
-A table that keeps instants as an earlier build did converts with one copy step (Limits, below).
+A table that keeps instants as numbers, in one column, converts with one copy step (Limits, below).
 
 **Expressions.** An `Expr` is worked out by the database for each row: `update_where` sets columns
 from them, and `Expr::eq` and the other comparisons make a `Filter` of two (`and`, `or`, any read or
@@ -847,19 +847,15 @@ write never deadlock. On SQLite, whose write transaction holds the whole databas
 the versions only.
 
 **Rolling deploys.** Each counter carries the version of its schema, and each counter read (a
-`hold`, a transaction's first write to a table) checks the higher of the row's version and the
-schema's kept version in `coqui_db_schema`, in the same statement, so a migration by an earlier
-build, which raises the kept version and leaves the counters as they were, is seen too. When a newer build migrated the database since this store opened it, the write is
-`SchemaNewer` and nothing is written; a version below the store's is `SchemaLacking`. No extra
-round trip. A migration takes its schema's counters, in `hold`'s order, and sets their version
-before its first step: a writer that comes after waits on them and is refused once the migration
-commits (PostgreSQL reads a row again after waiting on its lock, never a table joined to it), and
-one that comes first makes the migration wait for it to commit. A writer that read a table and
-has not yet taken its counter can meet a migration in a deadlock; the database fails one, the
-migration runs again (at most 4 runs) and `Store::write` runs the writer again. A database kept
-by an earlier build gains `coqui_db_revisions.version` at its next open, filled from each
-schema's kept version in `coqui_db_schema`; a counter an earlier build still adds carries none,
-and the kept version stands alone for it.
+`hold`, a transaction's first write to a table) checks it, in the same statement. When a newer
+build migrated the database since this store opened it, the write is `SchemaNewer` and nothing is
+written; a version below the store's is `SchemaLacking`. No extra round trip. A migration takes
+its schema's counters, in `hold`'s order, and sets their version before its first step: a writer
+that comes after waits on them and is refused once the migration commits (PostgreSQL reads a row
+again after waiting on its lock, never a table joined to it), and one that comes first makes the
+migration wait for it to commit. A writer that read a table and has not yet taken its counter can
+meet a migration in a deadlock; the database fails one, the migration runs again (at most 4 runs)
+and `Store::write` runs the writer again.
 
 **Unique constraints.** `unique(name, columns)` declares a UNIQUE constraint outside the key, named
 (the name is what `Error::constraint` gives back): PostgreSQL `ALTER TABLE … ADD CONSTRAINT "name"
@@ -1009,6 +1005,12 @@ another schema declaring it is `Usage`. Table names compare without letter case 
 compares them (owners, steps, copies, `retire`), as SQLite compares them, on both databases: a
 declared table, or a copy's `from`, whose name differs only by case from a table in the database is
 `Usage` and changes nothing.
+
+**A database of another form.** A database whose `coqui_db_schema` has no `digest` column, or whose
+`coqui_db_revisions` has no `version` column, was made by an earlier build of coqui-db, and this
+build neither reads nor changes it: every open, a read-only one included, and `Store::check` are
+`SchemaLacking`, naming the table and the column, and nothing changes. A build at coqui-db 8fb9006
+brings it up.
 
 **Claims and Leases on records** (`records::{Claims, Cap, Claimed, Full, Leases, LeaseRecord}`; `sqlite` or `postgres`).
 A claim is a holder and an end in two columns of a record, taken through the layer that reads the
@@ -1245,28 +1247,21 @@ digest, so an attached one asks its own question, and a new or changed one costs
   missing, a counter's row deleted or its version changed). **`Store::check`** finds it: the full
   check of every schema the store has opened or attached, in one read transaction with no lock, on a read-only store too; `SchemaLacking` names what is missing or
   otherwise (a declared unique held under another name, and a counter of another version than the
-  schema's, which may refuse its table's writers, included), and nothing is made, changed or written.
+  schema's, which refuses its table's writers, included), and nothing is made, changed or written.
   To have the next open go the full way instead, and make again what an open makes, clear the
   digest: `UPDATE coqui_db_schema SET digest = NULL WHERE name = '…'`.
 - A read-only open takes the digest and never writes one; with none it checks whole each time.
 - On PostgreSQL the digest names the table that keeps it (its OID), so one that a dump brought along
   vouches for nothing: the first open of a restored database checks it whole. A SQLite file copied is
   the same database.
-- **Beside builds of commit 02411b6 and before**, which know no digest: a store they made gets the full
-  check once, then its digest. They open and write a store that has one, and leave it as it was. It
-  does not hold once such a build runs a step (it raises the version, which the digest covers) or retires
-  the schema (the digest goes with the row). What such a build can change unseen, at the same version: the
-  name of a unique constraint, where it declares one of the same columns under another name; and an index,
-  view or trigger of another schema that a step of its own names in `replacing` or `dropping`.
-  This build's such steps clear the digest of every other schema. So programs that share a database
-  move to this build together; one left behind is safe to run, and `Store::check` says whether it changed any of these.
+- A step that drops what it names (`replacing`, `dropping`) clears the digest of every other schema,
+  so the next open of each checks it whole.
 - An opener at version V does not wait for an upgrade to V+1 that is running: it opens on V, as a process
   that opened a second earlier has, and once the upgrade commits its writes are refused (`SchemaNewer`)
   by the version the counters carry.
-- A role that may read `coqui_db_schema` and not write it opens the store and keeps no digest. Adding the
-  column to a store of an earlier build waits at most 0.5 s for its readers, else the open succeeds
-  without it and the next one tries again. Either is logged at `warn`, with the schema, what it costs
-  (every open checks all of its tables under the lock) and the failure that says why.
+- A role that may read `coqui_db_schema` and not write it opens the store and keeps no digest. That is
+  logged at `warn`, with the schema, what it costs (every open checks all of its tables under the lock)
+  and the failure that says why.
 
 `attach` brings another schema up to date on the store's database as `with_database` does, and makes
 its tables usable from the store's transactions, so one `write` changes tables of several schemas
@@ -1323,7 +1318,7 @@ does not check a view. It is never a step.
   nullability (a key column may be nullable) and, on PostgreSQL, for text the collation `"C"` the
   schema needs: otherwise `SchemaLacking`, naming each. An instant column must be of its kind's
   exact shape: a `TimeSpec` both columns, a `Timestamp` one `timestamptz` (PostgreSQL) or one
-  `INTEGER` with the range CHECK above (SQLite); an earlier layout or the other kind is
+  `INTEGER` with the range CHECK above (SQLite); any other layout, the other kind included, is
   `SchemaLacking`, naming the column, until a `copy` converts it. On SQLite a table holding an
   instant column must also be `STRICT`, as the store makes every table: one that is not would take
   a real number from SQL there. A table made outside the store under a declared name is checked and
@@ -1513,27 +1508,17 @@ Limits:
   those go with it. On SQLite a view over the table is found by the names its SQL reads, so a view
   reading a column or alias of the table's name counts too.
 - `retire` cannot see a store open in another process: retire a schema nothing uses.
-- A table an earlier build made keeps an instant in one column: commit ef9e4e5 as a
-  `BIGINT`/`INTEGER` of nanoseconds since 1970, commit 9037993 and before as `REAL`/`DOUBLE
-  PRECISION` Unix seconds. Opening it is `SchemaLacking`, naming each column, until a `copy` from the
-  table as declared now converts every row: `.step(2, Step::copy(&table, "seen", Ok))`. The copy
-  reads nanoseconds exactly into a `TimeSpec` and floored to the microsecond into a `Timestamp`
-  (integer division toward the past, before 1970 too), and seconds to their nearest microsecond
-  into either, computed exactly from the double, a tie going to the even microsecond (as
-  PostgreSQL's `to_timestamp` breaks a tie: 1766000000.0078125 is `….007812`), the second floored
-  (-1.5 is 1969-12-31T23:59:58.5Z); a table that kept instants as
-  Unix seconds in a `number` field converts the same way once the field is declared a `Timestamp`.
-  `to_timestamp` computes in floating point, so away from ties it can differ from the copy by a
-  microsecond or more (most near 1970 and near 9999): checked against it, the copy is the exact one.
-  A copy converts between the two kinds as well (into a `Timestamp` floored), and an index on the
-  instant is carried. A value no instant can be (a double that is not finite, or one past 9999)
-  refuses the copy naming the row, every row kept. Outside a copy a real number in an instant
-  column is `InvalidData`, naming the table, the row's key, the column and the number.
-- SQLite types a `Timestamp`'s microseconds as an `INTEGER`, as commit ef9e4e5 typed nanoseconds,
-  so nothing in the type tells them apart. The store reads an `INTEGER` column as a `Timestamp`
-  only when the table's SQL (`sqlite_master.sql`) holds the range CHECK it gives one, `CHECK ("at"
-  BETWEEN -62167219200000000 AND 253402300799999999)`, spelled so; any other is `SchemaLacking`
-  until a copy, which reads it as nanoseconds. A table made by hand to be adopted as a `Timestamp`
+- A copy converts an instant between the two kinds (into a `Timestamp` floored), and an index on the
+  instant is carried. A table that keeps instants as numbers, in one column, is `SchemaLacking` until a
+  `copy` from a `from` that declares them as the numbers they are, its `convert` making each a
+  `Timestamp`. An instant a copy cannot read (one past 9999) refuses it, naming the row, every row
+  kept. A real number in an instant column, which only SQL writes, is `InvalidData`, naming the table,
+  the row's key, the column and the number.
+- SQLite types a `Timestamp`'s microseconds as an `INTEGER`, which could as well count another unit,
+  so nothing in the type says which. The store takes an `INTEGER` column for a `Timestamp` only when
+  the table's SQL (`sqlite_master.sql`) holds the range CHECK it gives one, `CHECK ("at" BETWEEN
+  -62167219200000000 AND 253402300799999999)`, spelled so; any other is `SchemaLacking` until a copy
+  from a `from` that declares it as a number. A table made by hand to be adopted as a `Timestamp`
   spells that CHECK.
 - `<name>_nsec` is reserved beside each instant column, of either kind, so a table converts
   between them: a column of that name (in any letter case), or an instant column whose name leaves
@@ -1541,9 +1526,6 @@ Limits:
 - A `Timestamp` keeps 0000 to 9999 on both stores. PostgreSQL's `timestamptz` holds more, and a
   value SQL wrote past either end is `InvalidData` naming the row when read; to PostgreSQL year 0
   is `0001 BC`. A `timestamptz(p)` of fewer digits is `SchemaLacking`.
-- A table an earlier build made (commit 0f0649b and before) keeps what it got then: a revision
-  column with no default and, when a copy made it in place on PostgreSQL, a primary key named
-  `coqui_db_copy_<hash>_pkey`. Nothing alters or renames it; a later copy of the table makes it new.
 - An opener that has something to make, step or check whole waits for another's upgrade within
   `lock_timeout` and `statement_timeout` (the shorter; 15 s by default; `busy_timeout`, 30 s, on
   SQLite), then fails `TimedOut`: a healthy opener still ends so when the making takes longer, as

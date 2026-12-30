@@ -416,9 +416,6 @@ pub(crate) enum Layout {
     /// A `Timestamp`: its microseconds since 1970, which SQLite keeps and PostgreSQL's
     /// `timestamptz` is read as.
     Micros,
-    /// An instant in one column, as an earlier layout kept it: an integer of nanoseconds since
-    /// 1970-01-01T00:00:00Z, or a real number of Unix seconds. Only a copy reads it.
-    Single,
 }
 
 /// How each column of `def` is kept in a table this crate made.
@@ -472,7 +469,6 @@ pub(crate) fn from_stored(def: &Def, layouts: &[Layout], stored: Vec<Value>) -> 
                 instant_of_timespec(name, first, second)
             }
             Layout::Micros => instant_of_micros(name, first),
-            Layout::Single => instant_of_single(name, first),
         };
         match read {
             Ok(cell) => cells.push(cell),
@@ -538,28 +534,6 @@ fn instant_of_micros(name: &str, micros: Value) -> core::result::Result<Value, S
         Value::Real(number) => Err(format!(
             "column {name} holds the real number {number:?}, where whole microseconds are kept"
         )),
-        _ => Err(format!(
-            "column {name} holds a value of another kind than an instant"
-        )),
-    }
-}
-
-/// The instant an instant column of an earlier layout keeps in one column: an integer is
-/// nanoseconds since 1970-01-01T00:00:00Z, a real number Unix seconds.
-fn instant_of_single(name: &str, value: Value) -> core::result::Result<Value, String> {
-    match value {
-        Value::Null => Ok(Value::Null),
-        Value::Int(nanoseconds) => instant::instant_of(nanoseconds)
-            .map(|at| Value::Text(at.to_string()))
-            .ok_or_else(|| format!("column {name} holds {nanoseconds} nanoseconds, no instant")),
-        Value::Real(seconds) => instant::instant_of_seconds(seconds)
-            .map(|at| Value::Text(at.to_string()))
-            .ok_or_else(|| {
-                format!(
-                    "column {name} holds {seconds:?} Unix seconds, outside the instants a record \
-                     keeps, {INSTANTS}"
-                )
-            }),
         _ => Err(format!(
             "column {name} holds a value of another kind than an instant"
         )),

@@ -12,6 +12,7 @@ use super::instant;
 use super::plan::Param;
 use super::render::{self, OnConflict};
 use super::row::{self, KeyGiven, Layout};
+use super::schema::RecordSchema;
 use super::sql::{
     Catalog, REVISIONS, add_counter, columns, counters, create_indexes, create_table, held_uniques,
     index_name, keeps_microseconds, last_assigned, made_name, make_uniques, names, quote,
@@ -40,11 +41,12 @@ pub(super) fn copy(
     from: &Def,
     into: &Def,
     version: i64,
-    owner: &str,
+    schema: &RecordSchema,
     convert: Converter<'_>,
     dropping: &[String],
 ) -> Result<()> {
     let dialect = tx.dialect();
+    let owner = schema.name.as_str();
     let tables = names(tx, &Catalog::Tables)?;
     if !tables.contains(&from.name.to_ascii_lowercase()) {
         return Err(Error::new(
@@ -84,8 +86,8 @@ pub(super) fn copy(
             )?;
         }
     }
-    add_counter(tx, &into.name, owner)?;
-    let (moved, _) = run_given(tx, &render::bump(&into.name, dialect))?;
+    add_counter(tx, &into.name, schema)?;
+    let (moved, _) = run_given(tx, &render::bump(&into.name))?;
     let revision = moved
         .first()
         .map(|row| row.int(0))
@@ -200,13 +202,13 @@ pub(super) fn copy(
 }
 
 /// How the table `from` keeps each of its columns, as the database holds it, and what a query
-/// reads each with. An instant column may be in an earlier layout or of the other kind: a
-/// `TimeSpec` when its nanoseconds column is there, else a `Timestamp` when the database keeps
-/// microseconds (PostgreSQL's `timestamptz`, SQLite's INTEGER with this crate's range check),
-/// else one column of an earlier layout, an integer of nanoseconds or a real number of seconds.
+/// reads each with. An instant column may be of the other kind than `from` declares: a
+/// `TimeSpec` when its nanoseconds column is there, else a `Timestamp`, which the database keeps
+/// as microseconds (PostgreSQL's `timestamptz`, SQLite's INTEGER with this crate's range check).
 ///
-/// Refuses (`SchemaLacking`) a vector column the database keeps as anything but vectors of the
-/// length `from` declares, and a nested one it keeps vectors in: neither reads as the other.
+/// Refuses (`SchemaLacking`) an instant column the database keeps as neither, a vector column it
+/// keeps as anything but vectors of the length `from` declares, and a nested one it keeps
+/// vectors in: none reads as the other.
 fn stored_layouts(tx: &mut Transaction<'_>, from: &Def) -> Result<(Vec<Layout>, Vec<String>)> {
     let dialect = tx.dialect();
     let have = columns(tx, &from.name)?;
@@ -231,18 +233,26 @@ fn stored_layouts(tx: &mut Transaction<'_>, from: &Def) -> Result<(Vec<Layout>, 
         } else if have.contains_key(&nanoseconds_column(name).to_ascii_lowercase()) {
             Layout::TimeSpec
         } else {
-            let kind = have
-                .get(&name.to_ascii_lowercase())
-                .map_or("", |stored| stored.kind.as_str());
-            let microseconds = match dialect {
-                Dialect::Postgres => kind.starts_with("timestamptz"),
-                _ => kind == "INTEGER" && keeps_microseconds(tx, &from.name, name)?,
-            };
-            if microseconds {
-                Layout::Micros
-            } else {
-                Layout::Single
+            // A column that is not there is left to the query that reads it.
+            if let Some(stored) = have.get(&name.to_ascii_lowercase()) {
+                let kind = stored.kind.as_str();
+                let microseconds = match dialect {
+                    Dialect::Postgres => kind.starts_with("timestamptz"),
+                    _ => kind == "INTEGER" && keeps_microseconds(tx, &from.name, name)?,
+                };
+                if !microseconds {
+                    return Err(Error::new(
+                        ErrorKind::SchemaLacking,
+                        format!(
+                            "a copy from table {} declares it otherwise: column {name} of table {} \
+                             is {kind} and holds no instant as this crate keeps one: declare it in \
+                             the copy's `from` as it is kept, and convert the value",
+                            from.name, from.name
+                        ),
+                    ));
+                }
             }
+            Layout::Micros
         };
         match layout {
             Layout::TimeSpec => {

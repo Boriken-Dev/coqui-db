@@ -369,7 +369,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ),
     (
         "sql coqui_db_revisions",
-        "CREATE TABLE coqui_db_revisions (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, revision INTEGER NOT NULL, version INTEGER)",
+        "CREATE TABLE coqui_db_revisions (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL)",
     ),
     (
         "sql coqui_db_schema",
@@ -379,7 +379,7 @@ const EXPECTED: &[(&str, &str)] = &[
         "sql wide",
         "CREATE TABLE \"wide\" (\"key\" TEXT NOT NULL, \"big\" INTEGER NOT NULL, \"small\" INTEGER NOT NULL, \"real\" REAL NOT NULL, \"negative_zero\" REAL NOT NULL, \"tiny\" REAL NOT NULL, \"huge\" REAL NOT NULL, \"text\" TEXT NOT NULL, \"bytes\" BLOB NOT NULL, \"flag\" INTEGER NOT NULL, \"at\" INTEGER NOT NULL, \"at_nsec\" INTEGER NOT NULL CHECK (\"at_nsec\" >= 0 AND \"at_nsec\" < 1000000000), \"before\" INTEGER NOT NULL, \"before_nsec\" INTEGER NOT NULL CHECK (\"before_nsec\" >= 0 AND \"before_nsec\" < 1000000000), \"maybe\" BLOB, \"inner\" BLOB NOT NULL, \"shape\" BLOB NOT NULL, \"scores\" BLOB NOT NULL, \"tags\" BLOB NOT NULL, \"any\" BLOB NOT NULL, \"coqui_db_revision\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\"key\")) STRICT",
     ),
-    ("digest", "1 b050eca5e06a36abdb65b5e84b7aa9b7"),
+    ("digest", "1 06ea45dd615e0b95edb0dcdc9e56f5a0"),
     (
         "columns",
         "key,big,small,real,negative_zero,tiny,huge,text,bytes,flag,at,at_nsec,before,before_nsec,maybe,inner,shape,scores,tags,any,coqui_db_revision",

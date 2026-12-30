@@ -107,19 +107,6 @@ fn run(maker: &dyn Maker, statement: &str) {
         .unwrap();
 }
 
-/// The version table as a build that keeps no digest made it.
-fn before_digests(maker: &dyn Maker) {
-    run(maker, "ALTER TABLE coqui_db_schema DROP COLUMN digest");
-}
-
-fn keeps_digests(maker: &dyn Maker) -> bool {
-    maker
-        .database()
-        .unwrap()
-        .read_one("SELECT digest FROM coqui_db_schema", &[])
-        .is_ok()
-}
-
 pub fn an_open_with_everything_in_place_asks_one_question(maker: &dyn Maker) {
     for count in [1, 7, 28] {
         let schema = many(&format!("asks{count}"), 1, count);
@@ -345,24 +332,9 @@ pub fn a_newer_version_is_refused_by_the_one_question(maker: &dyn Maker) {
     );
 }
 
-/// A database a build that knows no digest made: it is checked whole once, then vouched for.
-pub fn a_store_of_an_earlier_build_is_checked_whole_once(maker: &dyn Maker) {
-    let (one, two) = (many("early_a", 1, 3), many("early_b", 1, 2));
-    asked(maker, &one);
-    asked(maker, &two);
-    before_digests(maker);
-    assert!(asked(maker, &one) > 1);
-    assert_eq!(asked(maker, &one), 1);
-    let kept = digests(maker);
-    assert!(kept[0].1.is_some(), "{kept:?}");
-    assert_eq!(kept[1], ("early_b".to_owned(), None), "each has its own");
-    assert!(asked(maker, &two) > 1);
-    assert_eq!(asked(maker, &two), 1);
-}
-
-/// What a build that knows no digest does to a store that has one: it raises the version and
-/// leaves the digest, or retires the schema and makes it again.
-pub fn a_digest_an_earlier_build_left_behind_vouches_for_nothing(maker: &dyn Maker) {
+/// A digest kept of an older version vouches for nothing, and neither does a schema's row made
+/// again by hand with none.
+pub fn a_digest_left_at_another_version_vouches_for_nothing(maker: &dyn Maker) {
     let name = "behind";
     let v1 = named(name, 1, &[&Table::new::<Entry>(name).key(&["id"])]);
     asked(maker, &v1);
@@ -460,11 +432,6 @@ pub fn a_read_only_open_takes_the_digest_and_never_writes_one(maker: &dyn Maker)
     let reader = maker.read_only_store(&schema).expect("checked whole");
     assert!(sent(&reader) > 1);
     assert_eq!(digests(maker), [("read".to_owned(), None)]);
-    before_digests(maker);
-    maker
-        .read_only_store(&schema)
-        .expect("a version table with no digest");
-    assert!(!keeps_digests(maker), "a reader adds no column");
     // What a writer would have made is still lacking to a reader.
     let refused = maker.read_only_store(&many("read", 2, 3)).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
@@ -587,9 +554,12 @@ pub fn a_check_names_a_counter_of_another_version(maker: &dyn Maker) {
             &format!("UPDATE coqui_db_revisions SET version = {version} WHERE tbl = 'tallied_1'"),
         );
         let written = store.write(|tx| tx.put(&table, &entry("a", 1)));
-        if version == 2 {
-            assert_eq!(written.unwrap_err().kind(), ErrorKind::SchemaNewer);
-        }
+        let refused = if version == 2 {
+            ErrorKind::SchemaNewer
+        } else {
+            ErrorKind::SchemaLacking
+        };
+        assert_eq!(written.unwrap_err().kind(), refused);
         assert_eq!(asked(maker, &schema), 1, "an open does not see it");
         let found = store.check().unwrap_err();
         assert_eq!(found.kind(), ErrorKind::SchemaLacking, "{found}");
@@ -610,14 +580,102 @@ pub fn a_check_names_a_counter_of_another_version(maker: &dyn Maker) {
             .write(|tx| tx.put(&table, &entry("a", version)))
             .unwrap();
     }
-    // One an earlier build added carries none, and the schema's own version stands for it.
-    run(
-        maker,
-        "UPDATE coqui_db_revisions SET version = NULL WHERE tbl = 'tallied_1'",
-    );
-    store.check().unwrap();
-    run(maker, "ALTER TABLE coqui_db_revisions DROP COLUMN version");
-    store.check().unwrap();
+}
+
+/// Everything the database holds: its catalog, and the rows of the store's three tables.
+fn content(maker: &dyn Maker) -> Vec<coqui_db::Answer> {
+    let database = maker.database().unwrap();
+    let catalog = if database.dialect() == Dialect::Postgres {
+        "SELECT c.relname::text, c.relkind::text, a.attname::text, \
+         pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_attribute a \
+         ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+         WHERE n.nspname = current_schema() ORDER BY 1, 3"
+    } else {
+        "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+    };
+    [
+        catalog,
+        "SELECT * FROM coqui_db_schema ORDER BY 1",
+        "SELECT * FROM coqui_db_revisions ORDER BY 1",
+        "SELECT * FROM old_rows ORDER BY 1",
+    ]
+    .map(|sql| database.read_statement(sql, &[]).unwrap())
+    .to_vec()
+}
+
+/// A database whose bookkeeping lacks a column the store writes is refused by every open and
+/// check, naming the column, and nothing in it changes.
+pub fn a_database_of_an_old_form_is_refused_and_left_as_it_is(maker: &dyn Maker) {
+    let rows = Table::new::<Entry>("old_rows").key(&["id"]);
+    let v1 = named("old", 1, &[&rows]);
+    let store = maker.store(&v1).unwrap();
+    store.write(|tx| tx.insert(&rows, &entry("a", 1))).unwrap();
+    // A version with a step and a new table, so an open that went on would change something.
+    let wider = Table::new::<Wider>("old_rows").key(&["id"]);
+    let added = Table::new::<Entry>("old_added").key(&["id"]);
+    let v2 = RecordSchema::builder("old", 2)
+        .table(&wider)
+        .table(&added)
+        .step(2, Step::add_column("old_rows", "more"))
+        .build()
+        .unwrap();
+    let int = if maker.database().unwrap().dialect() == Dialect::Postgres {
+        "BIGINT"
+    } else {
+        "INTEGER"
+    };
+    let no_version = "table coqui_db_revisions lacks column version";
+    let no_digest = "table coqui_db_schema lacks column digest";
+    for (versioned, digested) in [(false, true), (true, false), (false, false)] {
+        let digest = if digested { ", digest TEXT" } else { "" };
+        let version = if versioned {
+            format!(", version {int}")
+        } else {
+            String::new()
+        };
+        run(
+            maker,
+            &format!(
+                "DROP TABLE coqui_db_schema; DROP TABLE coqui_db_revisions; \
+                 CREATE TABLE coqui_db_schema \
+                 (name TEXT PRIMARY KEY, version {int} NOT NULL{digest}); \
+                 CREATE TABLE coqui_db_revisions \
+                 (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, revision {int} NOT NULL{version}); \
+                 INSERT INTO coqui_db_schema (name, version) VALUES ('old', 1); \
+                 INSERT INTO coqui_db_revisions (tbl, owner, revision) \
+                 VALUES ('old_rows', 'old', 1)"
+            ),
+        );
+        if versioned {
+            run(maker, "UPDATE coqui_db_revisions SET version = 1");
+        }
+        let lacking: Vec<&str> = [(!digested, no_digest), (!versioned, no_version)]
+            .into_iter()
+            .filter_map(|(lacks, column)| lacks.then_some(column.trim_start_matches("table ")))
+            .collect();
+        let before = content(maker);
+        let refusals = [
+            store.check().unwrap_err(),
+            maker.store(&v1).unwrap_err(),
+            maker.store(&v2).unwrap_err(),
+            maker.read_only_store(&v1).unwrap_err(),
+        ];
+        for refused in refusals {
+            assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
+            let said = refused.to_string();
+            let parts = [
+                "made by an earlier build of coqui-db",
+                "a build at coqui-db 8fb9006 brings it up",
+            ];
+            for part in lacking.iter().copied().chain(parts) {
+                assert!(said.contains(part), "{said}");
+            }
+        }
+        assert_eq!(content(maker), before);
+    }
 }
 
 /// While another connection holds the write lock openers take turns on, an open with nothing to

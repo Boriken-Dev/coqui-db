@@ -78,13 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   planning 16-18 ms down to 3 ms, empty claim 13-17 ms down to 3 ms; 500 values: 100 ms down to 7 ms).
 - An open of a database that already is as declared asks one question, takes no lock and ends there,
   whatever the number of tables: a record store keeps a digest of each schema beside its version
-  (`coqui_db_schema.digest`, a new column, filled by the first open of an existing store, which checks
-  it whole), and a `Schema` reads its version, names, columns and seed counts in one statement. An
+  (`coqui_db_schema.digest`), and a `Schema` reads its version, names, columns and seed counts in one statement. An
   opener with nothing to do no longer waits for, or times out behind, one that is making tables.
 - `Store::check`, the whole check of every schema a store has opened or attached, on demand: an open
   that finds its digest does not look for what was changed by hand since. It names a counter of another
   version than its schema's too.
-- A digest that cannot be kept (a role that may not write it, a table others are reading) is logged at
+- A digest that cannot be kept (a role that may not write it) is logged at
   `warn`, with what it costs and why: the open succeeds, and so does every later one, checking whole.
 - The whole check of a record schema reads the catalog in the same few statements for any number of
   tables, and a read-only open that finds a declared unique under another name says so as
@@ -129,15 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   reads back as that text. `<column>_nsec` is reserved beside each instant column. A `TimeSpec`
   with one of its two columns empty is `InvalidData` naming the row. Inside a nested field an
   instant is kept whole. `RecordTx::now` answers the database's clock as a `Timestamp`, one
-  instant per transaction.
-- **Breaking** for a table made by commit ef9e4e5, which kept an instant as one 64-bit integer of
-  nanoseconds since 1970, and by commit 9037993 and earlier, which kept Unix seconds as a double:
-  opening it is `SchemaLacking`, naming each column, until a copy step from the table as now
-  declared (`Step::copy(&table, "name", Ok)`) converts every row, nanoseconds exactly into a
-  `TimeSpec` and floored into a `Timestamp`, seconds to their nearest microsecond into either. A
-  copy also converts between the two kinds. On SQLite an `INTEGER` is adopted as a `Timestamp`
-  only with the range CHECK the store gives one, so a table of nanoseconds is never read as
-  microseconds.
+  instant per transaction. A copy converts between the two kinds. On SQLite an `INTEGER` is
+  adopted as a `Timestamp` only with the range CHECK the store gives one, so an integer that
+  counts another unit is never read as microseconds.
 - Records across schemas: `Store::attach` brings another named schema up to date on the store's
   database and lets one `Store::write` change its tables and the store's own atomically, each table
   kept with the one schema that owns it; `RecordTx::sql` runs SQL in the records' transaction, and
@@ -205,10 +198,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `AnyTable` names tables of several record types in one slice.
 - Records: every counter carries its schema's version (`coqui_db_revisions.version`), which a
   migration sets before its first step with the counters locked, and every counter read checks in
-  the same statement, with the schema's kept version when that is higher (a migration by an
-  earlier build), so a store a newer build has migrated under is `SchemaNewer` at its next
-  write, nothing written, including a writer that waited on the migration. A database kept by an
-  earlier build gains the column at its next open, filled from each schema's kept version.
+  the same statement, so a store a newer build has migrated under is `SchemaNewer` at its next
+  write, nothing written, including a writer that waited on the migration.
 - Records: `RecordTx::update_where` sets columns from expressions on every row a filter answers;
   `increment` adds to an integer field, inserting the row when it is missing, and answers the value
   after; `take` removes rows and answers them in the order given; `counter` and `counter_of`
@@ -347,6 +338,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   under such an index or view refuses until the step's `dropping` names it. Every database is
   checked whole at its next open, its digest being another, and `Store::retire` no longer
   clears the digests of the other schemas.
+- The bring-up of a database an earlier build made: one whose `coqui_db_schema` has no `digest`
+  column, or whose `coqui_db_revisions` has no `version` column, is `SchemaLacking` at every open
+  and check, naming the column, and is left as it is; a build at coqui-db 8fb9006 brings it up. A
+  copy no longer reads an instant kept in one column of nanoseconds or seconds: its `from` declares
+  such a column as the number it is, and `convert` makes the instant.
 
 ### Fixed
 
@@ -366,17 +362,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   naming that side's column; it named the first side's. `Order::reversed` twice is equal to the
   order (`==`), as an explicit placement that is the default for its direction is none.
 
-- Records: a copy reads a double of Unix seconds to its nearest microsecond exactly, from the
-  double's mantissa and exponent, a tie going to the even microsecond as PostgreSQL's
-  `to_timestamp` rounds one. Within about 8192 s of 1970 a double a hair from half a microsecond
-  could land a microsecond off, and a tie went up.
-
-- Records: a real number in a timestamp column is read as Unix seconds only by a copy converting a
-  table of an older layout; on any other read it is `InvalidData`, naming the table, the row's key,
-  the column and the number. It read as seconds everywhere, so a SQLite table that is not STRICT,
-  where SQL can write a real into an INTEGER column and keeps a whole one as an integer, mixed
-  seconds with nanoseconds. On SQLite a table holding a timestamp column must be STRICT: an
-  adopted one that is not is `SchemaLacking` until a copy into its own name remakes it.
+- Records: a real number in a timestamp column is `InvalidData`, naming the table, the row's key,
+  the column and the number. It read as Unix seconds, so a SQLite table that is not STRICT, where
+  SQL can write a real into an INTEGER column and keeps a whole one as an integer, mixed seconds
+  with nanoseconds. On SQLite a table holding a timestamp column must be STRICT: an adopted one
+  that is not is `SchemaLacking` until a copy into its own name remakes it.
 
 - Records: a copy that refuses a row names the row's key, and a timestamp it cannot convert names
   the value; a stored row that does not read names its key. An integer key is shown; a text or

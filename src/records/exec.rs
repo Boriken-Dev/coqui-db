@@ -154,7 +154,7 @@ impl<'a> Exec<'a> {
                     let rows = self.query(&render::hold(tables, dialect))?;
                     let found = rows
                         .iter()
-                        .map(|row| Ok((row.text(0)?, row.int(1)?, row.opt_int(2)?)))
+                        .map(|row| Ok((row.text(0)?, row.int(1)?, row.int(2)?)))
                         .collect::<Result<Vec<_>>>()?;
                     self.state.held(tables, &found)?;
                 }
@@ -179,24 +179,17 @@ impl<'a> Exec<'a> {
 
     fn bump(&mut self, table: &str) -> Result<()> {
         if !matches!(self.state.counter(table), Some(Counter::Moved(_))) {
-            let (revision, version) =
-                self.counter_row(&render::bump(table, self.dialect()), table)?;
+            let (revision, version) = self.counter_row(&render::bump(table), table)?;
             self.state.moved(table, revision, version)?;
         }
         Ok(())
     }
 
-    /// A counter statement's answer: the counter, and its owning schema's stored version.
+    /// A counter statement's answer: the counter, and the version of its schema it carries.
     fn counter_row(&mut self, statement: &Statement, table: &str) -> Result<(i64, i64)> {
         let rows = self.query(statement)?;
         let row = rows.first().ok_or_else(|| no_counter(table))?;
-        let version = row.opt_int(1)?.ok_or_else(|| {
-            Error::new(
-                ErrorKind::SchemaLacking,
-                format!("the record schema owning table {table} has no version kept"),
-            )
-        })?;
-        Ok((row.int(0)?, version))
+        Ok((row.int(0)?, row.int(1)?))
     }
 
     fn query(&mut self, statement: &Statement) -> Result<Vec<Row>> {

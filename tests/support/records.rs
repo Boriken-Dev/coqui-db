@@ -2344,11 +2344,12 @@ pub fn retire_never_drops_a_table_counted_for_another_schema_in_other_case(maker
         .write(|tx| tx.insert(&core_jobs, &job("a", 1)))
         .unwrap();
     let database = store.database().unwrap();
-    // What an earlier release let a second schema record beside core's table.
+    // A second schema's record beside core's table, as only SQL writes one.
     database
         .write(|tx| {
             tx.execute(
-                "INSERT INTO coqui_db_revisions (tbl, owner, revision) VALUES ('jobs', 'prov', 0)",
+                "INSERT INTO coqui_db_revisions (tbl, owner, revision, version) \
+                 VALUES ('jobs', 'prov', 0, 1)",
                 &[],
             )?;
             tx.execute(

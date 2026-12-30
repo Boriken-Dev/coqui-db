@@ -1890,33 +1890,17 @@ fn counter_versions(maker: &dyn Maker, owner: &str) -> Vec<(String, Option<i64>)
         .collect()
 }
 
-pub fn counters_carry_their_schema_version_and_an_older_database_gains_it(maker: &dyn Maker) {
+pub fn counters_carry_their_schema_version(maker: &dyn Maker) {
     let (first, second) = (tallies("kept_a"), tallies("kept_b"));
     let v1 = named("kept", 1, &[&first, &second]);
-    let store = maker.store(&v1).unwrap();
-    store.write(|tx| tx.put(&first, &tally("x", 1))).unwrap();
+    let old = maker.store(&v1).unwrap();
+    old.write(|tx| tx.put(&first, &tally("x", 1))).unwrap();
     let at = |version| {
         vec![
             ("kept_a".to_owned(), Some(version)),
             ("kept_b".to_owned(), Some(version)),
         ]
     };
-    assert_eq!(counter_versions(maker, "kept"), at(1));
-    drop(store);
-    // A database an earlier build kept: its counters carry no version, its schemas no digest.
-    maker
-        .database()
-        .unwrap()
-        .write(|tx| {
-            tx.batch(
-                "ALTER TABLE coqui_db_revisions DROP COLUMN version; \
-                 ALTER TABLE coqui_db_schema DROP COLUMN digest",
-            )
-        })
-        .unwrap();
-    let old = maker
-        .store(&v1)
-        .expect("an open gives the counters their version");
     assert_eq!(counter_versions(maker, "kept"), at(1));
     old.write(|tx| {
         tx.hold(&[&first])?;
@@ -1934,7 +1918,7 @@ pub fn counters_carry_their_schema_version_and_an_older_database_gains_it(maker:
         .step(2, Step::add_column("kept_b", "extra"))
         .build()
         .unwrap();
-    let new = maker.store(&v2).unwrap();
+    maker.store(&v2).unwrap();
     assert_eq!(
         counter_versions(maker, "kept"),
         at(2),
@@ -1942,31 +1926,6 @@ pub fn counters_carry_their_schema_version_and_an_older_database_gains_it(maker:
     );
     let refused = old.write(|tx| tx.hold(&[&second])).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::SchemaNewer, "{refused}");
-    // A counter an earlier build added carries none: the schema's kept version stands for it.
-    maker
-        .database()
-        .unwrap()
-        .write(|tx| {
-            tx.execute(
-                "UPDATE coqui_db_revisions SET version = NULL WHERE tbl = 'kept_b'",
-                &[],
-            )
-        })
-        .unwrap();
-    let mut row = TallyV2 {
-        key: "z".to_owned(),
-        n: 1,
-        note: None,
-        blob: guatiao::Bytes(vec![]),
-        extra: 3,
-    };
-    new.write(|tx| tx.put(&second_v2, &row)).unwrap();
-    row.key = "w".to_owned();
-    new.write(|tx| {
-        tx.hold(&[&second_v2])?;
-        tx.put(&second_v2, &row)
-    })
-    .unwrap();
     let refused = old.write(|tx| tx.put(&second, &tally("w", 1))).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::SchemaNewer, "{refused}");
 }
@@ -2383,61 +2342,4 @@ pub fn a_sqlite_expr_now_comparison_uses_the_column_index(maker: &dyn Maker) {
         "DELETE FROM \"expiring\" WHERE \"expires\" < 1700000000000000",
     );
     assert!(native.contains("INDEX"), "{native}");
-}
-
-/// A build from before counters carried their schema's version migrates the database while a
-/// store of the version before is open: it alters a table and raises the kept version, and
-/// leaves the counters as they were. The open store's writes are still refused.
-pub fn a_migration_by_an_earlier_build_is_still_refused(maker: &dyn Maker) {
-    let (first, second) = (tallies("earlier_a"), tallies("earlier_b"));
-    let store = maker
-        .store(&named("earlier", 1, &[&first, &second]))
-        .unwrap();
-    store.write(|tx| tx.put(&first, &tally("x", 1))).unwrap();
-    maker
-        .database()
-        .unwrap()
-        .write(|tx| {
-            tx.batch("ALTER TABLE earlier_a ADD COLUMN extra INTEGER NOT NULL DEFAULT 0")?;
-            tx.execute(
-                "UPDATE coqui_db_schema SET version = 2 WHERE name = 'earlier'",
-                &[],
-            )
-        })
-        .unwrap();
-    assert_eq!(
-        counter_versions(maker, "earlier"),
-        [
-            ("earlier_a".to_owned(), Some(1)),
-            ("earlier_b".to_owned(), Some(1))
-        ],
-        "the earlier build left the counters as they were"
-    );
-    let held = store
-        .write(|tx| {
-            tx.hold(&[&first])?;
-            tx.put(&first, &tally("y", 2))
-        })
-        .unwrap_err();
-    assert_eq!(held.kind(), ErrorKind::SchemaNewer, "{held}");
-    let unheld = store
-        .write(|tx| tx.put(&second, &tally("y", 2)))
-        .unwrap_err();
-    assert_eq!(unheld.kind(), ErrorKind::SchemaNewer, "{unheld}");
-    let removed = store
-        .write(|tx| tx.delete_where(&first, &Filter::eq("key", "x")))
-        .unwrap_err();
-    assert_eq!(removed.kind(), ErrorKind::SchemaNewer, "{removed}");
-    let database = maker.database().unwrap();
-    for table in ["earlier_a", "earlier_b"] {
-        assert_eq!(
-            number(
-                &database,
-                &format!("SELECT count(*) FROM {table} WHERE key = 'y'"),
-                &[]
-            ),
-            0,
-            "nothing written to {table}"
-        );
-    }
 }

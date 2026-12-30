@@ -5,17 +5,13 @@
 //! Whether a database already is as a record schema declares it, asked in one statement: beside
 //! each schema's version, the build that last checked the tables whole keeps a digest of what it
 //! would make, and an open that would make the same ends at that answer, with no lock taken.
-//!
-//! A build that knows no digest leaves it as it was. It cannot make a wrong one hold: the digest
-//! covers the version, which such a build raises when it runs steps, and is in the row such a
-//! build removes when it retires the schema.
 
 use super::derived;
 use super::render::VERSION_TABLE;
 use super::schema::RecordSchema;
 use super::sql::{
-    accepted, columns, create_table, index_statement, newer, revisions_table, sql_type,
-    unique_statement, version_table,
+    accepted, create_table, index_statement, newer, revisions_table, sql_type, unique_statement,
+    version_table,
 };
 use super::table::Def;
 use crate::database::Database;
@@ -119,19 +115,17 @@ struct Kept {
 }
 
 /// Reads what the database keeps of `schemas`, one answer for each, in one statement: `None` for a
-/// schema never opened there. Fails where there is no version table, and on SQLite where it has no
-/// digest.
+/// schema never opened there. Fails where there is no version table, or one with no digest.
 fn kept(tx: &mut Transaction<'_>, schemas: &[&RecordSchema]) -> Result<Vec<Option<Kept>>> {
     let dialect = tx.dialect();
     let names = (1..=schemas.len())
         .map(|at| format!("${at}"))
         .collect::<Vec<_>>()
         .join(", ");
-    // The table in the schema new tables are made in, whatever else the search path finds; read as
-    // JSON, a column that is not there is empty rather than an error.
+    // The table in the schema new tables are made in, whatever else the search path finds.
     let sql = match dialect {
         Dialect::Postgres => format!(
-            "SELECT s.name, s.version, to_jsonb(s) ->> '{DIGEST}', s.tableoid::int8 \
+            "SELECT s.name, s.version, s.{DIGEST}, s.tableoid::int8 \
              FROM {VERSION_TABLE} s \
              JOIN pg_catalog.pg_class c ON c.oid = s.tableoid \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -200,7 +194,7 @@ pub(super) fn are_current(database: &Database, schemas: &[&RecordSchema]) -> Res
 }
 
 /// As [`are_current`] for one, in the transaction that holds the lock: what another process made
-/// while this one waited. The version table is there, with its digest.
+/// while this one waited. The version table is there.
 pub(super) fn is_current_in(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<bool> {
     match kept(tx, &[schema])?.remove(0) {
         Some(kept) => answer(schema, &kept),
@@ -215,25 +209,17 @@ fn answer(schema: &RecordSchema, kept: &Kept) -> Result<bool> {
     Ok(kept.version == schema.version && kept.as_declared)
 }
 
-/// Keeps the digest of `schema`, whose tables this transaction has made or checked whole:
-/// `column` says whether the version table has its column yet.
+/// Keeps the digest of `schema`, whose tables this transaction has made or checked whole.
 ///
-/// An open is as good without it, so on PostgreSQL a failure to keep it is undone alone and the
-/// next open checks whole again: a role that may read the version table and not write it, or a
-/// table made before it had the column that others are reading. The column is waited for less
-/// than PostgreSQL waits before it looks for a deadlock (1 s), so a writer that waits on this
-/// open is not the one to fail.
-pub(super) fn keep(tx: &mut Transaction<'_>, schema: &RecordSchema, column: bool) -> Result<()> {
+/// An open is as good without it, so on PostgreSQL a failure to keep it, as of a role that may
+/// read the version table and not write it, is undone alone and the next open checks whole again.
+pub(super) fn keep(tx: &mut Transaction<'_>, schema: &RecordSchema) -> Result<()> {
     let dialect = tx.dialect();
-    let add = format!("ALTER TABLE {VERSION_TABLE} ADD COLUMN {DIGEST} TEXT");
     let params = [
         Value::from(schema.name.as_str()),
         Value::from(digest(schema, dialect)),
     ];
     if dialect != Dialect::Postgres {
-        if !column {
-            tx.batch(&add)?;
-        }
         return tx
             .execute(
                 &format!("UPDATE {VERSION_TABLE} SET {DIGEST} = $2 WHERE name = $1"),
@@ -241,18 +227,13 @@ pub(super) fn keep(tx: &mut Transaction<'_>, schema: &RecordSchema, column: bool
             )
             .map(|_| ());
     }
-    let begin = if column {
-        format!("SAVEPOINT {SAVEPOINT}")
-    } else {
-        format!("SAVEPOINT {SAVEPOINT}; SET LOCAL lock_timeout = '500ms'; {add}")
-    };
     // As `marked` writes it.
     let update = format!(
         "UPDATE {VERSION_TABLE} SET {DIGEST} = $2 || '@' || tableoid::int8 WHERE name = $1 \
          RETURNING 1"
     );
     let kept = tx
-        .batch(&begin)
+        .batch(&format!("SAVEPOINT {SAVEPOINT}"))
         .and_then(|()| tx.query_once(&update, &params));
     match kept {
         Ok(_) => tx.batch(&format!("RELEASE SAVEPOINT {SAVEPOINT}")),
@@ -274,9 +255,6 @@ pub(super) fn keep(tx: &mut Transaction<'_>, schema: &RecordSchema, column: bool
 
 /// Forgets the digest of every schema but `name`, so the next open of each checks it whole.
 pub(super) fn forget_others(tx: &mut Transaction<'_>, name: &str) -> Result<()> {
-    if !columns(tx, VERSION_TABLE)?.contains_key(DIGEST) {
-        return Ok(());
-    }
     tx.execute(
         &format!(
             "UPDATE {VERSION_TABLE} SET {DIGEST} = NULL WHERE name <> $1 AND {DIGEST} IS NOT NULL"
@@ -369,8 +347,8 @@ mod tests {
         assert_eq!(
             [Dialect::Sqlite, Dialect::Postgres].map(|dialect| digest(&of(&whole()), dialect)),
             [
-                "fe2219cded5dc88b05397470c9d09aa5",
-                "680b2d31cc0eb08612791d99b4ffa534"
+                "e7295169ac80b626e970a080bc8ae8a6",
+                "ef49a4c749c13ad46da0f9f041727f11"
             ]
         );
     }
