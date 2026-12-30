@@ -397,6 +397,57 @@ pub fn a_digest_an_earlier_build_left_behind_vouches_for_nothing(maker: &dyn Mak
     assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
 }
 
+/// The digest of another build's making, at the version this one declares: the database is
+/// checked whole, opens, and keeps this build's digest from then on.
+pub fn a_digest_of_another_builds_making_is_checked_whole_and_written_anew(maker: &dyn Maker) {
+    let schema = many("theirs", 1, 2);
+    asked(maker, &schema);
+    let ours = digests(maker);
+    run(
+        maker,
+        "UPDATE coqui_db_schema SET digest = 'c1bfa4e2f784786c960c05cc409e7868'",
+    );
+    let reader = maker
+        .read_only_store(&schema)
+        .expect("a reader checks it whole");
+    assert!(sent(&reader) > 1);
+    assert!(asked(maker, &schema) > 1);
+    assert_eq!(digests(maker), ours);
+    assert_eq!(asked(maker, &schema), 1);
+}
+
+/// A table no schema declares is left where it lies: an open, a whole check, a read-only open, a
+/// copy and a retire all pass it by.
+pub fn a_table_the_store_does_not_know_is_left_alone(maker: &dyn Maker) {
+    let table = Table::new::<Entry>("known").key(&["id"]);
+    let v1 = named("known", 1, &[&table]);
+    asked(maker, &v1);
+    asked(maker, &many("spare", 1, 1));
+    run(
+        maker,
+        "CREATE TABLE ledger (name TEXT PRIMARY KEY, note TEXT NOT NULL); \
+         INSERT INTO ledger (name, note) VALUES ('a', 'b')",
+    );
+    without_digests(maker);
+    let store = maker.store(&v1).expect("an open that looks at everything");
+    store.check().expect("a whole check");
+    drop(store);
+    without_digests(maker);
+    maker.read_only_store(&v1).expect("a read-only open");
+    let v2 = RecordSchema::builder("known", 2)
+        .table(&table)
+        .step(2, Step::copy(&table, "known", Ok))
+        .build()
+        .unwrap();
+    let store = maker.store(&v2).expect("a copy");
+    store.check().unwrap();
+    store
+        .retire("spare", Retire::EvenWithRows)
+        .expect("a retire");
+    let database = maker.database().unwrap();
+    assert_eq!(number(&database, "SELECT count(*) FROM ledger", &[]), 1);
+}
+
 pub fn a_read_only_open_takes_the_digest_and_never_writes_one(maker: &dyn Maker) {
     let schema = many("read", 1, 3);
     asked(maker, &schema);
@@ -445,24 +496,37 @@ pub fn a_table_changed_by_hand_is_found_by_the_check_and_not_by_an_open(maker: &
     store.check().expect("put back");
 }
 
-pub fn a_check_finds_a_unique_under_another_name_and_a_missing_object(maker: &dyn Maker) {
-    let table = Table::new::<Entry>("found").key(&["id"]);
-    #[expect(deprecated, reason = "objects are still made and checked")]
-    let schema = RecordSchema::builder("found", 1)
-        .table(&table.clone().unique("found_once", &["n"]))
-        .objects(Text::new().shared("CREATE INDEX IF NOT EXISTS found_by_words ON found (words)"))
-        .build()
-        .unwrap();
+pub fn a_check_finds_a_unique_under_another_name_and_a_missing_index(maker: &dyn Maker) {
+    let table = Table::new::<Entry>("found")
+        .key(&["id"])
+        .index(&["words"])
+        .unique("found_once", &["n"]);
+    let schema = named("found", 1, &[&table]);
     let store = maker.store(&schema).unwrap();
     store.check().unwrap();
-    run(maker, "DROP INDEX found_by_words");
+    let database = maker.database().unwrap();
+    let postgres = database.dialect() == Dialect::Postgres;
+    let index = database
+        .read_one(
+            if postgres {
+                "SELECT indexname::text FROM pg_catalog.pg_indexes WHERE schemaname = \
+                 current_schema() AND tablename = 'found' AND starts_with(indexname, 'coqui_ix_')"
+            } else {
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'found' \
+                 AND instr(name, 'coqui_ix_') = 1"
+            },
+            &[],
+        )
+        .unwrap()[0]
+        .text(0)
+        .unwrap();
+    run(maker, &format!("DROP INDEX {index}"));
     let lacking = store.check().unwrap_err();
     assert_eq!(lacking.kind(), ErrorKind::SchemaLacking);
-    assert!(lacking.to_string().contains("found_by_words"), "{lacking}");
-    without_digests(maker);
-    asked(maker, &schema);
-    store.check().expect("an open that looks makes it again");
-    let rename = if maker.database().unwrap().dialect() == Dialect::Postgres {
+    assert!(lacking.to_string().contains("index on words"), "{lacking}");
+    run(maker, &format!("CREATE INDEX {index} ON found (words)"));
+    store.check().expect("put back");
+    let rename = if postgres {
         "ALTER TABLE found RENAME CONSTRAINT found_once TO found_twice"
     } else {
         "DROP INDEX found_once; CREATE UNIQUE INDEX found_twice ON found (n)"
@@ -492,35 +556,22 @@ pub fn a_step_that_drops_by_name_has_every_other_schema_checked(maker: &dyn Make
     assert_eq!(asked(maker, &kept), 1);
 }
 
-/// A retire drops tables that another schema's objects may be over: that schema's next open looks
-/// for itself, and meets the index that went with the table.
-pub fn a_retire_has_every_other_schema_checked(maker: &dyn Maker) {
+/// A retire drops only its own schema's tables, so every other schema stays vouched for.
+pub fn a_retire_leaves_every_other_schema_vouched_for(maker: &dyn Maker) {
     let gone = many("gone", 1, 1);
     asked(maker, &gone);
-    #[expect(deprecated, reason = "objects are still made and checked")]
-    let over = RecordSchema::builder("over", 1)
-        .table(&Table::new::<Entry>("over").key(&["id"]))
-        .objects(Text::new().shared("CREATE INDEX IF NOT EXISTS over_gone ON gone_0 (words)"))
-        .build()
-        .unwrap();
-    asked(maker, &over);
     let apart = many("apart", 1, 1);
     let store = maker.store(&apart).unwrap();
-    // One that drops nothing leaves every digest as it is.
     assert!(
         store
             .retire("unknown", Retire::EvenWithRows)
             .unwrap()
             .is_empty()
     );
-    assert_eq!(asked(maker, &over), 1);
     store.retire("gone", Retire::EvenWithRows).unwrap();
     drop(store);
-    counted(maker, &over)
-        .0
-        .expect_err("the index went with the table, and cannot be made without it");
-    assert!(asked(maker, &apart) > 1);
     assert_eq!(asked(maker, &apart), 1);
+    assert!(asked(maker, &gone) > 1, "retired, it is made anew");
 }
 
 /// A counter of another version refuses the store's writers and an open does not see it: the

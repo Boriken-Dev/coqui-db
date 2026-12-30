@@ -15,10 +15,7 @@ use core::fmt;
 use guatiao::MapError;
 
 use super::table::{ColumnKind, Declared, Def, RESERVED, Table};
-use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::schema::Text;
-use crate::schema::parse::{self, Made, Statement};
 
 /// What a copy does with each row: the old record in, the new one out.
 pub(crate) type Convert =
@@ -209,13 +206,12 @@ impl Step {
     /// Lets an `add_index`, `add_unique`, `add_text_index`, `add_bounds_index` or
     /// `add_hash_index` step drop what the declared index takes the place of, named as the database names it: an index, a table (an
     /// FTS5 or R*Tree table goes with its shadow tables), a view, a trigger, or a column of the
-    /// step's table (a generated one), each kept by hand or by
-    /// [`objects`](RecordSchemaBuilder::objects), whose digest of it is forgotten. An index
-    /// PostgreSQL takes as the declared one is kept, renamed; every other name is dropped
-    /// before the declared index is built, columns last, and a name the database lacks is
-    /// ignored. A table a record schema owns is refused (`Usage`) when the step runs. Refused
-    /// when the schema is built (`Usage`): a name starting with `coqui_db_`, one of a table or a
-    /// unique constraint the schema declares, and this given to any other step.
+    /// step's table (a generated one). An index PostgreSQL takes as the declared one is kept,
+    /// renamed; every other name is dropped before the declared index is built, columns last,
+    /// and a name the database lacks is ignored. A table a record schema owns is refused
+    /// (`Usage`) when the step runs. Refused when the schema is built (`Usage`): a name
+    /// starting with `coqui_db_`, one of a table or a unique constraint the schema declares,
+    /// and this given to any other step.
     ///
     /// The step runs in the migration's transaction, so on PostgreSQL the table is under ACCESS
     /// EXCLUSIVE (a dropped column, the build) until it commits: readers and writers of the table
@@ -274,11 +270,10 @@ impl Step {
     /// hash index, and a unique ([`Table::unique`]) held under its name on its columns, so a
     /// copy that changes a table's indexes needs no [`dropping`](Self::dropping). A UNIQUE
     /// constraint or unique index of the old table is also carried when `into` declares a unique
-    /// of the same columns, made on the new table (`InvalidData` when converted rows collide),
-    /// and an index the schema's [`objects`](RecordSchemaBuilder::objects) declare is made
-    /// again; the views over it are dropped first and those the objects declare made again.
+    /// of the same columns, made on the new table (`InvalidData` when converted rows collide).
     /// Anything else, made outside the store (an index, UNIQUE constraint, generated column or
-    /// view), refuses the upgrade with `Usage` naming each, unless `dropping` names it.
+    /// view), refuses the upgrade with `Usage` naming each, unless `dropping` names it; a view
+    /// so named is dropped before the old table.
     pub fn copy<T>(
         from: &Table<T>,
         into: &str,
@@ -376,28 +371,10 @@ pub struct RecordSchema {
     /// The version a database this schema has never opened is at when it holds any of these
     /// tables.
     pub(crate) existing: Option<(i64, Vec<String>)>,
-    pub(crate) objects: Objects,
     /// Whether every record write to its tables needs a `hold` of the table first.
     pub(crate) require_hold: bool,
     /// The oldest version a store may be kept at and still be brought up.
     pub(crate) oldest: Option<i64>,
-}
-
-/// The indexes and views a schema declares in SQL beside its tables, each dialect's own.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Objects {
-    sqlite: Vec<Statement>,
-    postgres: Vec<Statement>,
-}
-
-impl Objects {
-    /// The statements `dialect` runs, in the order declared.
-    pub(crate) fn of(&self, dialect: Dialect) -> &[Statement] {
-        match dialect {
-            Dialect::Postgres => &self.postgres,
-            _ => &self.sqlite,
-        }
-    }
 }
 
 /// Builds a [`RecordSchema`].
@@ -409,7 +386,6 @@ pub struct RecordSchemaBuilder {
     tables: Vec<core::result::Result<Def, String>>,
     steps: Vec<(i64, Step)>,
     existing: Option<(i64, Vec<String>)>,
-    objects: Vec<Text>,
     require_hold: bool,
     oldest: Option<i64>,
 }
@@ -424,7 +400,6 @@ impl RecordSchema {
             tables: Vec::new(),
             steps: Vec::new(),
             existing: None,
-            objects: Vec::new(),
             require_hold: false,
             oldest: None,
         }
@@ -504,40 +479,6 @@ impl RecordSchemaBuilder {
         self
     }
 
-    /// Indexes and views in SQL beside the tables, which the store makes where missing each time
-    /// it opens, after the tables are brought up to date: an index a [`Table`] cannot declare (of
-    /// an expression, or of a kind one store has, such as PostgreSQL's GIN), or a view over the
-    /// records.
-    ///
-    /// `text` holds `CREATE INDEX IF NOT EXISTS`, `CREATE UNIQUE INDEX IF NOT EXISTS`, `CREATE
-    /// VIEW IF NOT EXISTS` (SQLite) or `CREATE OR REPLACE VIEW` (PostgreSQL) statements,
-    /// separated by `;`, each dialect's own or shared ([`Text`]); a dialect with no text has none
-    /// of them, and a view form the dialect lacks is `Usage` at `build`. An object is made when
-    /// the database has nothing of its name, and the store keeps a digest of its statement
-    /// (spacing aside): an open that moves the schema's version makes a changed one again (a
-    /// changed view, and every declared view after it, dropped and made again), and a changed one
-    /// at the version that made it is `SchemaLacking`, as is a name the database holds that the
-    /// schema did not make. A [`copy`](Step::copy) drops the declared views over the tables it
-    /// remakes, and the declared indexes go with the old table; the store makes them again once
-    /// the steps are done.
-    ///
-    /// Deprecated: [`Table::text_index`], [`Table::bounds_index`] and [`Table::hash_index`]
-    /// declare the indexes this was for, kept by the store on every database with no SQL, and
-    /// a step's [`replacing`](Step::replacing) takes over or drops one made here.
-    ///
-    /// ```compile_fail
-    /// #![deny(deprecated)]
-    /// let _ = coqui_db::records::RecordSchema::builder("s", 1).objects(coqui_db::Text::new());
-    /// ```
-    #[deprecated(
-        note = "declare Table::text_index, bounds_index or hash_index, and take an object over \
-                with Step::replacing"
-    )]
-    pub fn objects(mut self, text: Text) -> Self {
-        self.objects.push(text);
-        self
-    }
-
     /// The schema.
     ///
     /// # Errors
@@ -547,9 +488,8 @@ impl RecordSchemaBuilder {
     /// step outside `1..=version` or naming a table, column or index the schema does not
     /// declare, a column added that may not be empty and has no default, a copy whose `into`
     /// keys on other columns than its `from`, an [`existing`](Self::existing) version
-    /// outside `0..=version` or with no table, an [`oldest`](Self::oldest) version outside
-    /// `1..=version`, and [`objects`](Self::objects) holding another
-    /// statement than an index or a view, or naming one twice or by a table's name.
+    /// outside `0..=version` or with no table, and an [`oldest`](Self::oldest) version outside
+    /// `1..=version`.
     pub fn build(self) -> Result<RecordSchema> {
         if self.name.is_empty() {
             return Err(Error::usage("a record schema's name is not empty"));
@@ -599,17 +539,12 @@ impl RecordSchemaBuilder {
             }
             uniques.push(&unique.name);
         }
-        let objects = Objects {
-            sqlite: objects_of(&self.objects, Dialect::Sqlite, &tables)?,
-            postgres: objects_of(&self.objects, Dialect::Postgres, &tables)?,
-        };
         let schema = RecordSchema {
             name: self.name,
             version: self.version,
             tables,
             steps: Vec::new(),
             existing: self.existing,
-            objects,
             require_hold: self.require_hold,
             oldest: self.oldest,
         };
@@ -626,67 +561,6 @@ impl RecordSchemaBuilder {
         steps.sort_by_key(|(version, _)| *version);
         Ok(RecordSchema { steps, ..schema })
     }
-}
-
-/// The statements `dialect` runs of every text in `texts`, each an index or a view of a name
-/// of its own.
-fn objects_of(texts: &[Text], dialect: Dialect, tables: &[Def]) -> Result<Vec<Statement>> {
-    let mut statements: Vec<Statement> = Vec::new();
-    for text in texts {
-        let Some(text) = text.for_dialect(dialect) else {
-            continue;
-        };
-        for statement in parse::objects(text).map_err(|error| {
-            Error::usage(format!("a record schema's objects for {dialect}: {error}"))
-        })? {
-            let words: Vec<String> = statement
-                .text
-                .split_whitespace()
-                .take(4)
-                .map(str::to_ascii_uppercase)
-                .collect();
-            let head: Vec<&str> = words.iter().map(String::as_str).collect();
-            let lacking = match (dialect, head.as_slice()) {
-                (Dialect::Sqlite, ["CREATE", "OR", "REPLACE", ..]) => Some(
-                    "SQLite has no CREATE OR REPLACE VIEW: its text writes CREATE VIEW IF NOT EXISTS",
-                ),
-                (Dialect::Postgres, ["CREATE", "VIEW", "IF", "NOT"]) => Some(
-                    "PostgreSQL has no CREATE VIEW IF NOT EXISTS: its text writes CREATE OR REPLACE VIEW",
-                ),
-                _ => None,
-            };
-            if let Some(lacking) = lacking {
-                return Err(Error::usage(format!(
-                    "a record schema's object {}: {lacking}",
-                    statement.creates
-                )));
-            }
-            if statement.made == Made::Table {
-                return Err(Error::usage(format!(
-                    "a record schema's objects are indexes and views, and {} is a table: a table                      is declared with Table",
-                    statement.creates
-                )));
-            }
-            let taken = statements
-                .iter()
-                .any(|other| other.creates == statement.creates)
-                || tables.iter().any(|def| {
-                    def.name.eq_ignore_ascii_case(&statement.creates)
-                        || def
-                            .uniques
-                            .iter()
-                            .any(|unique| unique.name.eq_ignore_ascii_case(&statement.creates))
-                });
-            if taken {
-                return Err(Error::usage(format!(
-                    "a record schema's objects name {} twice, or as a table",
-                    statement.creates
-                )));
-            }
-            statements.push(statement);
-        }
-    }
-    Ok(statements)
 }
 
 /// Refuses a name a step replaces that the schema or this crate made.

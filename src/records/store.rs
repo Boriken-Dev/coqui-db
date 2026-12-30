@@ -237,8 +237,8 @@ impl Store {
     }
 
     /// Checks the database whole against every schema the store has opened or attached: each
-    /// table, column, index, unique constraint and object they declare, as an open does that
-    /// finds no digest of its schema (see [`with_database`](Self::with_database)). It reads one
+    /// table, column, index and unique constraint they declare, as an open does that finds no
+    /// digest of its schema (see [`with_database`](Self::with_database)). It reads one
     /// snapshot, takes no lock, and makes and changes nothing, the digests included.
     ///
     /// It finds what an open of a database already at its version does not look for: a table

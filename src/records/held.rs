@@ -40,14 +40,6 @@ impl Spelled {
         self.all.is_empty()
     }
 
-    /// `name` as the database spells it.
-    pub(super) fn spelled(&self, name: &str) -> Option<&str> {
-        self.all
-            .iter()
-            .find(|held| held.eq_ignore_ascii_case(name))
-            .map(String::as_str)
-    }
-
     /// A name that differs from `name` only by letter case.
     pub(super) fn twin(&self, name: &str) -> Option<&str> {
         self.all
@@ -66,7 +58,6 @@ impl Spelled {
 pub(super) struct Names {
     pub(super) tables: Spelled,
     pub(super) indexes: Spelled,
-    pub(super) views: Spelled,
     /// SQLite's triggers; none are read on PostgreSQL, where this crate makes none.
     pub(super) triggers: Spelled,
     /// SQLite's statement of each table, by its name in lower case.
@@ -80,7 +71,7 @@ impl Names {
                 "SELECT c.relkind::text, c.relname::text, NULL::text FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = current_schema() \
-                 AND c.relkind IN ('r', 'p', 'i', 'I', 'v', 'm')"
+                 AND c.relkind IN ('r', 'p', 'i', 'I')"
             }
             _ => "SELECT type, name, sql FROM sqlite_master",
         };
@@ -95,7 +86,6 @@ impl Names {
                     names.tables.add(name);
                 }
                 "i" | "I" | "index" => names.indexes.add(name),
-                "v" | "m" | "view" => names.views.add(name),
                 "trigger" => names.triggers.add(name),
                 _ => {}
             }

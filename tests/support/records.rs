@@ -6,7 +6,7 @@ use coqui_db::records::{
     Assigned, ColumnKind, Filter, Order, Query, REVISION, RecordSchema, RecordTx, Retire, Step,
     Store, Stored, Table,
 };
-use coqui_db::{Error, ErrorKind, Settings, Text, Value};
+use coqui_db::{Error, ErrorKind, Settings, Value};
 use guatiao::schema::SchemaRef;
 use guatiao::{FromValue, List, Map, MapError, Schema, Timestamp, ToValue};
 
@@ -3389,51 +3389,12 @@ pub fn a_partial_index_holds_the_rows_its_filter_answers(maker: &dyn Maker) {
     }
 }
 
-fn job_objects() -> Text {
-    Text::new()
-        .sqlite(
-            "CREATE VIEW IF NOT EXISTS big_jobs AS SELECT \"key\", n FROM jobs WHERE n > 1; \
-             CREATE VIEW IF NOT EXISTS big_job_keys AS SELECT \"key\" FROM big_jobs",
-        )
-        .postgres(
-            "CREATE OR REPLACE VIEW big_jobs AS SELECT \"key\", n FROM jobs WHERE n > 1; \
-             CREATE OR REPLACE VIEW big_job_keys AS SELECT \"key\" FROM big_jobs; \
-             CREATE INDEX IF NOT EXISTS jobs_key_words ON jobs \
-             USING gin (to_tsvector('simple', \"key\"))",
-        )
-}
-
-fn big_job_keys(database: &coqui_db::Database) -> Vec<String> {
-    database
-        .read_one("SELECT \"key\" FROM big_job_keys ORDER BY 1", &[])
-        .unwrap()
-        .iter()
-        .map(|row| row.text(0).unwrap())
-        .collect()
-}
-
-/// Whether the GIN index on the jobs' words is there and a search of them uses it.
-fn words_index_used(database: &coqui_db::Database) -> bool {
-    let plan = plan(
-        database,
-        "SELECT \"key\" FROM jobs WHERE to_tsvector('simple', \"key\") @@ to_tsquery('simple', 'b')",
-    );
-    plan.contains("jobs_key_words")
-}
-
-#[allow(deprecated, reason = "objects is kept working until it is removed")]
-pub fn declared_objects_are_made_at_open_and_outlive_a_copy(maker: &dyn Maker) {
+/// A copy refuses the views that stand over its table, directly or through another view, until
+/// `dropping` names them, and drops those it names.
+pub fn a_copy_refuses_the_views_over_its_table_until_dropping_names_them(maker: &dyn Maker) {
     let database = maker.database().unwrap();
-    let postgres = database.dialect() == coqui_db::Dialect::Postgres;
     let v1 = jobs_table("jobs");
-    let schema = RecordSchema::builder("test", 1)
-        .table(&v1)
-        .objects(job_objects())
-        .build()
-        .unwrap();
-    let store = maker
-        .store(&schema)
-        .expect("the objects are made with the tables");
+    let store = maker.store(&schema_of(1, &[&v1])).expect("the store opens");
     store
         .write(|tx| {
             for (key, n) in [("a", 1), ("b", 2), ("c", 3)] {
@@ -3442,129 +3403,58 @@ pub fn declared_objects_are_made_at_open_and_outlive_a_copy(maker: &dyn Maker) {
             Ok::<_, Error>(())
         })
         .unwrap();
-    assert_eq!(big_job_keys(&database), ["b", "c"]);
-    if postgres {
-        assert!(words_index_used(&database), "the GIN index serves a search");
-    }
     drop(store);
-
-    // A copy remakes the table under the views and its index; the store makes them again.
-    let v2 = Table::new::<JobV2>("jobs").key(&["key"]);
-    let schema = RecordSchema::builder("test", 2)
-        .table(&v2)
-        .objects(job_objects())
-        .step(2, Step::copy(&v1, "jobs", Ok))
-        .build()
-        .unwrap();
-    let store = maker.store(&schema).expect("the copy outlives the objects");
-    assert_eq!(big_job_keys(&database), ["b", "c"]);
-    if postgres {
-        assert!(words_index_used(&database), "the GIN index is made again");
-    }
-    store
+    database
         .write(|tx| {
-            tx.insert(
-                &v2,
-                &JobV2 {
-                    key: "d".to_owned(),
-                    n: 4,
-                    m: 0,
-                    note: None,
-                },
+            tx.batch(
+                "CREATE VIEW big_jobs AS SELECT \"key\", n FROM jobs WHERE n > 1; \
+                 CREATE VIEW big_job_keys AS SELECT \"key\" FROM big_jobs",
             )
         })
         .unwrap();
-    assert_eq!(big_job_keys(&database), ["b", "c", "d"]);
-    drop(store);
-
-    // A view the schema does not declare stops a copy until the step lets it go.
-    database
-        .write(|tx| tx.batch("CREATE VIEW stray AS SELECT \"key\" FROM jobs"))
-        .unwrap();
-    let again = |dropping: &[&str]| {
-        RecordSchema::builder("test", 3)
+    let v2 = Table::new::<JobV2>("jobs").key(&["key"]);
+    let copying = |dropping: &[&str]| {
+        RecordSchema::builder("test", 2)
             .table(&v2)
-            .objects(job_objects())
-            .step(3, Step::copy(&v2, "jobs", Ok).dropping(dropping))
+            .step(2, Step::copy(&v1, "jobs", Ok).dropping(dropping))
             .build()
             .unwrap()
     };
-    let refused = maker.store(&again(&[])).unwrap_err();
+    let refused = maker.store(&copying(&[])).unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
-    assert!(refused.to_string().contains("view stray"), "{refused}");
-    assert!(!refused.to_string().contains("big_jobs"), "{refused}");
-    maker
-        .store(&again(&["stray"]))
-        .expect("the copy drops the view it names");
+    for view in ["view big_jobs", "view big_job_keys"] {
+        assert!(refused.to_string().contains(view), "{view}: {refused}");
+    }
+    // The view that reads the named one is over the table too.
+    let refused = maker.store(&copying(&["big_jobs"])).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Usage, "{refused}");
+    assert!(
+        refused.to_string().contains("view big_job_keys"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("view big_jobs"), "{refused}");
+    let store = maker
+        .store(&copying(&["big_jobs", "big_job_keys"]))
+        .expect("the copy drops the views it names");
+    assert_eq!(
+        store.read(|tx| tx.count(&v2, &Filter::all())).unwrap(),
+        3,
+        "the rows went across"
+    );
     let views = database
         .read_one(
             match database.dialect() {
                 coqui_db::Dialect::Postgres => {
                     "SELECT c.relname::text FROM pg_catalog.pg_class c \
                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                     WHERE n.nspname = current_schema() AND c.relkind = 'v' ORDER BY 1"
+                     WHERE n.nspname = current_schema() AND c.relkind = 'v'"
                 }
-                _ => "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY 1",
+                _ => "SELECT name FROM sqlite_master WHERE type = 'view'",
             },
             &[],
         )
-        .unwrap()
-        .iter()
-        .map(|row| row.text(0).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(views, ["big_job_keys", "big_jobs"]);
-    assert_eq!(big_job_keys(&database), ["b", "c", "d"]);
-
-    for (objects, said) in [
-        (
-            Text::new().shared("CREATE TABLE IF NOT EXISTS side (a INTEGER)"),
-            "is a table",
-        ),
-        (Text::new().shared("DROP VIEW stray"), "repeatable"),
-        (
-            Text::new().shared(
-                "CREATE INDEX IF NOT EXISTS twice ON jobs (n); \
-                 CREATE INDEX IF NOT EXISTS twice ON jobs (n)",
-            ),
-            "twice",
-        ),
-        (
-            Text::new().shared("CREATE VIEW IF NOT EXISTS jobs AS SELECT 1"),
-            "as a table",
-        ),
-    ] {
-        let refused = RecordSchema::builder("test", 1)
-            .table(&v1)
-            .objects(objects)
-            .build()
-            .unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
-        assert!(refused.to_string().contains(said), "{said}: {refused}");
-    }
-}
-
-fn job_objects_as(index: &str, view: &str) -> Text {
-    Text::new()
-        .sqlite(format!(
-            "CREATE INDEX IF NOT EXISTS jobs_n ON jobs ({index}); \
-             CREATE VIEW IF NOT EXISTS job_keys AS {view}"
-        ))
-        .postgres(format!(
-            "CREATE INDEX IF NOT EXISTS jobs_n ON jobs ({index}); \
-             CREATE OR REPLACE VIEW job_keys AS {view}"
-        ))
-}
-
-#[allow(deprecated, reason = "objects is kept working until it is removed")]
-fn jobs_with(version: i64, objects: &[Text]) -> RecordSchema {
-    objects
-        .iter()
-        .fold(
-            RecordSchema::builder("test", version).table(&jobs_table("jobs")),
-            |schema, objects| schema.objects(objects.clone()),
-        )
-        .build()
-        .unwrap()
+        .unwrap();
+    assert!(views.is_empty(), "{views:?}");
 }
 
 /// The columns the index `name` holds, in name order.
@@ -3585,82 +3475,6 @@ fn index_columns(database: &coqui_db::Database, name: &str) -> Vec<String> {
         .iter()
         .map(|row| row.text(0).unwrap())
         .collect()
-}
-
-#[allow(deprecated, reason = "objects is kept working until it is removed")]
-pub fn a_declared_object_changes_only_with_the_version(maker: &dyn Maker) {
-    let database = maker.database().unwrap();
-    let keys = "SELECT \"key\" FROM jobs";
-    let both = "SELECT \"key\", n FROM jobs";
-    let store = maker
-        .store(&jobs_with(1, &[job_objects_as("n", keys)]))
-        .unwrap();
-    store
-        .write(|tx| tx.insert(&jobs_table("jobs"), &job("a", 1)))
-        .unwrap();
-    drop(store);
-    assert_eq!(index_columns(&database, "jobs_n"), ["n"]);
-
-    // At the version that made them, a changed object is refused, never kept as it was.
-    for (changed, named) in [
-        (job_objects_as("n, \"key\"", keys), "jobs_n"),
-        (job_objects_as("n", both), "job_keys"),
-    ] {
-        let refused = maker.store(&jobs_with(1, &[changed])).unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
-        assert!(refused.to_string().contains(named), "{named}: {refused}");
-    }
-    maker
-        .store(&jobs_with(
-            1,
-            &[job_objects_as("n", "SELECT  \"key\"\n  FROM jobs")],
-        ))
-        .expect("spacing alone changes nothing");
-
-    // A new version makes the changed ones again, as declared.
-    let changed = [job_objects_as("n, \"key\"", both)];
-    maker
-        .store(&jobs_with(2, &changed))
-        .expect("a new version remakes what changed");
-    assert_eq!(index_columns(&database, "jobs_n"), ["key", "n"]);
-    let rows = database
-        .read_one("SELECT \"key\", n FROM job_keys", &[])
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    maker
-        .store(&jobs_with(2, &changed))
-        .expect("the same objects open again");
-
-    // A name the database holds that the schema did not make is refused, not skipped.
-    database
-        .write(|tx| tx.batch("CREATE TABLE side (a INTEGER); CREATE INDEX taken_ix ON side (a)"))
-        .unwrap();
-    let taken = Text::new().shared("CREATE INDEX IF NOT EXISTS taken_ix ON jobs (n)");
-    let refused = maker
-        .store(&jobs_with(3, &[job_objects_as("n, \"key\"", both), taken]))
-        .unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::SchemaLacking, "{refused}");
-    assert!(refused.to_string().contains("taken_ix"), "{refused}");
-
-    // A form one database lacks is refused when the schema is built.
-    for (objects, said) in [
-        (
-            Text::new().shared("CREATE OR REPLACE VIEW v AS SELECT 1"),
-            "SQLite",
-        ),
-        (
-            Text::new().shared("CREATE VIEW IF NOT EXISTS v AS SELECT 1"),
-            "PostgreSQL",
-        ),
-    ] {
-        let refused = RecordSchema::builder("test", 1)
-            .table(&jobs_table("jobs"))
-            .objects(objects)
-            .build()
-            .unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Usage, "{said}: {refused}");
-        assert!(refused.to_string().contains(said), "{said}: {refused}");
-    }
 }
 
 #[derive(ToValue, FromValue, Schema, Debug, Clone, PartialEq)]

@@ -1401,15 +1401,18 @@ pub fn a_catalogs_text_and_place_terms_run_on_declared_indexes(maker: &dyn Maker
     assert_eq!(by_text, [("m2".to_owned(),)]);
 }
 
-/// The objects a catalog made by hand for its search and map, beside those `catalog_objects`
-/// declares: an FTS5 table with its row table and an R*Tree on SQLite, a GIN of the values,
-/// and a report search kept by hand (FTS5 on SQLite, a generated `tsvector` column with a GIN
-/// on PostgreSQL).
+/// The objects a catalog made by hand for its search and map: an FTS5 table with its row table
+/// and an R*Tree on SQLite; a GIN and a hash of the values' text and a GiST of the places' box
+/// on PostgreSQL; and a report search kept by hand (FTS5 on SQLite, a generated `tsvector`
+/// column with a GIN on PostgreSQL).
 fn hand_made(database: &coqui_db::Database) {
     let sql = match database.dialect() {
         Dialect::Postgres => {
             "CREATE INDEX hand_values_words ON facet_values \
                  USING gin (to_tsvector('simple', text)) WHERE num IS NULL; \
+             CREATE INDEX hand_values_text ON facet_values USING hash (text); \
+             CREATE INDEX hand_places_bounds ON places \
+                 USING gist (box(point(min_lon, min_lat), point(max_lon, max_lat))); \
              ALTER TABLE reports ADD COLUMN search tsvector \
                  GENERATED ALWAYS AS (to_tsvector('simple'::regconfig, words)) STORED; \
              CREATE INDEX hand_reports_search ON reports USING gin (search); \
@@ -1431,19 +1434,6 @@ fn hand_made(database: &coqui_db::Database) {
     database.write(|tx| tx.batch(sql)).unwrap();
 }
 
-/// The GiST of the places' box and the hash of the values' text, as a catalog declared them in
-/// SQL on PostgreSQL.
-#[allow(deprecated, reason = "the objects a step takes over were declared so")]
-fn with_catalog_objects(
-    builder: coqui_db::records::RecordSchemaBuilder,
-) -> coqui_db::records::RecordSchemaBuilder {
-    builder.objects(Text::new().postgres(
-        "CREATE INDEX IF NOT EXISTS hand_values_text ON facet_values USING hash (text); \
-         CREATE INDEX IF NOT EXISTS hand_places_bounds ON places \
-             USING gist (box(point(min_lon, min_lat), point(max_lon, max_lat)))",
-    ))
-}
-
 /// A step adopts, on PostgreSQL, an index identical to the declared one as PostgreSQL writes it
 /// (renamed, its OID kept), and drops what `replacing` names otherwise: a GIN of another
 /// expression, a generated column, FTS5 and R*Tree tables with their shadow tables; then builds
@@ -1454,7 +1444,7 @@ pub fn a_step_adopts_an_identical_index_and_replaces_hand_made_objects(maker: &d
         Table::new::<PlaceRow>("places").assigned_key("id"),
         Table::new::<Report>("reports").key(&["id"]),
     );
-    let v1 = with_catalog_objects(RecordSchema::builder("test", 1))
+    let v1 = RecordSchema::builder("test", 1)
         .table(&values_v1)
         .table(&places_v1)
         .table(&reports_v1)
@@ -1619,11 +1609,6 @@ pub fn a_step_adopts_an_identical_index_and_replaces_hand_made_objects(maker: &d
         );
         // A btree of the same column as a declared hash index is no hash index: both stay.
         assert!(indexes.contains("hand_reports_kind"), "{indexes:?}");
-        // The digests `objects` kept of the indexes taken over are forgotten.
-        assert_eq!(
-            number(&database, "SELECT count(*) FROM coqui_db_objects", &[]),
-            0
-        );
     } else {
         assert!(
             !tables.iter().any(|name| name.starts_with("hand_texts")),

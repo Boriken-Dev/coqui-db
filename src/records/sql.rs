@@ -25,12 +25,8 @@ use super::vector::{NUMBER, Vector};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
-use crate::lex::{Brackets, Skipped, skip};
-use crate::schema::parse::Made;
 use crate::transaction::{Scanned, Transaction};
 use crate::value::{Row, Value};
-/// The table holding a digest of each index and view a record schema declared, by its name.
-pub(crate) const OBJECTS: &str = "coqui_db_objects";
 
 /// What the record layer asks of a transaction, so a record transaction holds any.
 pub(crate) trait Sql {
@@ -433,7 +429,7 @@ pub(crate) fn check(database: &Database, schemas: &[RecordSchema], asked: Counte
         let counted = asked == Counters::AtVersion && versioned;
         // What every schema needs of the bookkeeping, asked once for all of them.
         let known = if bookkeeping {
-            Known::read(tx, schemas, &held.names, counted)?
+            Known::read(tx, schemas, counted)?
         } else {
             Known::default()
         };
@@ -457,17 +453,10 @@ struct Known {
     counters: Vec<(String, String)>,
     /// Each counter that carries a version other than its schema's: owner, table, version.
     faults: Vec<(String, String, i64)>,
-    /// The digest of each object each schema made, by the schema's name.
-    objects: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Known {
-    fn read(
-        tx: &mut Transaction<'_>,
-        schemas: &[RecordSchema],
-        names: &Names,
-        counted: bool,
-    ) -> Result<Self> {
+    fn read(tx: &mut Transaction<'_>, schemas: &[RecordSchema], counted: bool) -> Result<Self> {
         let mut known = Self::default();
         let named: Vec<Value> = schemas
             .iter()
@@ -477,46 +466,30 @@ impl Known {
             .map(|at| format!("${at}"))
             .collect::<Vec<_>>()
             .join(", ");
-        // One statement, rows told apart by their first column: kind, then three texts and a
+        // One statement, rows told apart by their first column: kind, then two texts and a
         // number.
         let version = if counted {
             "version"
         } else {
             "CAST(NULL AS BIGINT)"
         };
-        let mut sql = format!(
-            "SELECT 'v', name, CAST(NULL AS TEXT), CAST(NULL AS TEXT), version FROM \
-             {VERSION_TABLE} WHERE name IN ({list}) \
-             UNION ALL SELECT 'c', tbl, owner, CAST(NULL AS TEXT), {version} FROM {REVISIONS}"
+        let sql = format!(
+            "SELECT 'v', name, CAST(NULL AS TEXT), version FROM {VERSION_TABLE} \
+             WHERE name IN ({list}) \
+             UNION ALL SELECT 'c', tbl, owner, {version} FROM {REVISIONS}"
         );
-        if names.tables.has(OBJECTS) {
-            sql.push_str(&format!(
-                " UNION ALL SELECT 'o', schema_name, name, digest, CAST(NULL AS BIGINT) FROM \
-                 {OBJECTS} WHERE schema_name IN ({list})"
-            ));
-        }
         for row in tx.query_once(&sql, &named)? {
-            match row.text(0)?.as_str() {
-                "v" => {
-                    known.versions.insert(row.text(1)?, row.int(4)?);
-                }
-                "c" => {
-                    let (table, owner) = (row.text(1)?, row.text(2)?);
-                    // A counter that carries none is no fault: the version kept of the schema
-                    // stands for it.
-                    if let Some(carried) = row.opt_int(4)? {
-                        known.faults.push((owner.clone(), table.clone(), carried));
-                    }
-                    known.counters.push((table, owner));
-                }
-                _ => {
-                    known
-                        .objects
-                        .entry(row.text(1)?)
-                        .or_default()
-                        .insert(row.text(2)?, row.text(3)?);
-                }
+            if row.text(0)? == "v" {
+                known.versions.insert(row.text(1)?, row.int(3)?);
+                continue;
             }
+            let (table, owner) = (row.text(1)?, row.text(2)?);
+            // A counter that carries none is no fault: the version kept of the schema stands
+            // for it.
+            if let Some(carried) = row.opt_int(3)? {
+                known.faults.push((owner.clone(), table.clone(), carried));
+            }
+            known.counters.push((table, owner));
         }
         known.faults.retain(|(owner, _, carried)| {
             schemas
@@ -593,27 +566,7 @@ fn check_schema(
             )));
         }
     }
-    check_present(schema, tx.dialect(), held)?;
-    let statements = schema.objects.of(tx.dialect());
-    if statements.is_empty() {
-        return Ok(());
-    }
-    let made = known.objects.get(&schema.name).cloned().unwrap_or_default();
-    let faults: Vec<String> = statements
-        .iter()
-        .filter_map(|statement| {
-            let name = &statement.creates;
-            match object_spelled(&held.names, name) {
-                None => Some(format!("{name}, which the database lacks")),
-                Some(_) => match object_made(&made, name, &statement_digest(&statement.text)) {
-                    ObjectMade::AsDeclared => None,
-                    ObjectMade::Otherwise => Some(object_changed(name)),
-                    ObjectMade::Elsewhere => Some(object_foreign(name)),
-                },
-            }
-        })
-        .collect();
-    refuse_objects(schema, &faults)
+    check_present(schema, tx.dialect(), held)
 }
 
 /// The refusal of records kept at version `stored`, above the one `schema` knows.
@@ -729,25 +682,23 @@ impl Migration<'_, '_> {
             }
         }
         // Read again only once something was made or changed since.
-        let moved = adopted || stored < schema.version;
-        let found = if moved || !kept {
+        let found = if adopted || stored < schema.version || !kept {
             Names::read(tx)?
         } else {
             found
         };
-        settle(tx, schema, found, moved, digests)
+        settle(tx, schema, found, digests)
     }
 }
 
 /// The end of every open that found or made the schema's tables, whose names are `names`: gives
 /// each its counter, takes what stands for a declared unique, refuses what is not as declared,
-/// makes the objects declared in SQL, and last keeps the digest that says all of it is so.
+/// and last keeps the digest that says all of it is so.
 /// `digests` says whether the version table has the column for it.
 fn settle(
     tx: &mut Transaction<'_>,
     schema: &RecordSchema,
     names: Names,
-    moved: bool,
     digests: bool,
 ) -> Result<()> {
     refuse_case_twins(schema, &names)?;
@@ -759,7 +710,6 @@ fn settle(
         }
     }
     check_present(schema, tx.dialect(), &held)?;
-    make_objects(tx, schema, &held.names, moved)?;
     current::keep(tx, schema, digests)
 }
 
@@ -804,197 +754,6 @@ fn refuse_case_twins(schema: &RecordSchema, names: &Names) -> Result<()> {
     Ok(())
 }
 
-/// The digest of each object the schema made, by its name.
-fn objects_made(
-    tx: &mut Transaction<'_>,
-    schema: &RecordSchema,
-    names: &Names,
-) -> Result<BTreeMap<String, String>> {
-    if !names.tables.has(OBJECTS) {
-        return Ok(BTreeMap::new());
-    }
-    tx.query_once(
-        &format!("SELECT name, digest FROM {OBJECTS} WHERE schema_name = $1"),
-        &[Value::from(schema.name.as_str())],
-    )?
-    .iter()
-    .map(|row| Ok((row.text(0)?, row.text(1)?)))
-    .collect()
-}
-
-/// The index or view `name` as the database spells it, if it holds one.
-fn object_spelled<'n>(names: &'n Names, name: &str) -> Option<&'n str> {
-    names
-        .indexes
-        .spelled(name)
-        .or_else(|| names.views.spelled(name))
-}
-
-/// Who made an object the database holds under a declared name.
-enum ObjectMade {
-    AsDeclared,
-    /// The schema, of another statement.
-    Otherwise,
-    /// Not the schema.
-    Elsewhere,
-}
-
-fn object_made(made: &BTreeMap<String, String>, name: &str, digest: &str) -> ObjectMade {
-    match made.get(name) {
-        None => ObjectMade::Elsewhere,
-        Some(kept) if kept == digest => ObjectMade::AsDeclared,
-        Some(_) => ObjectMade::Otherwise,
-    }
-}
-
-fn object_foreign(name: &str) -> String {
-    format!(
-        "{name}, which the database holds and the schema did not make (drop it, or let a copy's \
-         dropping name it)"
-    )
-}
-
-fn object_changed(name: &str) -> String {
-    format!(
-        "{name} as declared, which differs from the one made at this version (a changed object \
-         needs a new version)"
-    )
-}
-
-/// `SchemaLacking` naming each of `faults`, when there is any.
-fn refuse_objects(schema: &RecordSchema, faults: &[String]) -> Result<()> {
-    if faults.is_empty() {
-        return Ok(());
-    }
-    Err(Error::new(
-        ErrorKind::SchemaLacking,
-        format!(
-            "the records do not hold the objects version {} of the schema {} declares: {}",
-            schema.version,
-            schema.name,
-            faults.join("; ")
-        ),
-    ))
-}
-
-/// Makes the indexes and views the schema declares: each one the database lacks, and, when this
-/// open moved the schema's version (`moved`), each whose statement changed since the schema made
-/// it. A changed one at the version that made it, and a name the database holds that the schema
-/// did not make, are `SchemaLacking`: nothing is kept stale or skipped without a word.
-fn make_objects(
-    tx: &mut Transaction<'_>,
-    schema: &RecordSchema,
-    names: &Names,
-    moved: bool,
-) -> Result<()> {
-    let statements = schema.objects.of(tx.dialect());
-    if statements.is_empty() {
-        return Ok(());
-    }
-    if !names.tables.has(OBJECTS) {
-        tx.batch(&objects_table())?;
-    }
-    let made = objects_made(tx, schema, names)?;
-    let held = |name: &str| object_spelled(names, name);
-    let digests: Vec<String> = statements
-        .iter()
-        .map(|statement| statement_digest(&statement.text))
-        .collect();
-    let mut lacking = Vec::new();
-    let mut changed = Vec::new();
-    for (position, statement) in statements.iter().enumerate() {
-        let name = &statement.creates;
-        if held(name).is_none() {
-            continue;
-        }
-        match object_made(&made, name, &digests[position]) {
-            ObjectMade::AsDeclared => {}
-            ObjectMade::Elsewhere => lacking.push(object_foreign(name)),
-            ObjectMade::Otherwise if moved => changed.push(position),
-            ObjectMade::Otherwise => lacking.push(object_changed(name)),
-        }
-    }
-    refuse_objects(schema, &lacking)?;
-    // A declared view may read one declared before it: from the first changed view on, every
-    // view goes, the last first, and each is made again.
-    let first_view = changed
-        .iter()
-        .copied()
-        .find(|position| statements[*position].made == Made::View);
-    let mut gone: Vec<usize> = changed
-        .iter()
-        .copied()
-        .filter(|position| statements[*position].made == Made::Index)
-        .collect();
-    if let Some(first) = first_view {
-        gone.extend(
-            (first..statements.len())
-                .rev()
-                .filter(|position| statements[*position].made == Made::View),
-        );
-    }
-    for position in &gone {
-        let statement = &statements[*position];
-        if let Some(name) = held(&statement.creates) {
-            let kind = match statement.made {
-                Made::Index => "INDEX",
-                _ => "VIEW",
-            };
-            tx.batch(&format!("DROP {kind} IF EXISTS {}", quote(name)))?;
-        }
-    }
-    for (position, statement) in statements.iter().enumerate() {
-        if held(&statement.creates).is_some() && !gone.contains(&position) {
-            continue;
-        }
-        tx.batch(&statement.text)?;
-        tx.execute(
-            &format!(
-                "INSERT INTO {OBJECTS} (schema_name, name, digest) VALUES ($1, $2, $3) \
-                 ON CONFLICT (schema_name, name) DO UPDATE SET digest = excluded.digest"
-            ),
-            &[
-                Value::from(schema.name.as_str()),
-                Value::from(statement.creates.as_str()),
-                Value::from(digests[position].as_str()),
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-/// A digest of an object's statement, its spacing outside strings and quoted names aside.
-pub(super) fn statement_digest(statement: &str) -> String {
-    let mut text = String::with_capacity(statement.len());
-    let mut index = 0;
-    let mut space = false;
-    while index < statement.len() {
-        if let Some(Skipped::Quoted(end) | Skipped::Comment(end)) =
-            skip(statement, index, Brackets::Plain)
-        {
-            if space && !text.is_empty() {
-                text.push(' ');
-            }
-            space = false;
-            text.push_str(&statement[index..end]);
-            index = end;
-            continue;
-        }
-        let character = statement[index..].chars().next().expect("inside the text");
-        index += character.len_utf8();
-        if character.is_whitespace() {
-            space = true;
-            continue;
-        }
-        if space && !text.is_empty() {
-            text.push(' ');
-        }
-        space = false;
-        text.push(character);
-    }
-    made_name("", &[&text])
-}
-
 /// The statement that makes the table of each schema's version, and the digest an open compares.
 pub(super) fn version_table(dialect: Dialect) -> String {
     format!(
@@ -1010,14 +769,6 @@ pub(super) fn revisions_table(dialect: Dialect) -> String {
     format!(
         "CREATE TABLE {REVISIONS} (tbl TEXT PRIMARY KEY, owner TEXT NOT NULL, \
          revision {int} NOT NULL, version {int})"
-    )
-}
-
-/// The statement that makes the table of the digests of objects declared in SQL.
-pub(super) fn objects_table() -> String {
-    format!(
-        "CREATE TABLE {OBJECTS} (schema_name TEXT NOT NULL, name TEXT NOT NULL, \
-         digest TEXT NOT NULL, PRIMARY KEY (schema_name, name))"
     )
 }
 
@@ -1106,7 +857,7 @@ fn make_new(
     }
     record(tx, &schema.name, schema.version)?;
     let names = Names::read(tx)?;
-    settle(tx, schema, names, true, digests)
+    settle(tx, schema, names, digests)
 }
 
 /// Makes the indexes and unique constraints naming the revision that the declared tables of an
@@ -1584,7 +1335,6 @@ fn run_step(
             &schema.name,
             convert.as_ref(),
             dropping,
-            schema.objects.of(dialect),
         ),
         StepKind::Refused(reason) => Err(Error::usage(reason.clone())),
     }

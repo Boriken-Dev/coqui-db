@@ -14,8 +14,8 @@ use super::derived;
 use super::render::VERSION_TABLE;
 use super::schema::RecordSchema;
 use super::sql::{
-    accepted, columns, create_table, index_statement, newer, objects_table, revisions_table,
-    sql_type, statement_digest, unique_statement, version_table,
+    accepted, columns, create_table, index_statement, newer, revisions_table, sql_type,
+    unique_statement, version_table,
 };
 use super::table::Def;
 use crate::database::Database;
@@ -72,17 +72,11 @@ pub(super) fn digest(schema: &RecordSchema, dialect: Dialect) -> String {
         &schema.version.to_string(),
         &version_table(dialect),
         &revisions_table(dialect),
-        &objects_table(),
     ] {
         hash.part(part);
     }
     for def in &schema.tables {
         table(&mut hash, def, &schema.name, dialect);
-    }
-    for object in schema.objects.of(dialect) {
-        hash.part("object");
-        hash.part(&object.creates);
-        hash.part(&statement_digest(&object.text));
     }
     format!("{:032x}", hash.0)
 }
@@ -133,7 +127,7 @@ fn kept(tx: &mut Transaction<'_>, schemas: &[&RecordSchema]) -> Result<Vec<Optio
         .map(|at| format!("${at}"))
         .collect::<Vec<_>>()
         .join(", ");
-    // The table in the schema objects are made in, whatever else the search path finds; read as
+    // The table in the schema new tables are made in, whatever else the search path finds; read as
     // JSON, a column that is not there is empty rather than an error.
     let sql = match dialect {
         Dialect::Postgres => format!(
@@ -375,8 +369,8 @@ mod tests {
         assert_eq!(
             [Dialect::Sqlite, Dialect::Postgres].map(|dialect| digest(&of(&whole()), dialect)),
             [
-                "c1bfa4e2f784786c960c05cc409e7868",
-                "75fdc755621b796fec3a0f9a43bf6a7b"
+                "fe2219cded5dc88b05397470c9d09aa5",
+                "680b2d31cc0eb08612791d99b4ffa534"
             ]
         );
     }
@@ -434,17 +428,6 @@ mod tests {
         declared.push(("a vector", spots(Some(3))));
         declared.push(("its length", spots(Some(4))));
         declared.push(("the version", named("map", 4)));
-        #[expect(deprecated, reason = "objects are still made and checked")]
-        declared.push((
-            "an object",
-            RecordSchema::builder("map", 3)
-                .table(&places())
-                .objects(
-                    crate::Text::new().shared("CREATE INDEX IF NOT EXISTS places_n ON places (n)"),
-                )
-                .build()
-                .unwrap(),
-        ));
         for dialect in [Dialect::Sqlite, Dialect::Postgres] {
             for (position, (what, schema)) in declared.iter().enumerate() {
                 for (other, against) in &declared[..position] {

@@ -12,7 +12,7 @@
 use super::filter::named_columns;
 use super::held::{Names, Spelled};
 use super::render::{key_columns, quote, written};
-use super::sql::{Catalog, OBJECTS, columns, made_name, names, owner_of, part_type};
+use super::sql::{Catalog, columns, made_name, names, owner_of, part_type};
 use super::table::{Declared, Def, TextSearch, sql_columns};
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
@@ -568,8 +568,8 @@ pub(crate) fn make_all(tx: &mut Transaction<'_>, def: &Def, adopting: bool) -> R
 }
 
 /// What a step does for `declared` of `def`: on PostgreSQL an identical index of another name
-/// is taken and renamed (its `objects` digest forgotten); every name of `replacing` that is not
-/// the one taken is dropped; then the index is made from the rows unless taken.
+/// is taken and renamed; every name of `replacing` that is not the one taken is dropped; then
+/// the index is made from the rows unless taken.
 pub(crate) fn step(
     tx: &mut Transaction<'_>,
     schema: &str,
@@ -595,8 +595,8 @@ pub(crate) fn step(
 }
 
 /// On PostgreSQL, takes an index of `def`'s table identical to `declared` (by PostgreSQL's own
-/// text of the two, past their names) under another name: renamed to the declared one, its
-/// `objects` digest row deleted. Answers the name it had.
+/// text of the two, past their names) under another name: renamed to the declared one.
+/// Answers the name it had.
 fn adopt(tx: &mut Transaction<'_>, def: &Def, declared: &Declared) -> Result<Option<String>> {
     let ours = index_name(def, declared);
     if names(tx, &Catalog::Indexes)?.contains(&ours) {
@@ -620,7 +620,6 @@ fn adopt(tx: &mut Transaction<'_>, def: &Def, declared: &Declared) -> Result<Opt
                 quote(&name),
                 quote(&ours)
             ))?;
-            forget_objects(tx, &[&name])?;
             return Ok(Some(name));
         }
     }
@@ -657,20 +656,6 @@ fn probe(tx: &mut Transaction<'_>, def: &Def, declared: &Declared) -> Result<Str
 /// table share when they are alike but for their names.
 fn tail(definition: &str) -> Option<&str> {
     definition.find(" USING ").map(|at| &definition[at..])
-}
-
-/// Deletes the `objects` digest rows of `names`, which a step drops or takes.
-fn forget_objects(tx: &mut Transaction<'_>, names_gone: &[&str]) -> Result<()> {
-    if !names(tx, &Catalog::Tables)?.contains(OBJECTS) {
-        return Ok(());
-    }
-    for name in names_gone {
-        tx.execute(
-            &format!("DELETE FROM {OBJECTS} WHERE lower(name) = lower($1)"),
-            &[Value::from(*name)],
-        )?;
-    }
-    Ok(())
 }
 
 /// Drops each name of `replacing` that the database holds, as a step's
@@ -802,8 +787,7 @@ fn drop_replaced(
         };
         tx.batch(&format!("ALTER TABLE {table} DROP COLUMN{exists} {column}"))?;
     }
-    let gone: Vec<&str> = replaced_names.iter().map(|name| name.as_str()).collect();
-    forget_objects(tx, &gone)
+    Ok(())
 }
 
 /// Drops the virtual and mapping tables of SQLite's text and bounds indexes on `table`, found

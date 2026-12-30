@@ -116,7 +116,7 @@ assert_eq!(found[0].setting, "statement_timeout");
 | `Error`, `ErrorKind` | one error type; what a caller can act on |
 | `tls::Roots` | the certificates `verify-full` trusts (`postgres`) |
 | `testing::TestSchema`, `testing::admin` | a schema of its own on a test server (`testing`) |
-| `records::{Table, RecordSchema, Step, Store, RecordTx, Filter, Order, Expr, Nearest}` | records whose columns come from a guatiao schema, typed or known at run time (rows of any width as `Vec<Value>`; `prefix`, `contains` and `suffix` filters); revisions, compare-and-swap, writes from expressions, counters, `hold` for check-then-write, vector columns and an exact search of the nearest (`Nearest`) with no extension, unique constraints outside the key, keys the database assigns, flattened structs, partial indexes, SQL indexes and views beside the tables, named schemas side by side and versioned steps that adopt an existing database; an open of a store that is as declared asks one question, and `Store::check` looks at all of it (`records`) |
+| `records::{Table, RecordSchema, Step, Store, RecordTx, Filter, Order, Expr, Nearest}` | records whose columns come from a guatiao schema, typed or known at run time (rows of any width as `Vec<Value>`; `prefix`, `contains` and `suffix` filters); revisions, compare-and-swap, writes from expressions, counters, `hold` for check-then-write, vector columns and an exact search of the nearest (`Nearest`) with no extension, unique constraints outside the key, keys the database assigns, flattened structs, partial indexes, named schemas side by side and versioned steps that adopt an existing database; an open of a store that is as declared asks one question, and `Store::check` looks at all of it (`records`) |
 
 ## Development
 

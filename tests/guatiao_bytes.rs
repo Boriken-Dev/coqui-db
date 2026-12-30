@@ -2,8 +2,9 @@
 //! documents, the columns and statements made from them, the digest a store keeps, and rows
 //! written by an earlier build still read back as the record that was written.
 //!
-//! The expected texts were taken from a build before the pin moved; a change of any of them is a
-//! change of what a database holds or what an open compares.
+//! The expected texts were taken from a build before the pin moved. The digest covers this crate's
+//! own statements too, so it changes with those as well; a change of any text is a change of what a
+//! database holds or what an open compares.
 
 #![cfg(all(feature = "records", feature = "sqlite"))]
 
@@ -378,7 +379,7 @@ const EXPECTED: &[(&str, &str)] = &[
         "sql wide",
         "CREATE TABLE \"wide\" (\"key\" TEXT NOT NULL, \"big\" INTEGER NOT NULL, \"small\" INTEGER NOT NULL, \"real\" REAL NOT NULL, \"negative_zero\" REAL NOT NULL, \"tiny\" REAL NOT NULL, \"huge\" REAL NOT NULL, \"text\" TEXT NOT NULL, \"bytes\" BLOB NOT NULL, \"flag\" INTEGER NOT NULL, \"at\" INTEGER NOT NULL, \"at_nsec\" INTEGER NOT NULL CHECK (\"at_nsec\" >= 0 AND \"at_nsec\" < 1000000000), \"before\" INTEGER NOT NULL, \"before_nsec\" INTEGER NOT NULL CHECK (\"before_nsec\" >= 0 AND \"before_nsec\" < 1000000000), \"maybe\" BLOB, \"inner\" BLOB NOT NULL, \"shape\" BLOB NOT NULL, \"scores\" BLOB NOT NULL, \"tags\" BLOB NOT NULL, \"any\" BLOB NOT NULL, \"coqui_db_revision\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\"key\")) STRICT",
     ),
-    ("digest", "1 8f9e278fb7e90e29a69c847549bb48c8"),
+    ("digest", "1 b050eca5e06a36abdb65b5e84b7aa9b7"),
     (
         "columns",
         "key,big,small,real,negative_zero,tiny,huge,text,bytes,flag,at,at_nsec,before,before_nsec,maybe,inner,shape,scores,tags,any,coqui_db_revision",

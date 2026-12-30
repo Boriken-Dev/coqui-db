@@ -87,8 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A digest that cannot be kept (a role that may not write it, a table others are reading) is logged at
   `warn`, with what it costs and why: the open succeeds, and so does every later one, checking whole.
 - The whole check of a record schema reads the catalog in the same few statements for any number of
-  tables, and a read-only open that finds a declared unique under another name, or a declared object
-  missing, says so as `SchemaLacking`.
+  tables, and a read-only open that finds a declared unique under another name says so as
+  `SchemaLacking`.
 
 - `DatabaseBuilder::read_only` and `Settings::read_only`: a database that can only be read. SQLite
   opens the file read-only (a file or directory that cannot be written is no obstacle, and the journal
@@ -158,13 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   copy step takes an assigned key across by position, between the record and beside it.
 - `Table::flatten` keeps a nested struct field as a column per field (`<column>_<field>`), so
   filters, orders and indexes reach inside it; flattening one a store holds is a copy step.
-- Partial indexes, `Table::index_where(columns, &filter)`, and indexes and views declared in SQL
-  beside a record schema's tables, `RecordSchemaBuilder::objects(Text)`: made where missing at each
-  open, dropped by a copy that remakes a table under them and made again after it. A copy refuses
-  a view over the old table the schema does not declare unless the step's `dropping` names it. The
-  store keeps a digest of each (`coqui_db_objects`): an open that moves the version makes a changed
-  one again, and a changed one at the same version, or a name the database holds that the schema did
-  not make, is `SchemaLacking`; a view form a dialect lacks is `Usage` at `build`.
+- Partial indexes, `Table::index_where(columns, &filter)`. A copy refuses a view over the old
+  table unless the step's `dropping` names it.
 - `ErrorKind::Contended`: a transaction PostgreSQL rolled back after a deadlock or a serialization
   failure, which was `Other`.
 - One synchronous API over SQLite (`sqlite`) and PostgreSQL (`postgres`): `Database::builder`,
@@ -339,15 +334,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   was estimated at one and a query joining it planned a nested loop; it is now estimated as the
   narrowing alone is (0.5%). The answers are the same.
 
-### Deprecated
-
-- `RecordSchemaBuilder::objects`: declare `Table::text_index`, `bounds_index` or `hash_index`, and
-  take an object made by it over with `Step::replacing`.
-
 ### Removed
 
 - `records::Filter::in_select`, the filter comparing a column with the values of an SQL text: use
   `Filter::in_query` (or `tuple_in_query`), which takes a typed `Query`.
+- `RecordSchemaBuilder::objects`, the SQL indexes and views declared beside a record schema's
+  tables, and the table `coqui_db_objects` that kept their digests. Declare `Table::index`,
+  `index_where`, `text_index`, `bounds_index` or `hash_index`, whose step's `Step::replacing`
+  takes over or drops an index made earlier; an expression index or a view is the program's own
+  SQL, run with `Database::write` once the store is open. What an earlier build made stays in
+  the database, the `coqui_db_objects` table included, and is left alone, but a copy of a table
+  under such an index or view refuses until the step's `dropping` names it. Every database is
+  checked whole at its next open, its digest being another, and `Store::retire` no longer
+  clears the digests of the other schemas.
 
 ### Fixed
 

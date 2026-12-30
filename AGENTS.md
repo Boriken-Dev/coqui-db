@@ -525,7 +525,6 @@ impl RecordSchemaBuilder {   // #[must_use]
     pub fn table<T>(self, table: &Table<T>) -> Self;
     pub fn step(self, version: i64, step: Step) -> Self;   // 1..=version; run by version, then as given
     pub fn existing(self, version: i64, tables: &[&str]) -> Self;   // where a database made without this crate starts
-    #[deprecated] pub fn objects(self, text: Text) -> Self;   // indexes and views in SQL, made where missing, remade with a new version
     pub fn require_hold(self) -> Self;                     // a write to its tables needs RecordTx::hold first
     pub fn oldest(self, version: i64) -> Self;             // a store kept below it is refused before any step
     pub fn build(self) -> Result<RecordSchema>;            // Usage for a refused table or step
@@ -695,8 +694,7 @@ On SQL: `Int` is `INTEGER`/`BIGINT`, the instant kinds are as below, `Real`
 `coqui_db_revision` column (`REVISION`, `NOT NULL DEFAULT 0`, so a row SQL writes without it is at
 revision 0, as an adopted table's rows are), and the store keeps `coqui_db_schema` (each schema's version
 and digest, by its name: "One question", below), `coqui_db_revisions` (a counter per table, the schema that owns the table, and the version of
-that schema the counter carries) and, once a
-schema declares `objects`, `coqui_db_objects` (a digest of each declared index and view): a
+that schema the counter carries): a
 table, field or key column whose name starts with `coqui_db_` is refused, and a field may be called
 `revision`. Names are quoted as given and compared without case; at most 63 bytes.
 
@@ -1237,16 +1235,15 @@ digest, so an attached one asks its own question, and a new or changed one costs
 
 - The digest is FNV-1a of 128 bits, the same on every platform, over the schema's name and version and,
   for the database's dialect, every statement the store makes its tables, columns, indexes, unique
-  constraints, SQLite virtual tables and triggers, declared `objects` and own bookkeeping with, the types
+  constraints, SQLite virtual tables and triggers and own bookkeeping with, the types
   it accepts for each column, and each table's counter and owner. So a declaration changed without a new
   version, and a build of this crate that makes or checks something differently, are checked whole. Two
   builds that differ so at one version, opening in turn, each check whole.
 - Not in it, as an open at the schema's version does not look at them: the steps, `oldest`, `existing`,
   `require_hold`, a field's default.
 - **What an open does not notice**: what was changed since by hand or by SQL (a column dropped, an index
-  missing, a counter's row deleted or its version changed), and a declared object of SQL dropped by hand, which is then not made
-  again. **`Store::check`** finds it: the full check of every schema the store has opened or attached, in
-  one read transaction with no lock, on a read-only store too; `SchemaLacking` names what is missing or
+  missing, a counter's row deleted or its version changed). **`Store::check`** finds it: the full
+  check of every schema the store has opened or attached, in one read transaction with no lock, on a read-only store too; `SchemaLacking` names what is missing or
   otherwise (a declared unique held under another name, and a counter of another version than the
   schema's, which may refuse its table's writers, included), and nothing is made, changed or written.
   To have the next open go the full way instead, and make again what an open makes, clear the
@@ -1260,10 +1257,9 @@ digest, so an attached one asks its own question, and a new or changed one costs
   does not hold once such a build runs a step (it raises the version, which the digest covers) or retires
   the schema (the digest goes with the row). What such a build can change unseen, at the same version: the
   name of a unique constraint, where it declares one of the same columns under another name; and an index,
-  view or trigger of another schema that a step of its own names in `replacing` or `dropping`, or
-  that is over a table it retires. This build's such steps, and its `retire`, clear the digest of every
-  other schema. So programs that share a database move to this build together; one left behind is safe
-  to run, and `Store::check` says whether it changed any of these.
+  view or trigger of another schema that a step of its own names in `replacing` or `dropping`.
+  This build's such steps clear the digest of every other schema. So programs that share a database
+  move to this build together; one left behind is safe to run, and `Store::check` says whether it changed any of these.
 - An opener at version V does not wait for an upgrade to V+1 that is running: it opens on V, as a process
   that opened a second earlier has, and once the upgrade commits its writes are refused (`SchemaNewer`)
   by the version the counters carry.
@@ -1358,10 +1354,11 @@ bounds and hash index (with SQLite's virtual and mapping tables and triggers), a
 unique the database holds under its name on its declared columns. An index of the database on the
 columns of a plain index `into` declares goes too, as does a UNIQUE constraint or unique index on
 the columns of a unique `into` declares. Anything else, made outside the store (an index, unique
-index, UNIQUE constraint or generated column, a unique of a declared name on other columns),
-refuses the upgrade (`Usage`, naming each, nothing changed) unless the step names it in `dropping`
-(as the database names it; a name the table lacks is ignored). `dropping` on another step refuses
-the schema at `build`. A copy into another name drops `from`'s counter.
+index, UNIQUE constraint or generated column, a unique of a declared name on other columns, a view
+standing over `from` directly or through another view), refuses the upgrade (`Usage`, naming each,
+nothing changed) unless the step names it in `dropping` (as the database names it; a name the table
+lacks is ignored), and a view so named is dropped before the old table. `dropping` on another step
+refuses the schema at `build`. A copy into another name drops `from`'s counter.
 A `files:` location is `Unsupported` here.
 
 **Partial indexes.** `index_where(columns, only)` indexes only the rows the filter `only` answers.
@@ -1373,24 +1370,6 @@ values sent; SQLite asks that the same term appear in the query (`flag = 0` for
 filter makes another index: the store is `SchemaLacking` until a step (`add_index` on the same
 columns, or a `copy`) makes it, and the old one stays until dropped. A copy carries an index both
 tables declare alike.
-
-**Objects.** `objects(text)` declares indexes and views in SQL beside the tables: an expression
-index, an index of a kind one store has (PostgreSQL's `USING gin (to_tsvector('simple', body))`),
-a view over the records. `text` (a `Text`, each dialect's own or shared; a dialect with none has
-none of them) holds `CREATE INDEX IF NOT EXISTS`, `CREATE UNIQUE INDEX IF NOT EXISTS`, `CREATE VIEW
-IF NOT EXISTS` (SQLite) or `CREATE OR REPLACE VIEW` (PostgreSQL) statements; any other, a view form
-the dialect lacks, a name given twice or a table's name is `Usage` at `build`. At each open, after the
-steps and the check, the store runs each statement whose index or view the database lacks and keeps
-a digest of it (spacing outside strings and quoted names aside). An open that moves the schema's
-version makes a changed one again: a changed index is dropped and made, and a changed view and every
-declared view after it are dropped, the last first, and made again. A changed one at the version that
-made it is `SchemaLacking` (a changed object needs a new version), and so is a name the database
-holds that the schema did not make (another table's index, a view of the name). A `copy` drops the views standing over `from`
-(directly or through other views), refusing, like an undeclared index, any view the schema does not
-declare unless `dropping` names it; declared indexes of `from` go with it. The store makes the
-declared ones again once the steps are done. `retire` forgets their digests and drops none of them:
-on PostgreSQL a view over a retired table refuses the retire. Deprecated: the indexes it was for
-are declared on the `Table` (below), and a step's `replacing` takes over or drops one made here.
 
 **Text, bounds and hash indexes.** A table declares them, and the store keeps them with no SQL of
 the caller's: made with the table, by `Step::add_text_index`, `add_bounds_index` and
@@ -1445,8 +1424,8 @@ database names it. On PostgreSQL an index of the table identical to the declared
 PostgreSQL writes the two, past their names: an index made on an empty temporary copy of the table
 is compared) is renamed to the declared name, its OID and build kept; this happens at `existing`
 adoption too. Every other name is dropped (an index, a table, an FTS5 or R*Tree table with its
-shadow tables, a view, a trigger, then a column of the step's table such as a generated one), its
-`objects` digest forgotten, and the declared index is built from the rows. A table a record
+shadow tables, a view, a trigger, then a column of the step's table such as a generated one), and
+the declared index is built from the rows. A table a record
 schema owns is refused (`Usage`); a name starting with `coqui_db_`, a declared table's or unique's,
 or `replacing` on a step that makes no index is `Usage` at `build`. On `add_index` and `add_unique`
 it drops the named objects before the index or constraint is made. SQLite never adopts: it drops and builds.

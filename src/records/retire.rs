@@ -5,11 +5,8 @@
 //! Retiring a record schema: its tables dropped and its bookkeeping removed, as an explicit act
 //! and never as a step.
 
-use super::current;
 use super::derived;
-use super::sql::{
-    Catalog, OBJECTS, REVISIONS, VERSION_TABLE, counters, lock, names, quote, spelled,
-};
+use super::sql::{Catalog, REVISIONS, VERSION_TABLE, counters, lock, names, quote, spelled};
 use crate::database::Database;
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
@@ -110,10 +107,6 @@ pub(super) fn retire(database: &Database, name: &str, rows: Retire) -> Result<Ve
                 holding.join(", ")
             )));
         }
-        if !retired.is_empty() {
-            // Another schema's objects may be over a dropped table: its next open then looks.
-            current::forget_others(tx, name)?;
-        }
         for table in &retired {
             derived::drop_of(tx, &table.table)?;
             tx.batch(&format!("DROP TABLE {}", quote(&table.table)))?;
@@ -126,12 +119,6 @@ pub(super) fn retire(database: &Database, name: &str, rows: Retire) -> Result<Ve
             &format!("DELETE FROM {VERSION_TABLE} WHERE name = $1"),
             &[Value::from(name)],
         )?;
-        if tables.contains(OBJECTS) {
-            tx.execute(
-                &format!("DELETE FROM {OBJECTS} WHERE schema_name = $1"),
-                &[Value::from(name)],
-            )?;
-        }
         Ok(retired)
     })
 }

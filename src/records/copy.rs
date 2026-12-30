@@ -21,7 +21,6 @@ use super::table::{Def, is_instant, nanoseconds_column};
 use crate::dialect::Dialect;
 use crate::error::{Error, ErrorKind, Result};
 use crate::lex::{Brackets, Skipped, skip};
-use crate::schema::parse::Statement;
 use crate::transaction::Transaction;
 use crate::value::Value;
 
@@ -34,13 +33,8 @@ pub(super) type Converter<'a> = &'a (
 
 /// Moves every row of `from` into `into` through `convert`, then drops `from`; refuses, before
 /// anything is changed, when `from` holds an index, a UNIQUE constraint or a generated column
-/// that neither table declares, or a view stands over it that `objects` does not declare, and
-/// `dropping` does not name it. The views over `from` are dropped first; what `objects`
-/// declares is made again once the steps are done.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one step's parts, each read once"
-)]
+/// that neither table declares, or a view stands over it, and `dropping` does not name it. The
+/// views over `from` are dropped first.
 pub(super) fn copy(
     tx: &mut Transaction<'_>,
     from: &Def,
@@ -49,7 +43,6 @@ pub(super) fn copy(
     owner: &str,
     convert: Converter<'_>,
     dropping: &[String],
-    objects: &[Statement],
 ) -> Result<()> {
     let dialect = tx.dialect();
     let tables = names(tx, &Catalog::Tables)?;
@@ -64,7 +57,7 @@ pub(super) fn copy(
     }
     refuse_case_twin(tx, &from.name)?;
     let views = views_over(tx, &from.name)?;
-    refuse_losses(tx, from, into, dropping, objects, &views)?;
+    refuse_losses(tx, from, into, dropping, &views)?;
     drop_views(tx, views)?;
     derived::drop_of(tx, &from.name)?;
     let in_place = from.name.eq_ignore_ascii_case(&into.name)
@@ -340,7 +333,6 @@ fn refuse_losses(
     from: &Def,
     into: &Def,
     dropping: &[String],
-    objects: &[Statement],
     views: &BTreeMap<String, View>,
 ) -> Result<()> {
     // An index the database holds is like a plain one `into` declares when it is on the SQL
@@ -387,10 +379,7 @@ fn refuse_losses(
     theirs.extend(derived::index_names(into));
     let made_again = |name: &str| {
         let name = name.to_ascii_lowercase();
-        carried.contains(&name)
-            || theirs.contains(&name)
-            || carried_uniques.contains(&name)
-            || objects.iter().any(|object| object.creates == name)
+        carried.contains(&name) || theirs.contains(&name) || carried_uniques.contains(&name)
     };
     let mut found = extras(tx, &from.name)?;
     found.extend(views.iter().map(|(name, view)| Extra {
@@ -414,8 +403,8 @@ fn refuse_losses(
         return Ok(());
     }
     Err(Error::usage(format!(
-        "a copy of table {} into table {} would drop its {}: declare it (an index on the new \
-         table, a view in the schema's objects), or name what may go in the step's dropping",
+        "a copy of table {} into table {} would drop its {}: declare on the new table what it \
+         keeps of them, or name what may go in the step's dropping",
         from.name,
         into.name,
         lost.join(", ")
